@@ -1,0 +1,22 @@
+MLC LLM
+
+Copyright (c) 2023-2025 by MLC LLM Contributors
+
+Qwen4 Volta — modified integration for SM70, TP2, GGUF and Seal4.
+
+The MLC-LLM source overlay in overlay/mlc-qwen4-exp is derived from MLC-LLM
+commit 1e76221ceab3271d029c352d478d16e69db9b079 and retains Apache-2.0
+copyright, NOTICE and applicable file-level notices. Its Relax/TVM submodule
+resolves to commit c8e7cf5a74a0b7877378f7461e2930b659bb349c.
+
+GGML/llama.cpp quantization formulas and IQ4 lookup values retain the upstream
+MIT notices present in the source files. The SealKV codec in the overlay was
+written independently for this experiment under Apache-2.0 and does not include
+or adapt Seppia source code or data; its algorithm attribution is documented in
+overlay/mlc-qwen4-exp/cpp/sealkv/codec_attribution.md.
+
+Model weights, tokenizers, checkpoints, user prompts, token outputs, server
+configuration, authentication credentials, private keys, host paths, and raw
+logs are deliberately excluded. Qwen4 model and weight licensing is separate
+from the license of this software repository; obtain model access from its
+publisher and check its terms before downloading or serving the model.

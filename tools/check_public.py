@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Offline release lint for this curated source tree, not a general secret scanner."""
+import ast
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+OVERLAY = ROOT / 'overlay/mlc-qwen4-exp'
+TOP = {'.gitignore', '.gitattributes', 'README.md', 'LICENSE', 'NOTICE', 'CONTRIBUTING.md', 'SECURITY.md'}
+ALLOWED = {
+    'build': {'.sh', '.py', '.txt', '.sha256'}, 'deploy': {'.sh', '.py', '.service'},
+    'docs': {'.md'}, 'tools': {'.py'}, 'benchmarks': {'.py', '.json'},
+    'overlay': {'.cc', '.cu', '.cuh', '.h', '.py', '.txt', '.md'},
+}
+SENSITIVE = re.compile(
+    r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|(?:gh[pousr]_|github_pat_|hf_)[\w-]{20,}'
+    r'|AKIA[A-Z0-9]{16}|sk-[a-zA-Z0-9_-]{30,}|https?://[^/\s]+:[^/\s]+@'
+    r'|(?:/root/|/home/|/srv/|/Users/|\b[A-Za-z]:[\\/])|\b(?:10|192\.168)\.\d+\.\d+\.\d+\b'
+    r'|(?i:(?:api[_-]?key|password|access_token|secret_key)\s*[:=]\s*[\x22\x27][^\x22\x27]{6,})')
+
+
+def check():
+    errors = []
+    count = 0
+    for path in ROOT.rglob('*'):
+        rel = path.relative_to(ROOT)
+        if rel.parts[0] in {'.git', 'work', '.venv'} or '__pycache__' in rel.parts:
+            continue
+        if path.is_symlink():
+            errors.append(f'{rel}: symbolic link')
+            continue
+        if path.is_dir():
+            continue
+        count += 1
+        if rel.as_posix() not in TOP and path.suffix not in ALLOWED.get(rel.parts[0], set()):
+            errors.append(f'{rel}: unreviewed path or type')
+        if path.suffix == '.json' and rel.as_posix() != 'benchmarks/results.json':
+            errors.append(f'{rel}: unreviewed data file')
+        if path.stat().st_size > 800_000:
+            errors.append(f'{rel}: unexpected size')
+            continue
+        text = path.read_text(encoding='utf-8')
+        if '\x00' in text:
+            errors.append(f'{rel}: binary')
+        if path.suffix == '.py':
+            ast.parse(text, filename=str(rel))
+        for n, line in enumerate(text.splitlines(), 1):
+            if path != Path(__file__).resolve() and SENSITIVE.search(line):
+                errors.append(f'{rel}:{n}: review potential credential or host path')
+        if path.suffix == '.md':
+            for link in re.findall(r'\]\(([^)]+)\)', text):
+                if '://' not in link and not (path.parent / link.split('#')[0]).exists():
+                    errors.append(f'{rel}: missing link {link}')
+    for name in TOP:
+        if not (ROOT / name).is_file():
+            errors.append(f'missing {name}')
+    for name in re.findall(r'cpp/(?:gguf_native|sealkv)/[\w.]+\.cu\b',
+                           (OVERLAY / 'CMakeLists.txt').read_text(encoding='utf-8')):
+        if not (OVERLAY / name).is_file():
+            errors.append(f'missing CUDA source: {name}')
+    if errors:
+        print('\n'.join(errors), file=sys.stderr)
+        return 1
+    print(f'PASS: {count} files checked for type, size, UTF-8, Python syntax, links and common secret patterns')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(check())

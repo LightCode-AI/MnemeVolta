@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: Apache-2.0
+// GGML block formulas and IQ4 codebook adapted from gguf_prefill.cu, based on
+// https://github.com/ggml-org/llama.cpp/tree/master/ggml/src.
+//
+// MIT License
+// Copyright (c) 2023-2026 The ggml authors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+#include "moe_wmma_v2.h"
+
+#include <cuda_runtime.h>
+#include <mma.h>
+#include <cstdlib>
+#include <cstring>
+
+namespace mlc::llm::gguf_native {
+namespace {
+
+namespace wmma = nvcuda::wmma;
+constexpr unsigned kAll = 0xffffffffu;
+constexpr int kWarps = 8, kThreads = 32 * kWarps, kExperts = 256;
+
+struct Range {
+  int expert, first, count;
+};
+
+// Find the last virtual start floor(indptr[e]/TM)+e <= tile in two warp
+// probes. Extra virtual tiles of empty/short experts exit before decoding.
+template <int TM>
+__device__ __forceinline__ Range route(const int32_t* p, int tile, int m, int lane) {
+  const int probe = lane * 8;
+  const int group = (__popc(__ballot_sync(kAll, p[probe] / TM + probe <= tile)) - 1) * 8;
+  const int idx = max(group, 0) + (lane & 7);
+  const unsigned hits = __ballot_sync(kAll, p[idx] / TM + idx <= tile);
+  const int expert = max(0, group + __popc(hits & 255u) - 1);
+  const int start = p[expert], end = p[expert + 1];
+  const int first = start + (tile - expert - start / TM) * TM;
+  if (start < 0 || end > m || first < start || first >= end) return {expert, 0, 0};
+  return {expert, first, min(TM, end - first)};
+}
+
+__device__ __forceinline__ float fp16(unsigned v) {
+  return __half2float(__ushort_as_half(static_cast<unsigned short>(v)));
+}
+
+__device__ __forceinline__ unsigned le16(const uint8_t* p) {
+  return p[0] | (static_cast<unsigned>(p[1]) << 8);
+}
+
+__device__ __forceinline__ int iq4_code(unsigned q) {
+  const unsigned a = q < 8 ? 0xbfad9881u : 0x26190d01u;
+  const unsigned b = q < 8 ? 0xf6eaddcfu : 0x71594535u;
+  return static_cast<int8_t>(__byte_perm(a, b, q & 7));
+}
+
+template <int V>
+__device__ __forceinline__ unsigned load_q(const uint8_t* p) {
+  if constexpr (V == 1) return *p;
+  if constexpr (V == 2) return *reinterpret_cast<const uint16_t*>(p);
+  return *reinterpret_cast<const uint32_t*>(p);
+}
+
+// All arithmetic up to this point is FP32, even for Q4_K scale/minima.
+// Vectorize the store, not the arithmetic: rounding either factor to FP16
+// earlier would change the old WMMA inputs.
+template <int V>
+__device__ __forceinline__ void put(__half* dst, const float (&w)[V]) {
+  if constexpr (V == 1) {
+    *dst = __float2half_rn(w[0]);
+  } else if constexpr (V == 2) {
+    *reinterpret_cast<__half2*>(dst) = __floats2half2_rn(w[0], w[1]);
+  } else {
+    static_assert(V == 4);
+    struct alignas(8) Half4 {
+      __half2 lo, hi;
+    };
+    *reinterpret_cast<Half4*>(dst) = {__floats2half2_rn(w[0], w[1]), __floats2half2_rn(w[2], w[3])};
+  }
+}
+
+// Store B's even K32 groups together followed by the odd ones. Each half of
+// the warp's unpack then issues consecutive vector stores in the Q4/Q5 path.
+// Matrix A remains in original order. Only shared-memory addresses change.
+template <int TK>
+__device__ __forceinline__ int b_index(int c) {
+  return (c / 64) * 32 + (c & 31) + ((c & 32) ? TK / 2 : 0);
+}
+
+template <int TK, bool Q5>
+__device__ __forceinline__ void decode_k(const uint8_t* row, int base, int lane, __half* dst) {
+  constexpr int V = TK / 64;
+  const int pair = ((base & 255) + lane * V * 2) / 64;
+  const int col = lane * V % 32;
+  const uint8_t* p = row + (base / 256) * (Q5 ? 176 : 144);
+  const uint4 h = *reinterpret_cast<const uint4*>(p);
+  const unsigned lo = load_q<V>(p + (Q5 ? 48 : 16) + pair * 32 + col);
+  const unsigned hi = Q5 ? load_q<V>(p + 16 + col) >> (2 * pair) : 0;
+  const int shift = (pair & 1) * 16;
+  const unsigned s = h.y >> shift, m = h.z >> shift, t = h.w >> shift;
+  const unsigned sc = pair < 2 ? s & 0x3f3f : ((s >> 2) & 0x3030) | (t & 0x0f0f);
+  const unsigned mn = pair < 2 ? m & 0x3f3f : ((m >> 2) & 0x3030) | ((t >> 4) & 0x0f0f);
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const float d = fp16(h.x) * ((sc >> (8 * j)) & 63);
+    const float dm = fp16(h.x >> 16) * ((mn >> (8 * j)) & 63);
+    const unsigned qs = ((lo >> (4 * j)) & 0x0f0f0f0fu) | (((hi >> j) & 0x01010101u) << 4);
+    float w[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) w[i] = d * static_cast<int>((qs >> (8 * i)) & 31) - dm;
+    put(dst + j * (TK / 2) + lane * V, w);
+  }
+}
+
+template <int TK>
+__device__ __forceinline__ void decode_iq(const uint8_t* row, int base, int lane, __half* dst,
+                                          float code) {
+  constexpr int V = TK / 64;
+  const int g = ((base & 255) + lane * V * 2) / 32;
+  const uint8_t* p = row + (base / 256) * 136;
+  const uint2 h = *reinterpret_cast<const uint2*>(p);
+  const unsigned qs = load_q<V>(p + 8 + (base & 255) / 2 + lane * V);
+  const unsigned lo = (h.y >> (g * 4)) & 15, hi = (h.x >> (16 + g * 2)) & 3;
+  const float d = fp16(h.x) * (static_cast<int>(lo | (hi << 4)) - 32);
+  const int c = b_index<TK>(lane * V / 16 * 32 + lane * V % 16);
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    float w[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+      const unsigned q = (qs >> (8 * i + 4 * j)) & 15;
+      w[i] = d * __shfl_sync(kAll, code, q);
+    }
+    put(dst + c + 16 * j, w);
+  }
+}
+
+template <int TK>
+__device__ __forceinline__ void decode_q6(const uint8_t* row, int base, int lane, __half* dst) {
+  constexpr int V = TK / 128;
+  const int half = (base & 255) / 128 + lane * V / 32;
+  const int col = lane * V % 32;
+  const uint8_t* p = row + (base / 256) * 210;
+  const float d = fp16(load_q<2>(p + 208));
+  const unsigned high = load_q<V>(p + 128 + half * 32 + col);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const unsigned low = load_q<V>(p + half * 64 + (j % 2) * 32 + col);
+    const float scale = d * static_cast<int8_t>(p[192 + half * 8 + 2 * j + col / 16]);
+    const unsigned qs = ((low >> (j / 2 * 4)) & 0x0f0f) | (((high >> (2 * j)) & 0x0303) << 4);
+    float w[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) w[i] = scale * (static_cast<int>((qs >> (8 * i)) & 63) - 32);
+    put(dst + b_index<TK>(lane * V / 32 * 128 + j * 32 + col), w);
+  }
+}
+
+// Byte-addressable fallback for arbitrary mixtures inside a producer warp,
+// non-aligned GGUF rows, scalar/Q8 rows, and corrupt descriptors. No vector
+// load is issued until all the producer's rows have passed their checks.
+template <int TK>
+__device__ __forceinline__ void generic(const uint8_t* row, int type, int base, int lane,
+                                        __half* dst) {
+#pragma unroll 1
+  for (int i = lane; i < TK; i += 32) {
+    const int c = base + i, g = c / 32 % 8, b = c / 256;
+    const uint8_t* p = row;
+    __half value;
+    switch (type) {
+      case kQ4_K:
+      case kQ5_K: {
+        const bool q5 = type == kQ5_K;
+        p += b * (q5 ? 176 : 144);
+        const uint8_t* s = p + 4;
+        const int sc = g < 4 ? s[g] & 63 : (s[g + 4] & 15) | ((s[g - 4] >> 6) << 4);
+        const int mn = g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) | ((s[g] >> 6) << 4);
+        const int lo = p[(q5 ? 48 : 16) + (g / 2) * 32 + lane];
+        const int hi = q5 ? p[16 + lane] : 0;
+        const int q = ((lo >> ((g & 1) * 4)) & 15) | (((hi >> g) & 1) << 4);
+        value = __float2half_rn((fp16(le16(p)) * sc) * q - fp16(le16(p + 2)) * mn);
+        break;
+      }
+      case kIQ4_XS: {
+        p += b * 136;
+        const int lo = (p[4 + g / 2] >> ((g & 1) * 4)) & 15;
+        const int sc = (lo | (((le16(p + 2) >> (g * 2)) & 3) << 4)) - 32;
+        const int q = (p[8 + g * 16 + lane % 16] >> (lane / 16 * 4)) & 15;
+        value = __float2half_rn((fp16(le16(p)) * sc) * iq4_code(q));
+        break;
+      }
+      case kQ6_K: {
+        p += b * 210;
+        const int lo = p[g / 4 * 64 + (g & 1) * 32 + lane];
+        const int hi = p[128 + g / 4 * 32 + lane];
+        const int q = ((lo >> ((g & 2) * 2)) & 15) | (((hi >> ((g & 3) * 2)) & 3) << 4);
+        const int sc = static_cast<int8_t>(p[192 + 2 * g + lane / 16]);
+        value = __float2half_rn((fp16(le16(p + 208)) * sc) * (q - 32));
+        break;
+      }
+      case kQ8_0:
+        p += c / 32 * 34;
+        value = __float2half_rn(fp16(le16(p)) * static_cast<int8_t>(p[2 + lane]));
+        break;
+      case kF16: value = __ushort_as_half(le16(p + 2 * c)); break;
+      case kBF16: value = __float2half_rn(__uint_as_float(le16(p + 2 * c) << 16)); break;
+      case kF32:
+        value = __float2half_rn(__uint_as_float(le16(p + 4 * c) | (le16(p + 4 * c + 2) << 16)));
+        break;
+      default: value = __ushort_as_half(0x7e00);
+    }
+    dst[b_index<TK>(i)] = value;
+  }
+}
+
+template <int TK, int R, GGMLType Type>
+__device__ __forceinline__ void unpack(const uint8_t* packed, int offset, int base, int lane,
+                                       __half (*b)[TK + 8], float code) {
+  // Issue independent vector reads from two rows at a time. Each entire warp
+  // processes a single row, so INT8 scale broadcasts are warp-uniform.
+#pragma unroll 2
+  for (int i = 0; i < R; ++i) {
+    const auto* row = packed + __shfl_sync(kAll, offset, i);
+    if constexpr (Type == kQ4_K || Type == kQ5_K) {
+      decode_k<TK, Type == kQ5_K>(row, base, lane, b[i]);
+    } else if constexpr (Type == kIQ4_XS) {
+      decode_iq<TK>(row, base, lane, b[i], code);
+    } else {
+      decode_q6<TK>(row, base, lane, b[i]);
+    }
+  }
+}
+
+template <int TM, int TN, int TK>
+__global__ __launch_bounds__(kThreads, 2) void project_v2(
+    const __half* __restrict__ x, const int32_t* __restrict__ indptr,
+    const uint8_t* __restrict__ packed, const int2* __restrict__ rows, int m, int n, int k,
+    __half* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  constexpr int kPitch = TK + 8;
+  constexpr int kRows = TN / kWarps, kWarpsN = TN / 32, kWarpsM = kWarps / (2 * kWarpsN);
+  constexpr int kRepeat = TM / (8 * kWarpsM);
+  static_assert((TK == 128 || TK == 256) && TM == kWarpsM * 8 * kRepeat);
+  union Tile {
+    struct {
+      __half a[TM][kPitch];
+      __half b[TN][kPitch];
+    } in;
+    float partial[2][TM][TN];
+  };
+  __shared__ __align__(32) Tile smem;
+  const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+  const auto r = route<TM>(indptr, blockIdx.y, m, lane);
+  if (!r.count) return;
+  const int col = blockIdx.x * TN;
+  const int2 desc = rows[r.expert * n + col + warp * kRows + lane % kRows];
+  const int type = desc.x < 0 ? -1 : desc.y;
+  const int first_type = __shfl_sync(kAll, type, 0);
+  const int align = type == kQ6_K ? 2 : type == kIQ4_XS ? 8 : 16;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(packed) + desc.x;
+  const bool uniform = __all_sync(kAll, type == first_type && !(addr & (align - 1)));
+  const int format = uniform ? first_type : -1;
+  const float code = iq4_code(lane & 15);
+  const int wk = warp & 1, wn = (warp / 2 % kWarpsN) * 32;
+  const int wm = (warp / (2 * kWarpsN)) * kRepeat * 8;
+  wmma::fragment<wmma::accumulator, 8, 32, 16, float> sum[kRepeat];
+#pragma unroll
+  for (int i = 0; i < kRepeat; ++i) wmma::fill_fragment(sum[i], 0.f);
+#pragma unroll 1
+  for (int base = 0; base < k; base += TK) {
+#pragma unroll
+    for (int i = 0; i < TM * TK / (8 * kThreads); ++i) {
+      const int j = (tid + i * kThreads) * 8;
+      const int tr = j / TK, c = j % TK;
+      uint4 v = make_uint4(0, 0, 0, 0);
+      if (tr < r.count) v = *reinterpret_cast<const uint4*>(x + (r.first + tr) * k + base + c);
+      *reinterpret_cast<uint4*>(&smem.in.a[tr][c]) = v;
+    }
+    auto* b = &smem.in.b[warp * kRows];
+    switch (format) {
+      case kQ4_K: unpack<TK, kRows, kQ4_K>(packed, desc.x, base, lane, b, code); break;
+      case kQ5_K: unpack<TK, kRows, kQ5_K>(packed, desc.x, base, lane, b, code); break;
+      case kIQ4_XS: unpack<TK, kRows, kIQ4_XS>(packed, desc.x, base, lane, b, code); break;
+      case kQ6_K: unpack<TK, kRows, kQ6_K>(packed, desc.x, base, lane, b, code); break;
+      default:
+#pragma unroll 1
+        for (int i = 0; i < kRows; ++i) {
+          const int off = __shfl_sync(kAll, desc.x, i);
+          generic<TK>(packed + max(off, 0), __shfl_sync(kAll, type, i), base, lane, b[i]);
+        }
+    }
+    __syncthreads();
+    // Exactly project<true,false,4>'s two chains of m8n32k16 products:
+    // wk=0 visits [0,16,64,80,...], wk=1 visits [32,48,96,112,...].
+#pragma unroll
+    for (int j = 0; j < TK / 2; j += 16) {
+      const int ka = (j / 32) * 64 + wk * 32 + j % 32;
+      wmma::fragment<wmma::matrix_b, 8, 32, 16, __half, wmma::col_major> bf;
+      wmma::load_matrix_sync(bf, &smem.in.b[wn][wk * (TK / 2) + j], kPitch);
+#pragma unroll
+      for (int i = 0; i < kRepeat; ++i) {
+        wmma::fragment<wmma::matrix_a, 8, 32, 16, __half, wmma::row_major> af;
+        wmma::load_matrix_sync(af, &smem.in.a[wm + i * 8][ka], kPitch);
+        wmma::mma_sync(sum[i], af, bf, sum[i]);
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int i = 0; i < kRepeat; ++i) {
+    wmma::store_matrix_sync(&smem.partial[wk][wm + i * 8][wn], sum[i], TN, wmma::mem_row_major);
+  }
+  __syncthreads();
+  for (int j = tid * 2; j < r.count * TN; j += 2 * kThreads) {
+    const int tr = j / TN, tc = j % TN;
+    const auto a = *reinterpret_cast<float2*>(&smem.partial[0][tr][tc]);
+    const auto b = *reinterpret_cast<float2*>(&smem.partial[1][tr][tc]);
+    *reinterpret_cast<__half2*>(out + (r.first + tr) * n + col + tc) =
+        __floats2half2_rn(a.x + b.x, a.y + b.y);
+  }
+#else
+  asm volatile("trap;");
+#endif
+}
+
+template <int TM, int TN, int TK>
+cudaError_t launch(const __half* x, const int32_t* indptr, const uint8_t* packed,
+                   const int32_t* rows, int m, int n, int k, __half* out, cudaStream_t stream) {
+  const dim3 grid(n / TN, m / TM + kExperts);
+  project_v2<TM, TN, TK><<<grid, kThreads, 0, stream>>>(
+      x, indptr, packed, reinterpret_cast<const int2*>(rows), m, n, k, out);
+  return cudaGetLastError();
+}
+
+}  // namespace
+
+#include "moe_wmma_v3.cuh"
+
+cudaError_t moe_group_prefill_v2_mode(const __half* x, const int32_t* indptr, const uint8_t* packed,
+                                      const int32_t* rows, const int32_t* columns, int m, int e,
+                                      int n, int k, __half* out, cudaStream_t stream,
+                                      MoeWmmaMode mode) {
+  const bool shape = (n == 512 && k == 2048) || (n == 2048 && k == 256);
+  if (e != kExperts || m < 16 * kExperts || m > 65536 || columns || !shape ||
+      (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(rows) & 7) ||
+      (reinterpret_cast<uintptr_t>(out) & 3)) {
+    return moe_group_prefill(x, indptr, packed, rows, columns, m, e, n, k, out, stream);
+  }
+  if (!x || !indptr || !packed || !rows || !out) return cudaErrorInvalidValue;
+  if (mode == MoeWmmaMode::kAuto) {
+#ifndef MLC_WMMA_V3_TEST
+    // Tested for 512 tokens x eight selected experts. Keep the original
+    // auto choices for all other sizes and for the differential test.
+    static const bool adaptive = [] {
+      const char* value = std::getenv("MLC_NATIVE_GROUP_WMMA_V3");
+      return value && std::strcmp(value, "1") == 0;
+    }();
+    if (adaptive && m == 4096) {
+      return n == 512 ? launch_v3<32, 256, false>(x, indptr, packed, rows, m, n, k, out, stream)
+                      : launch_v3<64, 256, true>(x, indptr, packed, rows, m, n, k, out, stream);
+    }
+#endif
+    // SM70 TP2 sweep: wider K for gate/up, wider N for the short-K down projection.
+    mode = n == 512 ? MoeWmmaMode::k32x32x256 : MoeWmmaMode::k32x64x128;
+  }
+  switch (mode) {
+    case MoeWmmaMode::k32x32x128: return launch<32, 32, 128>(x, indptr, packed, rows, m, n, k, out, stream);
+    case MoeWmmaMode::k32x32x256: return launch<32, 32, 256>(x, indptr, packed, rows, m, n, k, out, stream);
+    case MoeWmmaMode::k32x64x128: return launch<32, 64, 128>(x, indptr, packed, rows, m, n, k, out, stream);
+    case MoeWmmaMode::k64x32x128: return launch<64, 32, 128>(x, indptr, packed, rows, m, n, k, out, stream);
+    default: return cudaErrorInvalidValue;
+  }
+}
+
+cudaError_t moe_group_prefill_v2(const __half* x, const int32_t* indptr, const uint8_t* packed,
+                                 const int32_t* rows, const int32_t* columns, int m, int e, int n,
+                                 int k, __half* out, cudaStream_t stream) {
+  return moe_group_prefill_v2_mode(x, indptr, packed, rows, columns, m, e, n, k, out, stream,
+                                    MoeWmmaMode::kAuto);
+}
+
+}  // namespace mlc::llm::gguf_native

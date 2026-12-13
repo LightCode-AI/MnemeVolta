@@ -1,0 +1,714 @@
+// SPDX-License-Identifier: Apache-2.0
+#ifdef MLC_QWEN4_VOLTA_QSA
+#include "gdn_prefill.h"
+#include "gdn_qkv.h"
+#include "gdn_serial_pipe.h"
+#include "gguf_blas_group.h"
+#include "gguf_blas_prefill.h"
+#include "gguf_decode_fast.h"
+#include "gguf_dispatch.h"
+#include "gguf_exact_group.h"
+#include "gguf_exact_q8.h"
+#include "gguf_exact_tiled.h"
+#include "gguf_kernels.h"
+#include "gguf_prefill.h"
+#include "gguf_prefill_precise.h"
+#include "gguf_routed_decode.h"
+#include "greedy_reduce.h"
+#include "mhc_mix_fast.h"
+#include "moe_down_fast.h"
+#include "moe_wmma_v2.h"
+#include "q8_direct_v2.h"
+#include "route_pair.h"
+#include "router_topk.h"
+#include "tp2_exchange.h"
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <string>
+#endif
+
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/runtime/device_api.h>
+#include <tvm/runtime/disco/disco_worker.h>
+#include <tvm/runtime/tensor.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <limits>
+#include <unordered_map>
+
+namespace mlc::llm::gguf_native {
+namespace {
+using tvm::runtime::DeviceAPI;
+using tvm::runtime::Tensor;
+
+template <typename T>
+T* Data(const Tensor& t) {
+  return reinterpret_cast<T*>(static_cast<char*>(t->data) + t->byte_offset);
+}
+
+const int32_t* Columns(const Tensor& columns) {
+  return all_columns_identity ? nullptr : Data<int32_t>(columns);
+}
+
+bool EnableTensorCorePrefill() {
+  static const bool enabled = [] {
+    const char* mode = std::getenv("MLC_NATIVE_WMMA_PREFILL");
+    return mode && std::strcmp(mode, "1") == 0;
+  }();
+  return enabled;
+}
+
+// Hybrid dispatch threshold (rows). 0 keeps the dispatchers exclusive. With a
+// positive value and the exact tiling enabled, tiles below the threshold keep
+// the same-order kernels (short prompts and chat increments stay bit-identical
+// to the reference) and only larger tiles take the tensor-core/cuBLAS path.
+int TensorCoreMinRows() {
+  static const int rows = [] {
+    const char* mode = std::getenv("MLC_NATIVE_TC_MIN_ROWS");
+    return mode ? std::max(16, std::atoi(mode)) : 0;
+  }();
+  return rows;
+}
+
+// Select independently so short expert buckets can stay on the baseline even
+// for long prompts. Never combine the exact and approximate dispatchers.
+bool ExactTiled(bool grouped) {
+  static const int mode = [] {
+    const char* value = std::getenv("MLC_NATIVE_EXACT_TILED");
+    if (!value || std::strcmp(value, "0") == 0) return 0;
+    if (std::strcmp(value, "dense") == 0) return 1;
+    if (std::strcmp(value, "group") == 0) return 2;
+    TVM_FFI_ICHECK_EQ(std::strcmp(value, "1"), 0) << "unknown MLC_NATIVE_EXACT_TILED";
+    return 3;
+  }();
+  return (mode & (grouped ? 2 : 1)) != 0;
+}
+
+bool EnablePrecisePrefill() {
+  static const bool enabled = [] {
+    const char* mode = std::getenv("MLC_NATIVE_PRECISE_PREFILL");
+    return mode && std::strcmp(mode, "1") == 0;
+  }();
+  return enabled;
+}
+
+const char* NativeDecodeMode() {
+  static const char* mode = std::getenv("MLC_NATIVE_DECODE_FAST");
+  return mode;
+}
+
+void Launch(cudaError_t code);
+
+// Exact Q8_0 SoA of the vocabulary shard, optional GDN inputs or mHC down.
+// Other graph entry points still use the untouched original packed bytes.
+bool RepackedDecode(Tensor x, Tensor packed, Tensor rows, Tensor out, int n, int k,
+                    cudaStream_t stream) {
+  static const bool head = [] {
+    const char* mode = std::getenv("MLC_NATIVE_Q8_HEAD_SOA");
+    return mode && std::strcmp(mode, "1") == 0;
+  }();
+  static const bool mhc = [] {
+    const char* mode = std::getenv("MLC_NATIVE_Q8_MHC_SOA");
+    return mode && std::strcmp(mode, "1") == 0;
+  }();
+  const bool dense = NativeDecodeMode() && std::strcmp(NativeDecodeMode(), "qwen4-dense") == 0;
+  const bool gdn = dense && n == 6176 && k == 2048 && packed->shape[0] == 13438976;
+  if (!gdn && !(head && n == 124160 && k == 2048) && !(mhc && (n == 256 || n == 260) && k == 8192)) {
+    return false;
+  }
+  struct Entry {
+    Tensor original;
+    Tensor descriptors;
+    Tensor soa;
+    cudaStream_t stream;
+  };
+  static thread_local std::unordered_map<const uint8_t*, Entry> cache;
+  static thread_local std::size_t reserved = 0;
+  const std::size_t budget = (dense ? 672 : 512) * 1024 * 1024ULL;
+  const uint8_t* key = Data<uint8_t>(packed);
+  const auto bytes = decode_fast_q8_repack_size(n, k);
+  auto it = cache.find(key);
+  if (it == cache.end()) {
+    // Allocation and the one-time repack cannot run during graph capture.
+    // Bound process-lifetime cache ownership, including when loading a new model.
+    cudaStreamCaptureStatus capture;
+    Launch(cudaStreamIsCapturing(stream, &capture));
+    if (capture != cudaStreamCaptureStatusNone || !bytes || reserved > budget || bytes > budget - reserved) return false;
+    std::size_t free, total;
+    Launch(cudaMemGetInfo(&free, &total));
+    if (free < bytes + 768 * 1024 * 1024ULL) return false;
+    auto soa = Tensor::Empty({static_cast<int64_t>(bytes)}, DLDataType{kDLUInt, 8, 1}, packed->device);
+    Launch(decode_fast_q8_repack(key, Data<int32_t>(rows), n, k, Data<uint8_t>(soa), bytes, stream));
+    it = cache.emplace(key, Entry{packed, rows, soa, stream}).first;
+    reserved += bytes;
+  }
+  const auto& entry = it->second;
+  if (entry.stream != stream || Data<int32_t>(entry.descriptors) != Data<int32_t>(rows)) return false;
+  Launch(decode_fast_repacked(Data<__half>(x), key, Data<int32_t>(rows), n, k,
+                              Data<uint8_t>(entry.soa), bytes, Data<__half>(out), stream));
+  return true;
+}
+
+bool EnableBlasPrefill() {
+  static const bool enabled = [] {
+    const char* mode = std::getenv("MLC_NATIVE_BLAS_PREFILL");
+    return mode && std::strcmp(mode, "1") == 0;
+  }();
+  return enabled;
+}
+
+int BlasGroupTile() {
+  static const int tile = [] {
+    const char* mode = std::getenv("MLC_NATIVE_BLAS_GROUP");
+    if (!mode) return 0;
+    if (std::strcmp(mode, "16") == 0) return 16;
+    if (std::strcmp(mode, "32") == 0 || std::strcmp(mode, "1") == 0) return 32;
+    if (std::strcmp(mode, "64") == 0) return 64;
+    return 0;
+  }();
+  return tile;
+}
+
+class BlasPrefill {
+ public:
+  static constexpr std::size_t kDenseScratchBytes = 32 * 1024 * 1024;
+  static constexpr std::size_t kGroupScratchBytes = 640 * 1024 * 1024;
+
+  bool Ready(cudaStream_t stream, DLDevice device, bool grouped = false) {
+    const auto reserve = grouped ? kGroupScratchBytes : kDenseScratchBytes;
+    if (!handle_) {
+      stream_ = stream;
+      device_ = device;
+      auto status = cublasCreate(&handle_);
+      TVM_FFI_ICHECK_EQ(status, CUBLAS_STATUS_SUCCESS) << "create native prefill handle";
+      status = gguf_blas_prefill_configure(handle_, stream);
+      TVM_FFI_ICHECK_EQ(status, CUBLAS_STATUS_SUCCESS) << "configure native prefill handle";
+      workspace_ = Tensor::Empty({static_cast<int64_t>(reserve)}, DLDataType{kDLUInt, 8, 1}, device);
+      capacity_ = reserve;
+    }
+    return stream == stream_ && device.device_id == device_.device_id;
+  }
+
+  void Run(const Tensor& x, const Tensor& packed, const Tensor& rows, const Tensor& columns,
+           int m, int n, int k, Tensor out) {
+    const auto status = gguf_blas_prefill_linear(
+        handle_, Data<__half>(x), Data<uint8_t>(packed), Data<int32_t>(rows), Columns(columns),
+        m, n, k, Data<__half>(out), Data<uint8_t>(workspace_), capacity_);
+    TVM_FFI_ICHECK_EQ(status, CUBLAS_STATUS_SUCCESS) << "native cuBLAS prefill failed";
+  }
+
+  void RunGroup(const Tensor& x, const Tensor& indptr, const Tensor& packed, const Tensor& rows,
+                const Tensor& columns, int m, int e, int n, int k, int tile, Tensor out) {
+    const auto status = gguf_blas_group(
+        handle_, Data<__half>(x), Data<int32_t>(indptr), Data<uint8_t>(packed),
+        Data<int32_t>(rows), Columns(columns), m, e, n, k, tile, Data<__half>(out),
+        Data<uint8_t>(workspace_), capacity_);
+    TVM_FFI_ICHECK_EQ(status, CUBLAS_STATUS_SUCCESS) << "native grouped cuBLAS prefill failed";
+  }
+
+  ~BlasPrefill() {
+    if (handle_) {
+      // This state is owned by a Disco worker thread, not shared across rank streams.
+      // The worker may already be tearing down; destructors must not throw.
+      cudaSetDevice(device_.device_id);
+      cudaStreamSynchronize(stream_);
+      cublasDestroy(handle_);
+    }
+  }
+
+ private:
+  cublasHandle_t handle_ = nullptr;
+  cudaStream_t stream_ = nullptr;
+  DLDevice device_{kDLCUDA, 0};
+  Tensor workspace_;
+  std::size_t capacity_ = 0;
+};
+
+int Extent(const Tensor& tensor, int dim) {
+  TVM_FFI_ICHECK(dim < tensor->ndim && tensor->shape[dim] > 0 &&
+                 tensor->shape[dim] <= std::numeric_limits<int>::max());
+  return static_cast<int>(tensor->shape[dim]);
+}
+
+void Type(const Tensor& tensor, int code, int bits) {
+  TVM_FFI_ICHECK(tensor.IsContiguous() && tensor->dtype.code == code &&
+                 tensor->dtype.bits == bits && tensor->dtype.lanes == 1);
+}
+
+cudaStream_t GetStream(const Tensor& packed, std::initializer_list<const Tensor*> tensors) {
+  auto device = packed->device;
+  TVM_FFI_ICHECK(device.device_type == kDLCUDA);
+  for (auto* t : tensors) {
+    TVM_FFI_ICHECK((*t)->device.device_type == kDLCUDA && (*t)->device.device_id == device.device_id);
+  }
+  auto* api = DeviceAPI::Get(device);
+  api->SetDevice(device);
+  return static_cast<cudaStream_t>(api->GetCurrentStream(device));
+}
+
+void CheckPacked(const Tensor& packed, const Tensor& rows, const Tensor& columns, int64_t n, int k) {
+  Type(packed, kDLUInt, 8);
+  Type(rows, kDLInt, 32);
+  Type(columns, kDLInt, 32);
+  TVM_FFI_ICHECK(packed->ndim == 1 && packed->shape[0] > 0 && rows->ndim == 2 &&
+                 rows->shape[0] == n && rows->shape[1] == 2 && columns->ndim == 1 &&
+                 columns->shape[0] == k);
+}
+
+void Launch(cudaError_t code) { TVM_FFI_ICHECK_EQ(code, cudaSuccess) << cudaGetErrorString(code); }
+
+void Linear(Tensor x, Tensor packed, Tensor rows, Tensor columns, Tensor out) {
+  Type(x, kDLFloat, 16);
+  Type(out, kDLFloat, 16);
+  int m = Extent(x, 0), k = Extent(x, 1), n = Extent(out, 1);
+  TVM_FFI_ICHECK(x->ndim == 2 && out->ndim == 2 && out->shape[0] == m);
+  CheckPacked(packed, rows, columns, n, k);
+  auto stream = GetStream(packed, {&x, &rows, &columns, &out});
+  if (m == 1 && !Columns(columns) && RepackedDecode(x, packed, rows, out, n, k, stream)) return;
+  const char* decode_mode = NativeDecodeMode();
+  if (m == 1 && !Columns(columns) && decode_mode && k % 32 == 0) {
+    DecodeFastMode mode = DecodeFastMode::kExact;
+    bool supported = true;
+    if (std::strcmp(decode_mode, "qwen4-dense") == 0) {
+      // Match the eight-matrix rotating benchmark. The byte length is only
+      // a dispatch hint: decode_fast checks every descriptor on the GPU.
+      const bool q8_size = packed->shape[0] == static_cast<int64_t>(n) * (k / 32) * 34;
+      static const bool direct = [] {
+        const char* opt = std::getenv("MLC_NATIVE_Q8_DIRECT");
+        return opt && std::strcmp(opt, "1") == 0;
+      }();
+      if (direct && q8_size && k == 2048 &&
+          (n == 512 || n == 2048 || n == 4608 || n == 6176 || n == 124160)) {
+        // Selected on SM70 with rotating weight buffers. Preserve the 32
+        // scalar chains even on the subwarp routes, with no SoA allocation.
+        const auto schedule = n == 512 ? Q8DirectMode::kStaged8 :
+                              n == 2048 ? Q8DirectMode::kPair16 :
+                              n == 6176 ? Q8DirectMode::kShuffle4 : Q8DirectMode::kPair8;
+        const int threads = n == 512 ? 256 : (n == 2048 || n == 4608) ? 64 : 128;
+        Launch(q8_direct_v2(Data<__half>(x), Data<uint8_t>(packed), Data<int32_t>(rows),
+                            n, k, Data<__half>(out), stream, schedule, threads));
+        return;
+      }
+      if (q8_size && k == 2048 && n == 512) mode = DecodeFastMode::kExactWarp;
+      else if (q8_size && ((k == 2048 && (n == 2048 || n == 4608 || n == 6176 || n == 124160)) ||
+                          (k == 256 && n == 2048))) mode = DecodeFastMode::kExactPair;
+      else supported = false;
+    } else if (std::strcmp(decode_mode, "qwen4") == 0) {
+      // The measured mixed GDN input projection prefers warp, while the
+      // large Q8_0 vocabulary shard benefits from coalesced pair loads.
+      if (n == 6176 && k == 2048) mode = DecodeFastMode::kExactWarp;
+      else if (n == 124160 && k == 2048) mode = DecodeFastMode::kExactPair;
+      else supported = false;
+    } else if (std::strcmp(decode_mode, "pair") == 0) mode = DecodeFastMode::kExactPair;
+    else if (std::strcmp(decode_mode, "warp") == 0) mode = DecodeFastMode::kExactWarp;
+    else if (std::strcmp(decode_mode, "exact") != 0 && std::strcmp(decode_mode, "1") != 0) supported = false;
+    if (supported) {
+      Launch(decode_fast(Data<__half>(x), Data<uint8_t>(packed), Data<int32_t>(rows), n, k,
+                         Data<__half>(out), stream, mode));
+      return;
+    }
+  }
+  const int tc_min_rows = TensorCoreMinRows();
+  if (m >= 16 && ExactTiled(false) && (!tc_min_rows || m < tc_min_rows)) {
+    static const bool tall = [] {
+      const char* mode = std::getenv("MLC_NATIVE_EXACT_Q8");
+      return mode && std::strcmp(mode, "tall") == 0;
+    }();
+    if (tall && !Columns(columns) && k % 256 == 0 &&
+        packed->shape[0] == static_cast<int64_t>(n) * (k / 32) * 34) {
+      Launch(linear_exact_q8(Data<__half>(x), Data<uint8_t>(packed), Data<int32_t>(rows), nullptr,
+                             m, n, k, Data<__half>(out), stream, ExactQ8Mode::kTall));
+      return;
+    }
+    static const bool dense_fast = [] {
+      const char* mode = std::getenv("MLC_NATIVE_DENSE_FAST");
+      return mode && std::strcmp(mode, "1") == 0;
+    }();
+    if (dense_fast) {
+      // Same mixed-row 32x16x256 schedule as the grouped experts, with a
+      // single virtual expert. Bitwise-identical to the tiling below on every
+      // tested row format; small M, gathers and unaligned views fall back.
+      Launch(linear_exact_fast(Data<__half>(x), Data<uint8_t>(packed), Data<int32_t>(rows),
+                               Columns(columns), m, n, k, Data<__half>(out), stream));
+      return;
+    }
+    Launch(linear_exact_tiled(Data<__half>(x), Data<uint8_t>(packed), Data<int32_t>(rows),
+                              Columns(columns), m, n, k, Data<__half>(out), stream));
+    return;
+  }
+  if (m >= 16 && EnablePrecisePrefill()) {
+    Launch(linear_prefill_precise(Data<__half>(x), Data<uint8_t>(packed), Data<int32_t>(rows),
+                                  Columns(columns), m, n, k, Data<__half>(out), stream));
+    return;
+  }
+  if (m >= 128 && (!tc_min_rows || m >= tc_min_rows) && (k % 8) == 0 && EnableBlasPrefill() &&
+      gguf_blas_prefill_scratch_bytes(n, k) <= BlasPrefill::kDenseScratchBytes) {
+    static thread_local BlasPrefill blas;
+    if (blas.Ready(stream, x->device)) {
+      blas.Run(x, packed, rows, columns, m, n, k, out);
+      return;
+    }
+  }
+  auto projection = (m >= 16 && (!tc_min_rows || m >= tc_min_rows) && EnableTensorCorePrefill())
+                       ? linear_prefill : linear;
+  Launch(projection(Data<__half>(x), Data<uint8_t>(packed), Data<int32_t>(rows),
+                    Columns(columns), m, n, k, Data<__half>(out), stream));
+}
+
+void Embedding(Tensor ids, Tensor packed, Tensor rows, Tensor columns, Tensor out) {
+  Type(ids, kDLInt, 32);
+  Type(out, kDLFloat, 16);
+  int m = Extent(ids, 0), k = Extent(out, 1), n = Extent(rows, 0);
+  TVM_FFI_ICHECK(ids->ndim == 1 && out->ndim == 2 && out->shape[0] == m);
+  CheckPacked(packed, rows, columns, n, k);
+  auto stream = GetStream(packed, {&ids, &rows, &columns, &out});
+  Launch(embedding(Data<int32_t>(ids), Data<uint8_t>(packed), Data<int32_t>(rows),
+                   Columns(columns), m, n, k, Data<__half>(out), stream));
+}
+
+template <bool Serial, bool Step = false>
+tvm::ffi::Array<Tensor> GdnRun(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta,
+                               Tensor state, Tensor seq_slot, Tensor hist_slot, Tensor output) {
+  for (const auto* x : {&q, &k, &v}) Type(*x, kDLFloat, 16);
+  for (const auto* x : {&gate, &beta, &state}) Type(*x, kDLFloat, 32);
+  for (const auto* x : {&seq_slot, &hist_slot}) Type(*x, kDLInt, 32);
+  const int b = Extent(q, 0), t = Extent(q, 1), history = Extent(state, 1);
+  auto shape4 = [b, t](const Tensor& x, int heads) {
+    return x->ndim == 4 && x->shape[0] == b && x->shape[1] == t &&
+           x->shape[2] == heads && x->shape[3] == 128;
+  };
+  auto shape3 = [b, t](const Tensor& x) {
+    return x->ndim == 3 && x->shape[0] == b && x->shape[1] == t && x->shape[2] == 16;
+  };
+  TVM_FFI_ICHECK(b == 1 && t <= 8192 && shape4(q, 8) && shape4(k, 8) &&
+                 shape4(v, 16) && shape3(gate) && shape3(beta) &&
+                 state->ndim == 5 && state->shape[2] == 16 && state->shape[3] == 128 &&
+                 state->shape[4] == 128 && seq_slot->ndim == 1 && seq_slot->shape[0] == b &&
+                 hist_slot->ndim == 1 && hist_slot->shape[0] == b);
+  if constexpr (Step) {
+    static_assert(Serial);
+    Type(output, kDLFloat, 32);
+    TVM_FFI_ICHECK(t == 1 && shape4(output, 16));
+  } else {
+    output = Tensor::Empty({b, t, 16, 128}, DLDataType{kDLFloat, 32, 1}, state->device);
+  }
+  auto stream = GetStream(state, {&q, &k, &v, &gate, &beta, &seq_slot, &hist_slot, &output});
+  if constexpr (Serial) {
+    // Interleave projections but preserve the serial dot order. Unlike the
+    // projected approximation below this path never forms a separate Q.K.
+    Launch(gdn_serial_pipe(Data<__half>(q), Data<__half>(k), Data<__half>(v), Data<float>(gate),
+                           Data<float>(beta), Data<float>(state), Data<int32_t>(seq_slot),
+                           Data<int32_t>(hist_slot), b, t, history, Data<float>(output), stream));
+    return {output, state};
+  }
+  // Worker-local scratch is reused only on its owning stream. Keep the
+  // recurrent output's allocation visible to the caller via the returned tuple.
+  static thread_local Tensor qk;
+  static thread_local cudaStream_t qk_stream = stream;
+  TVM_FFI_ICHECK_EQ(qk_stream, stream);
+  if (!qk.defined()) qk = Tensor::Empty({8192, 8}, DLDataType{kDLFloat, 32, 1}, state->device);
+  TVM_FFI_ICHECK_EQ(qk->device.device_id, state->device.device_id);
+  Launch(gdn_prefill(Data<__half>(q), Data<__half>(k), Data<__half>(v), Data<float>(gate),
+                     Data<float>(beta), Data<float>(state), Data<int32_t>(seq_slot),
+                     Data<int32_t>(hist_slot), b, t, history, GdnPrefillHistory::kFinal,
+                     GdnPrefillMath::kProjected, Data<float>(qk), Data<float>(output), stream));
+  return {output, state};
+}
+
+template <bool Serial>
+tvm::ffi::Array<Tensor> GdnPrefill(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta,
+                                   Tensor state, Tensor seq_slot, Tensor hist_slot) {
+  return GdnRun<Serial>(q, k, v, gate, beta, state, seq_slot, hist_slot, Tensor());
+}
+
+template <bool Group>
+void Experts(Tensor x, Tensor routing, int e, Tensor packed, Tensor rows, Tensor columns, Tensor out) {
+  Type(x, kDLFloat, 16);
+  Type(routing, kDLInt, 32);
+  Type(out, kDLFloat, 16);
+  int x_rows = Extent(x, 0), k = Extent(x, 1), m = Extent(out, 0), n = Extent(out, 1);
+  TVM_FFI_ICHECK(e > 0 && x->ndim == 2 && out->ndim == 2);
+  CheckPacked(packed, rows, columns, static_cast<int64_t>(n) * e, k);
+  auto stream = GetStream(packed, {&x, &routing, &rows, &columns, &out});
+  if constexpr (Group) {
+    TVM_FFI_ICHECK(x_rows == m && routing->ndim == 1 && routing->shape[0] == e + 1);
+    if (m >= 8LL * e && ExactTiled(true) &&
+        (!TensorCoreMinRows() || m < 8LL * TensorCoreMinRows())) {
+      static const bool fast = [] {
+        const char* mode = std::getenv("MLC_NATIVE_EXACT_GROUP");
+        return mode && std::strcmp(mode, "1") == 0;
+      }();
+      const auto project = fast ? moe_group_exact_fast : moe_group_exact_tiled;
+      Launch(project(Data<__half>(x), Data<int32_t>(routing), Data<uint8_t>(packed),
+                     Data<int32_t>(rows), Columns(columns), m, e, n, k, Data<__half>(out), stream));
+      return;
+    }
+    const int tile = BlasGroupTile();
+    if (tile && m >= 8LL * e && !EnablePrecisePrefill()) {
+      const auto bytes = gguf_blas_group_scratch_bytes(m, e, n, k, tile);
+      if (bytes > 0 && bytes <= BlasPrefill::kGroupScratchBytes) {
+        static thread_local BlasPrefill blas_group;
+        if (blas_group.Ready(stream, x->device, true)) {
+          blas_group.RunGroup(x, routing, packed, rows, columns, m, e, n, k, tile, out);
+          return;
+        }
+      }
+    }
+    static const bool wmma_v2 = [] {
+      const char* opt = std::getenv("MLC_NATIVE_GROUP_WMMA_V2");
+      return opt && std::strcmp(opt, "1") == 0;
+    }();
+    const auto tensor_project = wmma_v2 ? moe_group_prefill_v2 : moe_group_prefill;
+    auto projection = m >= 2LL * e && EnablePrecisePrefill() ? moe_group_prefill_precise
+                      : m >= 2LL * e && EnableTensorCorePrefill() ? tensor_project : moe_group;
+    Launch(projection(Data<__half>(x), Data<int32_t>(routing), Data<uint8_t>(packed),
+                      Data<int32_t>(rows), Columns(columns), m, e, n, k,
+                      Data<__half>(out), stream));
+  } else {
+    TVM_FFI_ICHECK((x_rows == 1 || x_rows == m) && routing->ndim == 2 &&
+                   routing->shape[0] == 1 && routing->shape[1] == m);
+    static const bool fast_down = [] {
+      const char* opt = std::getenv("MLC_NATIVE_DOWN_PAIR");
+      return opt && std::strcmp(opt, "1") == 0;
+    }();
+    const auto project = fast_down ? moe_down_fast : moe_gemv;
+    Launch(project(Data<__half>(x), Data<int32_t>(routing), Data<uint8_t>(packed),
+                   Data<int32_t>(rows), Columns(columns), m, x_rows, e, n, k,
+                   Data<__half>(out), stream));
+  }
+}
+
+void MhcDownSilu(Tensor x, Tensor packed, Tensor rows, Tensor columns, Tensor act,
+                 tvm::ffi::Optional<Tensor> inject = std::nullopt) {
+  Type(x, kDLFloat, 16);
+  Type(act, kDLFloat, 16);
+  TVM_FFI_ICHECK(x->ndim == 2 && x->shape[0] == 1 && x->shape[1] == 8192 &&
+                 act->ndim == 2 && act->shape[0] == 1 && act->shape[1] == 256);
+  const int n = inject.has_value() ? 260 : 256;
+  CheckPacked(packed, rows, columns, n, 8192);
+  if (inject.has_value()) {
+    const auto& raw = inject.value();
+    Type(raw, kDLFloat, 16);
+    TVM_FFI_ICHECK(raw->ndim == 2 && raw->shape[0] == 1 && raw->shape[1] == 4);
+    auto stream = GetStream(packed, {&x, &rows, &columns, &act, &raw});
+    Launch(mhc_down_silu(Data<__half>(x), Data<uint8_t>(packed), Data<int32_t>(rows),
+                          Columns(columns), n, Data<__half>(act), Data<__half>(raw), stream));
+  } else {
+    auto stream = GetStream(packed, {&x, &rows, &columns, &act});
+    Launch(mhc_down_silu(Data<__half>(x), Data<uint8_t>(packed), Data<int32_t>(rows),
+                          Columns(columns), n, Data<__half>(act), nullptr, stream));
+  }
+}
+
+#ifdef __linux__
+struct LocalExchange {
+  void* host = nullptr;
+  void* mapped = nullptr;
+  uint32_t* state = nullptr;
+  int device = -1;
+  cudaStream_t stream = nullptr;
+  bool pinned = false, bound = false;
+
+  void Reset() noexcept {
+    if (device >= 0) cudaSetDevice(device);
+    if (bound) cudaStreamSynchronize(stream);
+    if (state) cudaFree(state);
+    if (pinned) cudaHostUnregister(host);
+    if (host) munmap(host, kExchangeBytes);
+    state = nullptr;
+    host = mapped = nullptr;
+    device = -1;
+    stream = nullptr;
+    pinned = bound = false;
+  }
+  ~LocalExchange() { Reset(); }
+};
+thread_local LocalExchange exchange;
+
+int64_t ExchangeOpen(tvm::ffi::String file) {
+  const std::string path(file.data(), file.size()), prefix = "/dev/shm/mlc-qwen4-";
+  TVM_FFI_ICHECK(!exchange.host && path.compare(0, prefix.size(), prefix) == 0 &&
+                 path.find('/', prefix.size()) == std::string::npos && path.find('\0') == std::string::npos);
+  auto* worker = tvm::runtime::DiscoWorker::ThreadLocal();
+  TVM_FFI_ICHECK(worker && worker->num_workers == 2 && worker->num_groups == 1);
+  const int fd = open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+  TVM_FFI_ICHECK(fd >= 0);
+  struct stat st{};
+  bool valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+               (st.st_mode & 0777) == 0600 && st.st_size == kExchangeBytes && st.st_nlink == 1;
+  void* ptr = valid ? mmap(nullptr, kExchangeBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+  close(fd);
+  TVM_FFI_ICHECK(ptr != MAP_FAILED);
+  exchange.host = ptr;
+  exchange.device = worker->default_device.device_id;
+  Launch(cudaSetDevice(exchange.device));
+  Launch(cudaHostRegister(ptr, kExchangeBytes, cudaHostRegisterMapped));
+  exchange.pinned = true;
+  Launch(cudaHostGetDevicePointer(&exchange.mapped, ptr, 0));
+  Launch(cudaMalloc(reinterpret_cast<void**>(&exchange.state), 2 * sizeof(uint32_t)));
+  Launch(cudaMemset(exchange.state, 0, 2 * sizeof(uint32_t)));
+  Launch(cudaDeviceSynchronize());
+  return worker->worker_id;
+}
+
+void ExchangeSum(Tensor x, Tensor out) {
+  auto* worker = tvm::runtime::DiscoWorker::ThreadLocal();
+  TVM_FFI_ICHECK(worker && worker->num_workers == 2 && worker->num_groups == 1 &&
+                 exchange.state && exchange.device == x->device.device_id);
+  for (const Tensor* t : {&x, &out}) {
+    Type(*t, kDLFloat, 16);
+    TVM_FFI_ICHECK((*t)->ndim == 3 && (*t)->shape[0] == 1 && (*t)->shape[1] == 1 &&
+                   (*t)->shape[2] == 2048);
+  }
+  auto stream = GetStream(x, {&out});
+  TVM_FFI_ICHECK(!exchange.bound || exchange.stream == stream);
+  exchange.bound = true;
+  exchange.stream = stream;
+  Launch(tp2_exchange(exchange.mapped, worker->worker_id, Data<__half>(x), Data<__half>(out),
+                      exchange.state, stream));
+}
+
+int64_t ExchangeClose() {
+  TVM_FFI_ICHECK(exchange.state);
+  Launch(cudaSetDevice(exchange.device));
+  Launch(cudaStreamSynchronize(exchange.stream));
+  uint32_t status[2]{};
+  Launch(cudaMemcpy(status, exchange.state, sizeof(status), cudaMemcpyDeviceToHost));
+  exchange.Reset();
+  TVM_FFI_ICHECK(status[1] == 0) << "TP2 exchange timeout at epoch " << status[1];
+  return status[0];
+}
+#endif
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  tvm::ffi::reflection::GlobalDef()
+      .def("mlc.gguf_native.capture.gdn_qkv", [](Tensor x, Tensor q, Tensor k, Tensor v) {
+        for (const auto* t : {&x, &q, &k, &v}) Type(*t, kDLFloat, 16);
+        TVM_FFI_ICHECK(x->ndim == 3 && x->shape[0] == 1 && x->shape[1] == 1 && x->shape[2] == 4096);
+        for (const auto* t : {&q, &k, &v}) {
+          TVM_FFI_ICHECK((*t)->ndim == 4 && (*t)->shape[0] == 1 && (*t)->shape[1] == 1 &&
+                         (*t)->shape[2] == (t == &v ? 16 : 8) && (*t)->shape[3] == 128);
+        }
+        auto s = GetStream(x, {&q, &k, &v});
+        Launch(gdn_qkv(Data<__half>(x), Data<__half>(q), Data<__half>(k), Data<__half>(v), s));
+      })
+#ifdef __linux__
+      .def("mlc.qwen4.tp2_exchange.open", ExchangeOpen)
+      .def("mlc.qwen4.tp2_exchange.close", ExchangeClose)
+      .def("vm.builtin.mlc_gguf_native_tp2_sum", ExchangeSum)
+#endif
+      .def("vm.builtin.mlc_gguf_native_routed_swiglu",
+           [](Tensor x, Tensor route, Tensor packed, Tensor rows, Tensor columns, Tensor out) {
+             Type(x, kDLFloat, 16);
+             Type(route, kDLInt, 32);
+             Type(out, kDLFloat, 16);
+             TVM_FFI_ICHECK(x->ndim == 2 && x->shape[0] == 1 && x->shape[1] == 2048 &&
+                            route->ndim == 2 && route->shape[0] == 1 && route->shape[1] == 8 &&
+                            out->ndim == 2 && out->shape[0] == 8 && out->shape[1] == 256);
+             CheckPacked(packed, rows, columns, 256 * 512, 2048);
+             const auto stream = GetStream(packed, {&x, &route, &rows, &columns, &out});
+             static const bool pair = [] {
+               const char* opt = std::getenv("MLC_NATIVE_ROUTE_PAIR");
+               return opt && std::strcmp(opt, "1") == 0;
+             }();
+             const auto project = pair ? route_pair : moe_gate_up_swiglu;
+             Launch(project(Data<__half>(x), Data<int32_t>(route), Data<uint8_t>(packed),
+                            Data<int32_t>(rows), Columns(columns), Data<__half>(out), stream));
+           })
+      .def("vm.builtin.mlc_gguf_native_mhc_up_mix",
+           [](Tensor act, Tensor normed, Tensor packed, Tensor rows, Tensor columns, Tensor out) {
+             for (const auto* x : {&act, &normed, &out}) Type(*x, kDLFloat, 16);
+             const auto shape = [](const Tensor& x, int n) {
+               return x->ndim == 2 && x->shape[0] == 1 && x->shape[1] == n;
+             };
+             TVM_FFI_ICHECK(shape(act, 256) && shape(normed, 8192) && shape(out, 2048));
+             CheckPacked(packed, rows, columns, 8192, 256);
+             auto stream = GetStream(packed, {&act, &normed, &rows, &columns, &out});
+             static const bool vector_mix = [] {
+               const char* opt = std::getenv("MLC_NATIVE_MIX_VECTOR");
+               return opt && std::strcmp(opt, "1") == 0;
+             }();
+             const auto mix = vector_mix ? mhc_mix_fast : mhc_up_mix;
+             Launch(mix(Data<__half>(act), Data<__half>(normed), Data<uint8_t>(packed),
+                        Data<int32_t>(rows), Columns(columns), Data<__half>(out), stream));
+           })
+      .def("vm.builtin.mlc_gguf_native_mhc_down_silu",
+           [](Tensor x, Tensor packed, Tensor rows, Tensor columns, Tensor act) {
+             MhcDownSilu(x, packed, rows, columns, act);
+           })
+      .def("vm.builtin.mlc_gguf_native_mhc_down_inject_silu",
+           [](Tensor x, Tensor packed, Tensor rows, Tensor columns, Tensor act, Tensor inject) {
+             MhcDownSilu(x, packed, rows, columns, act, inject);
+           })
+      .def("vm.builtin.mlc_gguf_native_vocab_top1",
+           [](Tensor logits, int active_vocab, Tensor out) {
+             Type(logits, kDLFloat, 16);
+             Type(out, kDLInt, 32);
+             auto* worker = tvm::runtime::DiscoWorker::ThreadLocal();
+             const int n = Extent(logits, 2);
+             TVM_FFI_ICHECK(worker->num_workers == 2 && worker->num_groups == 1 &&
+                            logits->ndim == 3 && logits->shape[0] == 1 && logits->shape[1] == 1 &&
+                            n <= std::numeric_limits<int>::max() / 2 &&
+                            active_vocab > 0 && active_vocab <= 2 * n &&
+                            out->ndim == 1 && out->shape[0] == 1);
+             const auto stream = GetStream(logits, {&out});
+             const int offset = worker->worker_id * n;
+             const int count = std::max(0, std::min(n, active_vocab - offset));
+             static thread_local Tensor work, local, pairs;
+             if (!work.defined()) {
+               const DLDataType i32{kDLInt, 32, 1};
+               work = Tensor::Empty({kGreedyScratchWords}, i32, logits->device);
+               local = Tensor::Empty({2}, i32, logits->device);
+               pairs = Tensor::Empty({4}, i32, logits->device);
+             }
+             TVM_FFI_ICHECK_EQ(work->device.device_id, logits->device.device_id);
+             Launch(greedy_local(Data<__half>(logits), count, offset, Data<int32_t>(work),
+                                 Data<int32_t>(local), stream));
+             static const auto allgather = tvm::ffi::Function::GetGlobalRequired("runtime.disco.allgather");
+             allgather(local, true, pairs);
+             Launch(greedy_merge_two(Data<int32_t>(pairs), Data<int32_t>(out), stream));
+           })
+      .def("vm.builtin.mlc_qwen4_gdn_prefill_projected", GdnPrefill<false>)
+      .def("vm.builtin.mlc_qwen4_gdn_prefill_serial_pipe", GdnPrefill<true>)
+      .def("mlc.gguf_native.capture.gdn_step", GdnRun<true, true>)
+      .def("vm.builtin.mlc_gguf_native_router_topk",
+           [](Tensor logits, Tensor scores, Tensor indices) {
+             Type(logits, kDLFloat, 16);
+             Type(scores, kDLFloat, 32);
+             Type(indices, kDLInt, 32);
+             const int m = Extent(logits, 0);
+             TVM_FFI_ICHECK(logits->ndim == 2 && logits->shape[1] == 256 &&
+                            scores->ndim == 2 && scores->shape[0] == m && scores->shape[1] == 8 &&
+                            indices->ndim == 2 && indices->shape[0] == m && indices->shape[1] == 8);
+             const auto stream = GetStream(logits, {&scores, &indices});
+             Launch(router_topk(Data<__half>(logits), m, Data<float>(scores), Data<int32_t>(indices),
+                                stream));
+           })
+       .def("vm.builtin.mlc_gguf_native_linear", Linear)
+      .def("mlc.gguf_native.capture.linear",
+           [](Tensor x, Tensor packed, Tensor rows, Tensor columns, Tensor out) {
+             TVM_FFI_ICHECK_EQ(Extent(x, 0), 1);
+             Linear(x, packed, rows, columns, out);
+           })
+       .def("vm.builtin.mlc_gguf_native_embedding", Embedding)
+       .def("vm.builtin.mlc_gguf_native_moe_gemv", Experts<false>)
+      .def("mlc.gguf_native.capture.moe_gemv", Experts<false>)
+       .def("vm.builtin.mlc_gguf_native_moe_group", Experts<true>);
+  // Explicit graph-safe aliases only for stateless singleton kernels. Keep
+  // all mailbox operations, dynamic KV accesses and disk lookups outside.
+  for (const char* op : {"mhc_down_silu", "mhc_down_inject_silu", "mhc_up_mix",
+                         "routed_swiglu", "router_topk"}) {
+    tvm::ffi::Function::SetGlobal(std::string("mlc.gguf_native.capture.") + op,
+        tvm::ffi::Function::GetGlobalRequired(std::string("vm.builtin.mlc_gguf_native_") + op));
+  }
+}
+}  // namespace
+}  // namespace mlc::llm::gguf_native
+#endif

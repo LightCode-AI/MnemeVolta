@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/env.sh"
+cd "$QV_ROOT"
+[[ $# == 0 ]] || { echo '用法：bash build/graph.sh' >&2; exit 2; }
+[[ ! -e work/graph && ! -L work/graph ]] || { echo '拒绝覆盖 work/graph' >&2; exit 2; }
+libs=(work/tvm-build/libtvm{,_runtime}.so work/mlc-build/libmlc_llm{,_module}.so)
+metadata=(work/model/{mlc-chat-config.json,mlc-disk-tables.json,tokenizer.json,gguf-native-layout.json}
+          work/model/shard-{0,1}/tensor-cache.json)
+for file in "$QV_PYTHON" "$CUDA_HOME/bin/nvcc" "${libs[@]}" "${metadata[@]}"; do
+    [[ -s $file ]] || { echo "缺少文件：$file" >&2; exit 2; }
+done
+"$QV_PYTHON" build/prepare.py --verify-model
+unset MLC_MULTI_ARCH QWEN4_SM70_GDN_PROJECTED QWEN4_BATCH_VERIFY QWEN4_DEBUG
+unset QWEN4_HOST_PLE_DECODE QWEN4_LOCAL_TOP1 QWEN4_NGRAM_SHARDS
+export QWEN4_NATIVE_GGUF_LAYOUT="$QV_MODEL/gguf-native-layout.json"
+export QWEN4_VOLTA_LONG_CACHE=1 QWEN4_DFLASH2_TARGET=1 MLC_MOE_GEMM_V2=0
+export QWEN4_NATIVE_CAPTURE_WEIGHTS=1 QWEN4_VOLTA_ROUTER_TOPK=1 QWEN4_TP2_EXCHANGE=1
+export QWEN4_NATIVE_ROUTED_SWIGLU=1 QWEN4_MHC_FUSED_SILU=1 QWEN4_MHC_FUSED_UP=1
+export QWEN4_SM70_GDN_SERIAL_PIPE=1 QWEN4_SM70_QKV_NORM=1 QWEN4_SM70_GDN_V_TILE=16
+export QWEN4_CAPTURE_FUSED=1 QWEN4_SM70_GDN_STEP=1
+opt='flashinfer=0;cublas_gemm=0;faster_transformer=0;cudagraph=1;cutlass=0;ipc_allreduce_strategy=NONE'
+"$QV_PYTHON" - <<'PY'
+import tvm
+for i in range(2):
+    card = tvm.cuda(i)
+    if not card.exist or str(card.compute_version) != '7.0':
+        raise SystemExit(f'cuda:{i} 不可用或不是 SM70，请检查 CUDA_VISIBLE_DEVICES')
+    print(i, card.device_name, card.compute_version)
+PY
+stage=$(mktemp -d "$QV_WORK/.graph-XXXXXXXX")
+echo "编译日志：$stage/compile.log"
+cp "$QV_MODEL/mlc-chat-config.json" "$stage/"
+"$QV_PYTHON" -m mlc_llm compile "$stage/mlc-chat-config.json" --device cuda:1 --opt "$opt" \
+    --output "$stage/${QV_GRAPH##*/}" 2>&1 | tee "$stage/compile.log"
+test -s "$stage/${QV_GRAPH##*/}"
+mv -nT -- "$stage" work/graph
+[[ ! -d $stage ]] || { echo '目标目录已存在，未发布' >&2; exit 2; }
+sha256sum work/graph/qwen4-v100-native.so "${libs[@]}" "${metadata[@]}" > work/graph/BUILD.sha256
+sha256sum -c work/graph/BUILD.sha256

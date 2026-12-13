@@ -1,0 +1,679 @@
+// SPDX-License-Identifier: Apache-2.0
+#ifdef MLC_QWEN4_VOLTA_QSA
+
+#include <tvm/ffi/function.h>
+#include <tvm/ffi/container/array.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/runtime/device_api.h>
+#include <tvm/runtime/disco/disco_worker.h>
+#include <tvm/runtime/logging.h>
+#include <tvm/runtime/tensor.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "volta_attention.h"
+#include "volta_seal_codec.h"
+#include "cptc_table.h"
+#include "../gguf_native/greedy_reduce.h"
+#include <cuda_profiler_api.h>
+
+namespace mlc::llm {
+namespace {
+using tvm::ffi::Object;
+using tvm::ffi::ObjectRef;
+using tvm::ffi::String;
+using tvm::runtime::DeviceAPI;
+using tvm::runtime::Tensor;
+using namespace volta_kv;
+
+constexpr DLDataType kFloat16{kDLFloat, 16, 1};
+constexpr DLDataType kFloat32{kDLFloat, 32, 1};
+constexpr DLDataType kInt32{kDLInt, 32, 1};
+constexpr DLDataType kUInt8{kDLUInt, 8, 1};
+constexpr DLDataType kInt8{kDLInt, 8, 1};
+constexpr int kQSAQueryTile = 8;
+constexpr int kGQAQueryTile = 16;
+constexpr int kMaxBulkAppend = 8192;
+
+template <typename T>
+T* ptr(const Tensor& t) {
+  return reinterpret_cast<T*>(static_cast<char*>(t->data) + t->byte_offset);
+}
+
+void CheckCUDA(cudaError_t result) {
+  TVM_FFI_ICHECK_EQ(result, cudaSuccess) << cudaGetErrorString(result);
+}
+
+bool SameType(DLDataType x, DLDataType y) {
+  return x.code == y.code && x.bits == y.bits && x.lanes == y.lanes;
+}
+
+struct Layer {
+  Tensor ksink, vsink, ktail, vtail, index_raw, pool;
+  Tensor packed_k, packed_v, scale_k, scale_v, mean_k, mean_v;
+  Tensor mirror_k, mirror_v;
+  int sealed_until = kSink;
+};
+
+struct Slot {
+  int length = 0;
+  int rewind_floor = 0;
+  std::vector<Layer> layers;
+};
+
+class LongCacheObj : public Object {
+ public:
+  LongCacheObj(DLDevice device, int layers, int slots, int context, int max_append,
+               float theta, int rotary_dim, int budget, float eps, String format)
+      : device_(device), layers_(layers), context_(context), max_append_(max_append),
+        theta_(theta), rotary_dim_(rotary_dim), groups_(budget / kIndexGroup), eps_(eps) {
+    TVM_FFI_ICHECK(device.device_type == kDLCUDA);
+    TVM_FFI_ICHECK(layers > 0 && layers <= 64 && slots > 0 && slots <= 2);
+    TVM_FFI_ICHECK(context >= 16 && context <= 524288);
+    TVM_FFI_ICHECK(max_append >= 8 && max_append <= kMaxBulkAppend && max_append <= context);
+    TVM_FFI_ICHECK(budget > 0 && budget <= 2048 && budget % kIndexGroup == 0);
+    TVM_FFI_ICHECK(rotary_dim >= 0 && rotary_dim <= kIndexDim && rotary_dim % 2 == 0);
+    TVM_FFI_ICHECK(std::isfinite(theta) && theta > 1.0f && std::isfinite(eps) && eps > 0.0f);
+    if (format == "seal4") { bits_k_ = 4; bits_v_ = 4; }
+    else if (format == "seal42") { bits_k_ = 4; bits_v_ = 2; }
+    else if (format == "seal2") { bits_k_ = 2; bits_v_ = 2; }
+    else TVM_FFI_ICHECK(format == "float16") << "unknown target KV format: " << format;
+    const char* mirror = std::getenv("MLC_SEAL_DECODE_MIRROR");
+    // Keep the long-context deployment compressed; the small-context mirror
+    // is only an exact memoization of decoder output, not an unquantized cache.
+    mirror_ = bits_k_ && context_ > kSink && context_ <= 16384 &&
+              mirror && std::strcmp(mirror, "1") == 0;
+    const char* direct = std::getenv("MLC_SEAL_DIRECT_ATTENTION");
+    direct_mirror_ = mirror_ && direct && std::strcmp(direct, "1") == 0;
+    tile_append_ = bits_k_ ? std::min(max_append_, kSealCold - kBlock) : max_append_;
+    // The direct reader does not materialize [query, position, D] arrays.
+    // Reuse that memory budget to batch QSA/GQA over the current seal tile.
+    // Preserve per-query causal bounds and seal visibility in both kernels.
+    const char* batch = std::getenv("MLC_VOLTA_BATCH_ATTENTION");
+    if (direct_mirror_ && batch && std::strcmp(batch, "1") == 0) {
+      qsa_tile_ = tile_append_;
+      // Every query row is independent, so the split FP32 workspace only has
+      // to cover one launch. Batching a whole 8192-row tile would reserve
+      // 1.16 GiB per rank for that workspace; cap the GQA batch at the row
+      // count measured fastest by volta_attention_batch_test instead.
+      int gqa_rows = 224;
+      if (const char* cap = std::getenv("MLC_VOLTA_GQA_ROWS")) {
+        gqa_rows = std::max(1, std::min(tile_append_, std::atoi(cap)));
+      }
+      gqa_tile_ = std::min(tile_append_, gqa_rows);
+    }
+    tail_capacity_ = bits_k_ ? (tile_append_ + 256 + 16 + 15) / 16 * 16 : context;
+    stride_ = budget + kIndexGroup - 1;
+    pool_groups_ = (context + kIndexGroup - 1) / kIndexGroup;
+    // Long-cache compute scratch is shared by slots and reused across layers;
+    // it is bounded by the prefill chunk, not the logical context length.
+    DeviceAPI::Get(device_)->SetDevice(device_);
+    const char* rope = std::getenv("MLC_VOLTA_ROPE_TABLE");
+    if (rotary_dim_ > 0 && rope && std::strcmp(rope, "1") == 0) {
+      // Bound memory independently of capacity. Cross-boundary launches use
+      // the original FP64 coefficients for the entire tile, never wrap angles.
+      const int prefix = std::min(context_, 32768 + 512);
+      rope_table_ = Tensor::Empty({prefix, rotary_dim_}, kFloat32, device_);
+      CheckCUDA(make_rope_table(ptr<float>(rope_table_), prefix, rotary_dim_, theta_, Stream()));
+    }
+    const char* pair = std::getenv("MLC_SEAL_PAIR_GATHER");
+    pair_gather_ = !mirror_ && bits_k_ == 4 && bits_v_ == 4 && pair && std::strcmp(pair, "1") == 0;
+    if (bits_k_) {
+      auto table = MakeCPTCTable();
+      std::array<__half, 1024> fp16{};
+      for (size_t i = 0; i < table.size(); ++i) fp16[i] = __float2half_rn(table[i]);
+      auto signs = MakeCPTCSigns();
+      seal_table_ = Tensor::Empty({1024}, kFloat16, device_);
+      seal_signs_ = Tensor::Empty({256}, kInt8, device_);
+      seal_table_.CopyFromBytes(fp16.data(), sizeof(fp16));
+      seal_signs_.CopyFromBytes(signs.data(), sizeof(signs));
+    }
+    q_rot_ = Tensor::Empty({tile_append_, kQueryHeads, kHeadDim}, kFloat16, device_);
+    q_index_rot_ = Tensor::Empty({tile_append_, kIndexHeads, kIndexDim}, kFloat16, device_);
+    positions_ = Tensor::Empty({tile_append_, stride_}, kInt32, device_);
+    if (bits_k_ && !mirror_) {
+      packed_positions_ = Tensor::Empty({tile_append_, stride_}, kInt32, device_);
+      dense_positions_ = Tensor::Empty({tile_append_, stride_}, kInt32, device_);
+    }
+    const int gather_rows = std::min(max_append, gqa_tile_);
+    if (!direct_mirror_) {
+      gathered_k_ = Tensor::Empty({gather_rows, stride_, kHeadDim}, kFloat16, device_);
+      gathered_v_ = Tensor::Empty({gather_rows, stride_, kHeadDim}, kFloat16, device_);
+    }
+    work_ = Tensor::Empty({static_cast<int64_t>(attention_workspace(gather_rows, stride_))},
+                          kFloat32, device_);
+    select_bytes_ = select_scratch_bytes(std::min(max_append, qsa_tile_), pool_groups_);
+    select_work_ = Tensor::Empty({static_cast<int64_t>((select_bytes_ + 3) / 4)}, kInt32, device_);
+    // The two gather buffers normally hold one independent list of K/V per
+    // query. For a bulk append, unpack the sealed prefix only once for this
+    // layer and address it by position. No bytes survive as a persistent KV
+    // mirror: both buffers are overwritten by the next layer or singleton.
+    const char* reuse = std::getenv("MLC_SEAL_REUSE_GATHER");
+    if (!mirror_ && bits_k_ == 4 && bits_v_ == 4 && reuse && std::strcmp(reuse, "1") == 0) {
+      reuse_positions_ = gather_rows * stride_;
+      // QSA finishes on the same stream before the split partials start.
+      // Reuse its scratch rather than growing the decode working set.
+      const size_t per_row = attention_workspace(1, stride_) * sizeof(float);
+      reuse_rows_ = std::min<size_t>(tile_append_, select_bytes_ / per_row);
+    }
+    slots_.resize(slots);
+  }
+
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("mlc.Qwen4LongCache", LongCacheObj, Object);
+
+  void Begin(int slot, int rows, bool provisional) {
+    CheckSlot(slot);
+    TVM_FFI_ICHECK(active_slot_ == -1 && !waiting_accept_)
+        << "finish or explicitly resolve the previous append before starting another";
+    Slot& st = slots_[slot];
+    TVM_FFI_ICHECK(rows > 0 && rows <= max_append_ && st.length + rows <= context_);
+    TVM_FFI_ICHECK(!provisional || rows <= 8) << "speculative append exceeds verify width";
+    DeviceAPI::Get(device_)->SetDevice(device_);
+    if (st.layers.empty()) Allocate(st);
+    active_slot_ = slot;
+    n_rows_ = rows;
+    provisional_ = provisional;
+    layer_cursor_ = 0;
+  }
+
+  void End() {
+    TVM_FFI_ICHECK(active_slot_ >= 0 && layer_cursor_ == layers_ && !waiting_accept_)
+        << "all attention layers must finish before ending a block";
+    if (provisional_) {
+      waiting_accept_ = true;
+    } else {
+      Advance(n_rows_);
+      ClearActive();
+    }
+  }
+
+  void Accept(int keep) {
+    TVM_FFI_ICHECK(waiting_accept_ && active_slot_ >= 0 && keep >= 0 && keep <= n_rows_);
+    Advance(keep);
+    ClearActive();
+  }
+
+  // Validation failure before End must not make any tentative data visible.
+  void Abort() {
+    TVM_FFI_ICHECK(active_slot_ >= 0);
+    ClearActive();
+  }
+
+  void Reset(int slot) {
+    CheckSlot(slot);
+    TVM_FFI_ICHECK(active_slot_ == -1);
+    Slot& s = slots_[slot];
+    s.length = 0;
+    s.rewind_floor = 0;
+    for (Layer& layer : s.layers) layer.sealed_until = kSink;
+  }
+
+  void Release() {
+    TVM_FFI_ICHECK(active_slot_ == -1) << "cannot release a cache with a pending append";
+    auto* api = DeviceAPI::Get(device_);
+    api->SetDevice(device_);
+    api->StreamSync(device_, Stream());
+    // Clear storage explicitly. Disco references to this object can outlive
+    // the local Python binding to it, e.g. while a VM still holds arguments.
+    slots_.clear();
+    q_rot_ = q_index_rot_ = positions_ = gathered_k_ = gathered_v_ = work_ = select_work_ = Tensor();
+    packed_positions_ = dense_positions_ = Tensor();
+    seal_table_ = seal_signs_ = rope_table_ = Tensor();
+  }
+
+  int Length(int slot) const {
+    CheckSlot(slot);
+    return slots_[slot].length;
+  }
+
+  int Available(int slot) const { return Length(slot) - slots_[slot].rewind_floor; }
+
+  // Count only backing tensors of this slot, excluding shared compute scratch.
+  // A configured but unallocated slot reports zero.
+  int64_t ResidentBytes(int slot) const {
+    CheckSlot(slot);
+    int64_t bytes = 0;
+    for (const auto& l : slots_[slot].layers) {
+      for (const auto* t : {&l.ksink, &l.vsink, &l.ktail, &l.vtail, &l.index_raw, &l.pool,
+                            &l.packed_k, &l.packed_v, &l.scale_k, &l.scale_v, &l.mean_k,
+                            &l.mean_v, &l.mirror_k, &l.mirror_v}) {
+        if (!t->defined()) continue;
+        const auto* arr = t->operator->();
+        TVM_FFI_ICHECK(arr->device.device_type == kDLCUDA && arr->device.device_id == device_.device_id);
+        int64_t size = arr->dtype.bits / 8 * arr->dtype.lanes;
+        for (int d = 0; d < arr->ndim; ++d) size *= arr->shape[d];
+        bytes += size;
+      }
+    }
+    return bytes;
+  }
+
+  void Rollback(int slot, int count) {
+    CheckSlot(slot);
+    TVM_FFI_ICHECK(active_slot_ == -1 && count >= 0 && count <= Available(slot));
+    slots_[slot].length -= count;
+  }
+
+  void Run(int layer, const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& index_q,
+           const Tensor& index_k, const Tensor& index_weight, const Tensor& out) {
+    TVM_FFI_ICHECK(active_slot_ >= 0 && !waiting_accept_ && layer == layer_cursor_ && layer < layers_);
+    const int rows = n_rows_;
+    for (const Tensor* t : {&q, &k, &v, &index_q, &index_k, &index_weight, &out}) CheckTensor(*t);
+    CheckShape(q, rows, kQueryHeads, kHeadDim);
+    CheckShape(k, rows, 1, kHeadDim);
+    CheckShape(v, rows, 1, kHeadDim);
+    CheckShape(index_q, rows, kIndexHeads, kIndexDim);
+    CheckShape(index_k, rows, 1, kIndexDim);
+    CheckShape(out, rows, kQueryHeads, kHeadDim);
+    TVM_FFI_ICHECK(index_weight->ndim == 1 && index_weight->shape[0] == kIndexDim);
+    Slot& slot = slots_[active_slot_];
+    DeviceAPI::Get(device_)->SetDevice(device_);
+    const auto stream = Stream();
+    int unpacked = kSink;
+    const bool reuse = reuse_rows_ > 0 && rows >= 64 &&
+                       slot.length + rows <= kSink + reuse_positions_;
+    for (int i = 0; i < rows; i += tile_append_) {
+      // Verify fits in a single tile, so only an ordinary bulk append can
+      // seal rows written by an earlier tile of this same layer.
+      RunTile(slot.layers[layer], slot.length + i, std::min(rows - i, tile_append_),
+              ptr<__half>(q) + i * kQueryHeads * kHeadDim, ptr<__half>(k) + i * kHeadDim,
+              ptr<__half>(v) + i * kHeadDim, ptr<__half>(index_q) + i * kIndexHeads * kIndexDim,
+              ptr<__half>(index_k) + i * kIndexDim, ptr<__half>(index_weight),
+              ptr<__half>(out) + i * kQueryHeads * kHeadDim, stream, reuse ? &unpacked : nullptr);
+    }
+    CheckCUDA(cudaGetLastError());
+    ++layer_cursor_;
+  }
+
+ private:
+  void RunTile(Layer& st, int start, int rows, const __half* q, const __half* k, const __half* v,
+               const __half* index_q, const __half* index_k, const __half* index_weight,
+               __half* out, cudaStream_t stream, int* unpacked) {
+    if (bits_k_) SealOld(st, start, rows, stream);
+    if (unpacked && *unpacked < st.sealed_until) {
+      const auto pool = SealPool(st);
+      const int until = std::min(st.sealed_until, kSink + reuse_positions_);
+      const int offset = (*unpacked - kSink) * kHeadDim;
+      for (auto side : {VSC_SIDE_K, VSC_SIDE_V}) {
+        auto* dst = ptr<__half>(side == VSC_SIDE_K ? gathered_k_ : gathered_v_);
+        CheckCUDA(vsc_decode_range(&pool, stream, side, *unpacked, until - *unpacked, dst + offset));
+      }
+      *unpacked = until;
+    }
+    const float* rope = rope_table_.defined() && start + rows <= rope_table_->shape[0]
+                            ? ptr<float>(rope_table_) : nullptr;
+    prepare_qkv(q, k, v, ptr<__half>(q_rot_),
+                ptr<__half>(st.ksink), ptr<__half>(st.vsink), ptr<__half>(st.ktail),
+                ptr<__half>(st.vtail), start, rows, tail_capacity_, rotary_dim_, theta_, stream, rope);
+    prepare_index(index_q, index_k, index_weight,
+                  ptr<__half>(q_index_rot_), ptr<__half>(st.index_raw), ptr<__half>(st.pool),
+                  start, rows, tile_append_ + 16, rotary_dim_, theta_, eps_, stream, rope);
+    // Every row attends a fixed stride: the top groups plus the incomplete tail, -1 padded.
+    const int visible_groups = (start + rows) / kIndexGroup;
+    const bool sparse = visible_groups > groups_;
+    const int stride = sparse ? stride_ : start + rows;
+    if (sparse) {
+      const int qsa = unpacked && select_scratch_bytes(rows, visible_groups) <= select_bytes_
+                          ? rows : qsa_tile_;
+      for (int i = 0; i < rows; i += qsa) {
+        const int count = std::min(rows - i, qsa);
+        const int last_visible = (start + i + count) / kIndexGroup;
+        auto* dest = ptr<int32_t>(positions_) + i * stride;
+        if (last_visible <= groups_) {
+          make_positions(dest, nullptr, start + i, count, groups_, stride, stream);
+        } else {
+          CheckCUDA(select_positions(ptr<__half>(q_index_rot_) + i * kIndexHeads * kIndexDim,
+                                     ptr<__half>(st.pool), start + i, count, last_visible, groups_,
+                                     stride, ptr<void>(select_work_), select_bytes_, dest, stream));
+        }
+      }
+    } else {
+      make_positions(ptr<int32_t>(positions_), nullptr, start, rows, groups_, stride, stream);
+    }
+    const int tile = unpacked ? reuse_rows_ : gqa_tile_;
+    for (int i = 0; i < rows; i += tile) {
+      const int count = std::min(rows - i, tile);
+      const int32_t* pos = ptr<int32_t>(positions_) + i * stride;
+      if (direct_mirror_ || unpacked) {
+        attention_mirrored(ptr<__half>(q_rot_) + i * kQueryHeads * kHeadDim, pos, start + i,
+                           ptr<__half>(st.ksink), ptr<__half>(st.vsink), ptr<__half>(st.ktail),
+                           ptr<__half>(st.vtail), tail_capacity_,
+                           ptr<__half>(unpacked ? gathered_k_ : st.mirror_k),
+                           ptr<__half>(unpacked ? gathered_v_ : st.mirror_v), count, stride,
+                           ptr<float>(unpacked ? select_work_ : work_),
+                           out + i * kQueryHeads * kHeadDim, stream);
+        continue;
+      }
+      if (pair_gather_ && count == 1) {
+        // A rollback may leave sealed_until ahead of this query's boundary.
+        // Preserve the query's own causal choice of sealed versus dense rows.
+        const int boundary = std::max(kSink, (start + i - kSealCold) / kBlock * kBlock);
+        TVM_FFI_ICHECK(boundary <= st.sealed_until);
+        const auto pool = SealPool(st);
+        CheckCUDA(vsc_gather_pair4(&pool, stream, pos, stride, kSink, boundary,
+                                   ptr<__half>(st.ksink), ptr<__half>(st.vsink), ptr<__half>(st.ktail),
+                                   ptr<__half>(st.vtail), tail_capacity_, ptr<__half>(gathered_k_),
+                                   ptr<__half>(gathered_v_)));
+        attention(ptr<__half>(q_rot_) + i * kQueryHeads * kHeadDim, pos, ptr<__half>(gathered_k_),
+                  ptr<__half>(gathered_v_), count, stride, ptr<float>(work_),
+                  out + i * kQueryHeads * kHeadDim, stream);
+        continue;
+      }
+      const int32_t* dense = pos;
+      if (mirror_) {
+        gather_mirrored(pos, start + i, count, stride, ptr<__half>(st.ksink),
+                        ptr<__half>(st.vsink), ptr<__half>(st.ktail), ptr<__half>(st.vtail),
+                        tail_capacity_, ptr<__half>(st.mirror_k), ptr<__half>(st.mirror_v),
+                        ptr<__half>(gathered_k_), ptr<__half>(gathered_v_), stream);
+      } else if (bits_k_ && st.sealed_until > kSink) {
+        const auto pool = SealPool(st);
+        partition_sealed(pos, start + i, count, stride, ptr<int32_t>(packed_positions_),
+                         ptr<int32_t>(dense_positions_), stream);
+        CheckCUDA(vsc_decode_positions(&pool, stream, VSC_SIDE_K, ptr<int32_t>(packed_positions_),
+                                       count * stride, kSink, st.sealed_until,
+                                       ptr<__half>(gathered_k_)));
+        CheckCUDA(vsc_decode_positions(&pool, stream, VSC_SIDE_V, ptr<int32_t>(packed_positions_),
+                                       count * stride, kSink, st.sealed_until,
+                                       ptr<__half>(gathered_v_)));
+        dense = ptr<int32_t>(dense_positions_);
+      }
+      if (!mirror_) {
+        gather_tail(dense, count * stride, kSink, ptr<__half>(st.ksink), ptr<__half>(st.vsink),
+                    ptr<__half>(st.ktail), ptr<__half>(st.vtail), tail_capacity_,
+                    ptr<__half>(gathered_k_), ptr<__half>(gathered_v_), stream);
+      }
+      attention(ptr<__half>(q_rot_) + i * kQueryHeads * kHeadDim, pos, ptr<__half>(gathered_k_),
+                 ptr<__half>(gathered_v_), count, stride, ptr<float>(work_),
+                 out + i * kQueryHeads * kHeadDim, stream);
+    }
+  }
+
+  vsc_pool SealPool(Layer& l) const {
+    return {(context_ + kBlock - 1) / kBlock,
+            {ptr<uint8_t>(l.packed_k), ptr<__half>(l.scale_k), ptr<__half>(l.mean_k), bits_k_},
+            {ptr<uint8_t>(l.packed_v), ptr<__half>(l.scale_v), ptr<__half>(l.mean_v), bits_v_},
+            ptr<__half>(seal_table_), ptr<int8_t>(seal_signs_)};
+  }
+
+  void SealOld(Layer& l, int committed, int rows, cudaStream_t stream) {
+    // Encode from the old, committed tail before appending anything to its ring.
+    // A rejected speculative token is therefore never part of a sealed block.
+    const int limit = std::max(kSink, (committed + rows - 1 - kSealCold) / kBlock * kBlock);
+    TVM_FFI_ICHECK(limit <= std::max(kSink, committed));
+    const auto pool = SealPool(l);
+    while (l.sealed_until < limit) {
+      const int pos = l.sealed_until % tail_capacity_;
+      const int n = std::min(limit - l.sealed_until, tail_capacity_ - pos) / kBlock;
+      CheckCUDA(vsc_encode_blocks(&pool, stream, ptr<__half>(l.ktail) + pos * kHeadDim,
+                                  ptr<__half>(l.vtail) + pos * kHeadDim,
+                                  l.sealed_until / kBlock, n));
+      if (mirror_) {
+        auto offset = static_cast<std::size_t>(l.sealed_until - kSink) * kHeadDim;
+        CheckCUDA(vsc_decode_range(&pool, stream, VSC_SIDE_K, l.sealed_until, n * kBlock,
+                                  ptr<__half>(l.mirror_k) + offset));
+        CheckCUDA(vsc_decode_range(&pool, stream, VSC_SIDE_V, l.sealed_until, n * kBlock,
+                                  ptr<__half>(l.mirror_v) + offset));
+      }
+      l.sealed_until += n * kBlock;
+    }
+  }
+
+  void Allocate(Slot& slot) {
+    std::vector<Layer> allocated(layers_);
+    for (Layer& l : allocated) {
+      l.ksink = Tensor::Empty({kSink, kHeadDim}, kFloat16, device_);
+      l.vsink = Tensor::Empty({kSink, kHeadDim}, kFloat16, device_);
+      l.ktail = Tensor::Empty({tail_capacity_, kHeadDim}, kFloat16, device_);
+      l.vtail = Tensor::Empty({tail_capacity_, kHeadDim}, kFloat16, device_);
+      l.index_raw = Tensor::Empty({tile_append_ + 16, kIndexDim}, kFloat16, device_);
+      l.pool = Tensor::Empty({(context_ + 3) / 4, kIndexDim}, kFloat16, device_);
+      if (bits_k_) {
+        const int n = (context_ + kBlock - 1) / kBlock;
+        l.packed_k = Tensor::Empty({n, 2, kBlock, 16 * bits_k_}, kUInt8, device_);
+        l.packed_v = Tensor::Empty({n, 2, kBlock, 16 * bits_v_}, kUInt8, device_);
+        l.scale_k = Tensor::Empty({n, 2, kBlock}, kFloat16, device_);
+        l.scale_v = Tensor::Empty({n, 2, kBlock}, kFloat16, device_);
+        l.mean_k = Tensor::Empty({n, VSC_MEAN_HALF_WORDS}, kFloat16, device_);
+        l.mean_v = Tensor::Empty({n, VSC_MEAN_HALF_WORDS}, kFloat16, device_);
+        if (mirror_) {
+          l.mirror_k = Tensor::Empty({context_ - kSink, kHeadDim}, kFloat16, device_);
+          l.mirror_v = Tensor::Empty({context_ - kSink, kHeadDim}, kFloat16, device_);
+        }
+      }
+    }
+    slot.layers = std::move(allocated);
+  }
+
+  void CheckSlot(int i) const {
+    TVM_FFI_ICHECK(i >= 0 && i < static_cast<int>(slots_.size()));
+  }
+
+  void ClearActive() {
+    active_slot_ = -1;
+    waiting_accept_ = false;
+    provisional_ = false;
+  }
+
+  void Advance(int count) {
+    Slot& st = slots_[active_slot_];
+    st.length += count;
+    st.rewind_floor = std::max(st.rewind_floor, st.length - 8);
+  }
+
+  void CheckTensor(const Tensor& t) const {
+    TVM_FFI_ICHECK(t->device.device_type == device_.device_type &&
+                   t->device.device_id == device_.device_id && SameType(t->dtype, kFloat16));
+    TVM_FFI_ICHECK(t.IsContiguous());
+  }
+
+  static void CheckShape(const Tensor& t, int rows, int heads, int dim) {
+    TVM_FFI_ICHECK(t->ndim == 4 && t->shape[0] == 1 && t->shape[1] == rows &&
+                   t->shape[2] == heads && t->shape[3] == dim);
+  }
+
+  cudaStream_t Stream() const {
+    return static_cast<cudaStream_t>(DeviceAPI::Get(device_)->GetCurrentStream(device_));
+  }
+
+  DLDevice device_;
+  int layers_, context_, max_append_;
+  float theta_;
+  int rotary_dim_, groups_;
+  float eps_;
+  int stride_;
+  int pool_groups_ = 0;
+  int bits_k_ = 0, bits_v_ = 0, tail_capacity_ = 0, tile_append_ = 0;
+  int qsa_tile_ = kQSAQueryTile, gqa_tile_ = kGQAQueryTile;
+  int reuse_positions_ = 0, reuse_rows_ = 0;
+  bool pair_gather_ = false;
+  std::size_t select_bytes_ = 0;
+  std::vector<Slot> slots_;
+  int active_slot_ = -1, n_rows_ = 0, layer_cursor_ = 0;
+  bool provisional_ = false, waiting_accept_ = false, mirror_ = false, direct_mirror_ = false;
+  Tensor q_rot_, q_index_rot_, positions_, gathered_k_, gathered_v_, work_, select_work_;
+  Tensor packed_positions_, dense_positions_;
+  Tensor seal_table_, seal_signs_, rope_table_;
+};
+
+class LongCache : public ObjectRef {
+ public:
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(LongCache, ObjectRef, LongCacheObj);
+  explicit LongCache(tvm::ffi::ObjectPtr<LongCacheObj> obj) : ObjectRef(std::move(obj)) {}
+  LongCacheObj* mutable_object() const { return const_cast<LongCacheObj*>(operator->()); }
+};
+
+// One Disco call per committed step. Reuse the input tensor for both embedding
+// and PLE; the existing compiled functions handle their own broadcasts.
+Tensor ForwardGreedyImpl(const LongCache& cache, const ObjectRef& rnn, const tvm::ffi::Function& embed,
+                         const tvm::ffi::Function& forward, const tvm::ffi::Array<tvm::ffi::Any>& params,
+                         const Tensor& ids, const Tensor& last_position, const Tensor& workspace,
+                         const Tensor& answer, int slot, int hidden_size, int active_vocab,
+                         bool prefill, int32_t* guarded_next, const Tensor* ple = nullptr,
+                         bool rank_top1 = false) {
+  using tvm::ffi::Function;
+  using tvm::ffi::Shape;
+  auto device = tvm::runtime::DiscoWorker::ThreadLocal()->default_device;
+  TVM_FFI_ICHECK(ids->ndim == 1 && ids->shape[0] > 0 && ids->shape[0] <= kMaxBulkAppend &&
+                 SameType(ids->dtype, kInt32) && hidden_size > 0 && active_vocab > 0);
+  TVM_FFI_ICHECK(workspace->ndim == 1 && workspace->shape[0] == gguf_native::kGreedyScratchWords &&
+                 SameType(workspace->dtype, kInt32) && answer->ndim == 1 && answer->shape[0] == 1 &&
+                 SameType(answer->dtype, kInt32));
+  for (const auto* tensor : {&ids, &last_position, &workspace, &answer}) {
+    TVM_FFI_ICHECK((*tensor)->device.device_type == kDLCUDA &&
+                   (*tensor)->device.device_id == device.device_id && tensor->IsContiguous());
+  }
+  static Function use_history = Function::GetGlobalRequired("vm.builtin.rnn_state_set_use_history_mode");
+  static Function begin = Function::GetGlobalRequired("vm.builtin.kv_state_begin_forward");
+  static Function end = Function::GetGlobalRequired("vm.builtin.kv_state_end_forward");
+  const int64_t count = ids->shape[0];
+  cache.mutable_object()->Begin(slot, count, false);
+  use_history(rnn, false);
+  begin(rnn, Shape{slot}, Shape{count});
+  Tensor embedding = embed(ids, params).cast<Tensor>();
+  auto shaped = embedding.CreateView(Shape{1, count, hidden_size}, embedding->dtype);
+  auto raw = ids.CreateView(Shape{1, count}, kInt32);
+  auto values = (prefill ? forward(shaped, raw, last_position, cache, rnn, params)
+                         : ple ? forward(shaped, raw, *ple, cache, rnn, params)
+                               : rank_top1 ? forward(shaped, raw, cache, rnn, Shape{active_vocab}, params)
+                               : forward(shaped, raw, cache, rnn, params))
+                    .cast<tvm::ffi::Array<tvm::ffi::Any>>();
+  end(rnn);
+  cache.mutable_object()->End();
+  Tensor logits = values[0].cast<Tensor>();
+  if (rank_top1) {
+    TVM_FFI_ICHECK(logits.IsContiguous() && SameType(logits->dtype, kInt32) &&
+                   logits->ndim == 1 && logits->shape[0] == 1);
+    return logits;
+  }
+  TVM_FFI_ICHECK(logits.IsContiguous() && SameType(logits->dtype, kFloat32) && logits->ndim == 3 &&
+                 logits->shape[0] == 1 && logits->shape[1] == 1 && logits->shape[2] >= active_vocab);
+  auto stream = static_cast<cudaStream_t>(DeviceAPI::Get(device)->GetCurrentStream(device));
+  CheckCUDA(gguf_native::greedy_reduce(ptr<float>(logits), active_vocab, ptr<int32_t>(workspace),
+                                       ptr<int32_t>(answer), stream, guarded_next));
+  return answer;
+}
+
+Tensor ForwardGreedy(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
+                     tvm::ffi::Function forward, tvm::ffi::Array<tvm::ffi::Any> params,
+                     Tensor ids, Tensor last_position, Tensor workspace, Tensor answer,
+                     int slot, int hidden_size, int active_vocab, bool prefill) {
+  return ForwardGreedyImpl(cache, rnn, embed, forward, params, ids, last_position, workspace,
+                           answer, slot, hidden_size, active_vocab, prefill, nullptr);
+}
+
+Tensor DecodeGreedyBlock(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
+                         tvm::ffi::Function decode, tvm::ffi::Array<tvm::ffi::Any> params,
+                         Tensor seed, Tensor spare_position, Tensor workspace, Tensor trajectory,
+                         int slot, int hidden_size, int active_vocab, int steps) {
+  using tvm::ffi::Shape;
+  TVM_FFI_ICHECK(steps > 0 && steps <= 128 && trajectory.IsContiguous() &&
+                 trajectory->ndim == 1 && trajectory->shape[0] == steps &&
+                 SameType(trajectory->dtype, kInt32) && seed->ndim == 1 && seed->shape[0] == 1 &&
+                 SameType(seed->dtype, kInt32));
+  for (int i = 0; i < steps; ++i) {
+    Tensor output = trajectory.CreateView(Shape{1}, kInt32,
+                                          static_cast<uint64_t>(i) * sizeof(int32_t));
+    // No provisional rows and no batching: the next seed is the current
+    // greedy result. Computations execute in order on the same worker stream.
+    ForwardGreedyImpl(cache, rnn, embed, decode, params, seed, spare_position, workspace, output,
+                       slot, hidden_size, active_vocab, false, ptr<int32_t>(seed));
+  }
+  return trajectory;
+}
+
+Tensor ForwardGreedyWithPLE(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
+                            tvm::ffi::Function forward, tvm::ffi::Array<tvm::ffi::Any> params,
+                            Tensor ids, Tensor last_position, Tensor workspace, Tensor answer,
+                            Tensor ple, String hex, int slot, int hidden_size, int active_vocab) {
+  constexpr int kPLEBytes = 4096;
+  auto device = tvm::runtime::DiscoWorker::ThreadLocal()->default_device;
+  TVM_FFI_ICHECK(ids->ndim == 1 && ids->shape[0] == 1 && ple.IsContiguous() &&
+                 ple->device.device_type == kDLCUDA && ple->device.device_id == device.device_id &&
+                 SameType(ple->dtype, kFloat16) && ple->ndim == 3 && ple->shape[0] == 1 &&
+                 ple->shape[1] == 1 && ple->shape[2] == 2048 && hex.size() == 2 * kPLEBytes);
+  auto nibble = [](char ch) {
+    if ('0' <= ch && ch <= '9') return ch - '0';
+    TVM_FFI_ICHECK('a' <= ch && ch <= 'f') << "invalid internal PLE payload";
+    return ch - 'a' + 10;
+  };
+  std::array<uint8_t, kPLEBytes> decoded;
+  const char* payload = hex.data();
+  for (int i = 0; i < kPLEBytes; ++i) {
+    decoded[i] = static_cast<uint8_t>((nibble(payload[2 * i]) << 4) | nibble(payload[2 * i + 1]));
+  }
+  // The controller completed the file read/validation before starting either
+  // rank. Upload before embedding/layer 0; there is no mid-model D2H wait.
+  ple.CopyFromBytes(decoded.data(), decoded.size());
+  return ForwardGreedyImpl(cache, rnn, embed, forward, params, ids, last_position, workspace,
+                           answer, slot, hidden_size, active_vocab, false, nullptr, &ple);
+}
+
+Tensor ForwardRankGreedy(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
+                          tvm::ffi::Function decode, tvm::ffi::Array<tvm::ffi::Any> params,
+                          Tensor ids, Tensor last_position, Tensor workspace, Tensor answer,
+                          int slot, int hidden_size, int active_vocab) {
+  TVM_FFI_ICHECK(ids->ndim == 1 && ids->shape[0] == 1);
+  return ForwardGreedyImpl(cache, rnn, embed, decode, params, ids, last_position, workspace,
+                           answer, slot, hidden_size, active_vocab, false, nullptr, nullptr, true);
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  tvm::ffi::reflection::GlobalDef()
+      .def("mlc.qwen4_long_cache.forward_greedy", ForwardGreedy)
+      .def("mlc.qwen4_long_cache.forward_greedy_with_ple", ForwardGreedyWithPLE)
+      .def("mlc.qwen4_long_cache.forward_rank_greedy", ForwardRankGreedy)
+      .def("mlc.qwen4_long_cache.decode_greedy_block", DecodeGreedyBlock)
+      .def("mlc.qwen4_long_cache.cuda_profiler", [](bool start) {
+        auto device = tvm::runtime::DiscoWorker::ThreadLocal()->default_device;
+        DeviceAPI::Get(device)->StreamSync(device, nullptr);
+        CheckCUDA(start ? cudaProfilerStart() : cudaProfilerStop());
+      })
+      .def("vm.builtin.mlc_qwen4_long_cache_create",
+           [](int layers, int slots, int context, int max_append, double theta, int rotary,
+              int budget, double eps, String format) -> LongCache {
+             auto* worker = tvm::runtime::DiscoWorker::ThreadLocal();
+             return LongCache(tvm::ffi::make_object<LongCacheObj>(
+                 worker->default_device, layers, slots, context, max_append, theta, rotary,
+                 budget, eps, format));
+           })
+      .def("mlc.qwen4_long_cache.begin",
+           [](LongCache self, int slot, int rows, bool provisional) {
+             self.mutable_object()->Begin(slot, rows, provisional);
+           })
+      .def("mlc.qwen4_long_cache.end", [](LongCache self) { self.mutable_object()->End(); })
+      .def("mlc.qwen4_long_cache.accept",
+           [](LongCache self, int keep) { self.mutable_object()->Accept(keep); })
+      .def("mlc.qwen4_long_cache.abort", [](LongCache self) { self.mutable_object()->Abort(); })
+      .def("mlc.qwen4_long_cache.reset",
+           [](LongCache self, int slot) { self.mutable_object()->Reset(slot); })
+      .def("mlc.qwen4_long_cache.release",
+           [](LongCache self) { self.mutable_object()->Release(); })
+      .def("mlc.qwen4_long_cache.length",
+           [](LongCache self, int slot) { return self->Length(slot); })
+      .def("mlc.qwen4_long_cache.available",
+           [](LongCache self, int slot) { return self->Available(slot); })
+      .def("mlc.qwen4_long_cache.resident_bytes",
+           [](LongCache self, int slot) { return self->ResidentBytes(slot); })
+      .def("mlc.qwen4_long_cache.free_bytes", []() -> int64_t {
+        const auto dev = tvm::runtime::DiscoWorker::ThreadLocal()->default_device;
+        DeviceAPI::Get(dev)->SetDevice(dev);
+        size_t free, total;
+        CheckCUDA(cudaMemGetInfo(&free, &total));
+        return static_cast<int64_t>(free);
+      })
+      .def("mlc.qwen4_long_cache.rollback",
+           [](LongCache self, int slot, int count) { self.mutable_object()->Rollback(slot, count); })
+      .def("vm.builtin.mlc_qwen4_long_attention",
+           [](LongCache self, int layer, Tensor q, Tensor k, Tensor v, Tensor iq, Tensor ik,
+              Tensor kw, Tensor out) { self.mutable_object()->Run(layer, q, k, v, iq, ik, kw, out); });
+}
+}  // namespace
+}  // namespace mlc::llm
+#endif  // MLC_QWEN4_VOLTA_QSA

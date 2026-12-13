@@ -1,0 +1,26 @@
+[Unit]
+Description=Qwen4 Volta TP2 local completion service
+After=local-fs.target network.target nvidia-persistenced.service
+RequiresMountsFor=/opt/qwen4-volta
+StartLimitIntervalSec=1200
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=qwenvolta
+WorkingDirectory=/opt/qwen4-volta
+EnvironmentFile=-/etc/default/qwen4-volta
+ExecStart=/bin/bash /opt/qwen4-volta/deploy/serve.sh
+ExecStartPost=/usr/bin/python3 -B /opt/qwen4-volta/deploy/check.py --wait 840
+Restart=on-failure
+RestartSec=12
+TimeoutStartSec=900
+TimeoutStopSec=180
+KillMode=mixed
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
