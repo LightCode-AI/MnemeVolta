@@ -14,7 +14,16 @@ done
 unset MLC_MULTI_ARCH QWEN4_SM70_GDN_PROJECTED QWEN4_BATCH_VERIFY QWEN4_DEBUG
 unset QWEN4_HOST_PLE_DECODE QWEN4_LOCAL_TOP1 QWEN4_NGRAM_SHARDS
 export QWEN4_NATIVE_GGUF_LAYOUT="$QV_MODEL/gguf-native-layout.json"
-export QWEN4_VOLTA_LONG_CACHE=1 QWEN4_DFLASH2_TARGET=1 MLC_MOE_GEMM_V2=0
+export QWEN4_VOLTA_LONG_CACHE=1 MLC_MOE_GEMM_V2=0
+case ${QV_KERNELS-optimized} in
+    optimized)
+        export QWEN4_CAPTURE_TP2=1 QWEN4_SM70_GDN_FRONT=1 QWEN4_DFLASH2_TARGET=0
+        # Export the optional ABI, but select the faster full-vocabulary path at runtime.
+        export QWEN4_LOCAL_TOP1=1 ;;
+    baseline)
+        export QWEN4_CAPTURE_TP2=0 QWEN4_SM70_GDN_FRONT=0 QWEN4_DFLASH2_TARGET=1 ;;
+    *) echo 'QV_KERNELS must be optimized or baseline' >&2; exit 2 ;;
+esac
 export QWEN4_NATIVE_CAPTURE_WEIGHTS=1 QWEN4_VOLTA_ROUTER_TOPK=1 QWEN4_TP2_EXCHANGE=1
 export QWEN4_NATIVE_ROUTED_SWIGLU=1 QWEN4_MHC_FUSED_SILU=1 QWEN4_MHC_FUSED_UP=1
 export QWEN4_SM70_GDN_SERIAL_PIPE=1 QWEN4_SM70_QKV_NORM=1 QWEN4_SM70_GDN_V_TILE=16
@@ -34,7 +43,16 @@ cp "$QV_MODEL/mlc-chat-config.json" "$stage/"
 "$QV_PYTHON" -m mlc_llm compile "$stage/mlc-chat-config.json" --device cuda:1 --opt "$opt" \
     --output "$stage/${QV_GRAPH##*/}" 2>&1 | tee "$stage/compile.log"
 test -s "$stage/${QV_GRAPH##*/}"
+"$QV_PYTHON" - "$stage/${QV_GRAPH##*/}" "${QV_KERNELS-optimized}" <<'PY'
+from pathlib import Path
+import sys
+blob = Path(sys.argv[1]).read_bytes()
+for symbol in (b'mlc.gguf_native.capture.tp2_sum', b'mlc.gguf_native.capture.gdn_front'):
+    if (symbol in blob) != (sys.argv[2] == 'optimized'):
+        raise SystemExit(f'Unexpected graph dispatch for {symbol!r}')
+PY
+printf '%s\n' "${QV_KERNELS-optimized}" > "$stage/kernels"
 mv -nT -- "$stage" work/graph
 [[ ! -d $stage ]] || { echo '目标目录已存在，未发布' >&2; exit 2; }
-sha256sum work/graph/qwen4-v100-native.so "${libs[@]}" "${metadata[@]}" > work/graph/BUILD.sha256
+sha256sum work/graph/qwen4-v100-native.so work/graph/kernels "${libs[@]}" "${metadata[@]}" > work/graph/BUILD.sha256
 sha256sum -c work/graph/BUILD.sha256

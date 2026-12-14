@@ -91,6 +91,8 @@ def main():
             target.call('mlc.qwen4_long_cache.begin')(target.cache, slot.index, 1, False)
             target.call('mlc.qwen4_long_cache.abort')(target.cache)
             require(both(target, 'resident_bytes', slot) == [SLOT_BYTES]*2, 'wrong slot size')
+        target.prepare_decode()
+        require(not target.optimized or target.plane_bytes == 581427200, 'Q8 fast path unavailable')
         print(json.dumps(dict(event='ready', slots=2, per_slot=CAPACITY, kv='seal4',
                               bytes_per_rank_per_slot=SLOT_BYTES)), flush=True)
         stable = True

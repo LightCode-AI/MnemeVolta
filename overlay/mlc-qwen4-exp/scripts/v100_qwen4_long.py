@@ -18,6 +18,7 @@ import numpy as np
 import tvm
 from tvm.runtime import ShapeTuple
 from v100_distributed_ple_runtime import RawProcessSession
+from mneme_kernels import close_planes, prepare_planes
 
 import mlc_llm  # noqa: F401
 from mlc_llm.model.dflash2.verify import VerificationRows
@@ -71,6 +72,9 @@ class LongTarget:
         self.mlc = session.load_vm_module(str(lib))
         self.functions = {}
         self.globals = {}
+        self.plane_bytes = 0
+        self._prepared = False
+        self.optimized = os.environ.get('MLC_NATIVE_Q8_PLANES') == '1'
         self.host_ple = os.environ.get("MLC_HOST_PLE_DECODE") == "1"
         self.rank_top1 = os.environ.get("MLC_NATIVE_LOCAL_TOP1") == "1"
         if self.host_ple and self.rank_top1:
@@ -147,6 +151,13 @@ class LongTarget:
 
     def create_cache(self, kv_format):
         return self.call("vm.builtin.mlc_qwen4_long_cache_create")(*self.cache_args, kv_format)
+
+    def prepare_decode(self):
+        """Prepare optional immutable weight layouts before any warmup or capture."""
+        if not self._prepared:
+            self.plane_bytes = prepare_planes(self)
+            self._prepared = True
+        return self.plane_bytes
 
     def change_format(self, kv_format):
         for slot in self.slots:
@@ -282,7 +293,11 @@ class LongTarget:
         args = [emb, raw]
         if mode == "prefill":
             args.append(self.put(np.array([count - 1], dtype=np.int32)))
-        result = self.vm(f"dflash2_target_{mode}")(*args, self.cache, self.rnn, self.params)
+        # The optimized graph intentionally has no speculative tap exports.
+        # Full-logit parity still uses the same prefill/decode ABI as the worker.
+        plain = self.optimized and not want_taps and not provisional
+        name = f"batch_{mode}" if plain else f"dflash2_target_{mode}"
+        result = self.vm(name)(*args, self.cache, self.rnn, self.params)
         self.call("vm.builtin.kv_state_end_forward")(self.rnn)
         self.call("mlc.qwen4_long_cache.end")(self.cache)
         if not provisional:
@@ -348,6 +363,9 @@ class LongTarget:
         for rank in range(2):
             self.session._sync_worker(rank)
         self.call("mlc.qwen4_long_cache.release")(self.cache)
+        if self.plane_bytes:
+            close_planes(self)
+            self.plane_bytes = 0
         self.cache = self.rnn = self.params = None
         self.globals.clear()
         gc.collect()

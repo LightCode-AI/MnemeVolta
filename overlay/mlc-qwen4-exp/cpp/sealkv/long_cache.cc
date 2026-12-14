@@ -149,7 +149,9 @@ class LongCacheObj : public Object {
     q_rot_ = Tensor::Empty({tile_append_, kQueryHeads, kHeadDim}, kFloat16, device_);
     q_index_rot_ = Tensor::Empty({tile_append_, kIndexHeads, kIndexDim}, kFloat16, device_);
     positions_ = Tensor::Empty({tile_append_, stride_}, kInt32, device_);
-    if (bits_k_ && !mirror_) {
+    const char* compact = std::getenv("MLC_SEAL_COMPACT_WORKSPACE");
+    const bool compact_workspace = bits_k_ && !mirror_ && compact && std::strcmp(compact, "1") == 0;
+    if (bits_k_ && !mirror_ && !compact_workspace) {
       packed_positions_ = Tensor::Empty({tile_append_, stride_}, kInt32, device_);
       dense_positions_ = Tensor::Empty({tile_append_, stride_}, kInt32, device_);
     }
@@ -158,10 +160,23 @@ class LongCacheObj : public Object {
       gathered_k_ = Tensor::Empty({gather_rows, stride_, kHeadDim}, kFloat16, device_);
       gathered_v_ = Tensor::Empty({gather_rows, stride_, kHeadDim}, kFloat16, device_);
     }
-    work_ = Tensor::Empty({static_cast<int64_t>(attention_workspace(gather_rows, stride_))},
-                          kFloat32, device_);
     select_bytes_ = select_scratch_bytes(std::min(max_append, qsa_tile_), pool_groups_);
-    select_work_ = Tensor::Empty({static_cast<int64_t>((select_bytes_ + 3) / 4)}, kInt32, device_);
+    const int64_t work_words = attention_workspace(gather_rows, stride_);
+    const int64_t select_words = (select_bytes_ + 3) / 4;
+    if (compact_workspace) {
+      // Selection writes final positions_ before attention launches on the
+      // same stream. After selection, reuse its storage for one GQA tile's
+      // partition lists and partials. The lists are not indexed by append row.
+      const int64_t list_words = ((int64_t{gather_rows} * stride_ + 63) / 64) * 64;
+      select_work_ = Tensor::Empty({std::max(select_words, 2 * list_words + work_words)},
+                                   kInt32, device_);
+      packed_positions_ = select_work_.CreateView({gather_rows, stride_}, kInt32);
+      dense_positions_ = select_work_.CreateView({gather_rows, stride_}, kInt32, list_words * 4);
+      work_ = select_work_.CreateView({work_words}, kFloat32, 2 * list_words * 4);
+    } else {
+      work_ = Tensor::Empty({work_words}, kFloat32, device_);
+      select_work_ = Tensor::Empty({select_words}, kInt32, device_);
+    }
     // The two gather buffers normally hold one independent list of K/V per
     // query. For a bulk append, unpack the sealed prefix only once for this
     // layer and address it by position. No bytes survive as a persistent KV

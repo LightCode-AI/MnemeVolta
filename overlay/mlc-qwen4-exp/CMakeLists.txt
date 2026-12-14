@@ -105,6 +105,7 @@ if(MLC_QWEN4_VOLTA_QSA)
                                         cpp/gguf_native/gguf_routed_decode.cu
                                         cpp/gguf_native/gguf_decode_fast.cu
                                         cpp/gguf_native/q8_direct_v2.cu
+                                        cpp/gguf_native/q8fast.cu
                                         cpp/gguf_native/gguf_exact_tiled.cu
                                         cpp/gguf_native/gguf_exact_q8.cu
                                         cpp/gguf_native/gguf_exact_group.cu
@@ -117,6 +118,7 @@ if(MLC_QWEN4_VOLTA_QSA)
                                         cpp/gguf_native/router_topk.cu
                                         cpp/gguf_native/gdn_prefill.cu
                                         cpp/gguf_native/gdn_qkv.cu
+                                        cpp/gguf_native/gdn_front.cu
                                         cpp/gguf_native/gdn_serial_pipe.cu
                                         cpp/gguf_native/route_pair.cu
                                         cpp/gguf_native/mhc_mix_fast.cu

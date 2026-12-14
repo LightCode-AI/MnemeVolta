@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #ifdef MLC_QWEN4_VOLTA_QSA
+#include "gdn_front.h"
 #include "gdn_prefill.h"
 #include "gdn_qkv.h"
 #include "gdn_serial_pipe.h"
@@ -19,6 +20,7 @@
 #include "moe_down_fast.h"
 #include "moe_wmma_v2.h"
 #include "q8_direct_v2.h"
+#include "q8fast.h"
 #include "route_pair.h"
 #include "router_topk.h"
 #include "tp2_exchange.h"
@@ -42,6 +44,7 @@
 #include <initializer_list>
 #include <limits>
 #include <unordered_map>
+#include <vector>
 
 namespace mlc::llm::gguf_native {
 namespace {
@@ -110,6 +113,11 @@ void Launch(cudaError_t code);
 // Other graph entry points still use the untouched original packed bytes.
 bool RepackedDecode(Tensor x, Tensor packed, Tensor rows, Tensor out, int n, int k,
                     cudaStream_t stream) {
+  static const bool disabled = [] {
+    const char* mode = std::getenv("MLC_NATIVE_DISABLE_REPACK");
+    return mode && std::strcmp(mode, "1") == 0;
+  }();
+  if (disabled) return false;
   static const bool head = [] {
     const char* mode = std::getenv("MLC_NATIVE_Q8_HEAD_SOA");
     return mode && std::strcmp(mode, "1") == 0;
@@ -264,6 +272,82 @@ void CheckPacked(const Tensor& packed, const Tensor& rows, const Tensor& columns
 
 void Launch(cudaError_t code) { TVM_FFI_ICHECK_EQ(code, cudaSuccess) << cudaGetErrorString(code); }
 
+// Keep the immutable original tensors alive for as long as the captured graph
+// can use their pointers. One allocation per rank, after reserving both slots.
+struct PlaneEntry {
+  Tensor original, descriptors;
+  int n;
+  size_t offset;
+};
+struct PlaneCache {
+  Tensor slab;
+  std::unordered_map<const uint8_t*, PlaneEntry> entries;
+  size_t cursor = 0;
+};
+thread_local PlaneCache planes;
+
+int PlaneOpen(int64_t bytes) {
+  auto* worker = tvm::runtime::DiscoWorker::ThreadLocal();
+  TVM_FFI_ICHECK(worker && worker->num_workers == 2 && worker->num_groups == 1);
+  TVM_FFI_ICHECK(bytes > 0 && bytes <= (600LL << 20) && !planes.slab.defined());
+  auto dev = worker->default_device;
+  DeviceAPI::Get(dev)->SetDevice(dev);
+  size_t free, total;
+  Launch(cudaMemGetInfo(&free, &total));
+  if (free < static_cast<size_t>(bytes) + (290ULL << 20)) return 0;
+  planes.slab = Tensor::Empty({bytes}, DLDataType{kDLUInt, 8, 1}, dev);
+  return 1;
+}
+
+int PreparePlane(Tensor packed, Tensor rows, Tensor columns) {
+  const int n = Extent(rows, 0), k = Extent(columns, 0);
+  CheckPacked(packed, rows, columns, n, k);
+  TVM_FFI_ICHECK(planes.slab.defined() && k == 2048 && (n == 6176 || n == 2048));
+  if (Columns(columns)) return 0;
+  const size_t bytes = decode_fast_q8_repack_size(n, k);
+  TVM_FFI_ICHECK(bytes && static_cast<size_t>(packed->shape[0]) == bytes &&
+                 planes.cursor + bytes <= static_cast<size_t>(planes.slab->shape[0]));
+  auto stream = GetStream(packed, {&rows, &columns, &planes.slab});
+  cudaStreamCaptureStatus capture;
+  Launch(cudaStreamIsCapturing(stream, &capture));
+  TVM_FFI_ICHECK_EQ(capture, cudaStreamCaptureStatusNone);
+  // A matching byte count alone does not guarantee a homogeneous Q8_0 matrix.
+  std::vector<int32_t> descriptors(2 * n);
+  rows.CopyToBytes(descriptors.data(), descriptors.size() * sizeof(int32_t));
+  for (int i = 0; i < n; ++i) {
+    if (descriptors[2 * i] != i * 2176 || descriptors[2 * i + 1] != kQ8_0) return 0;
+  }
+  auto* key = Data<uint8_t>(packed);
+  auto* dst = Data<uint8_t>(planes.slab) + planes.cursor;
+  Launch(decode_fast_q8_repack(key, Data<int32_t>(rows), n, k, dst, bytes, stream));
+  TVM_FFI_ICHECK(planes.entries.emplace(key, PlaneEntry{packed, rows, n, planes.cursor}).second);
+  planes.cursor += bytes;
+  return n;
+}
+
+int PlaneClose() {
+  if (planes.slab.defined()) {
+    auto dev = planes.slab->device;
+    auto* api = DeviceAPI::Get(dev);
+    api->SetDevice(dev);
+    api->StreamSync(dev, api->GetCurrentStream(dev));
+    planes = PlaneCache{};
+  }
+  return 1;
+}
+
+bool DecodePlane(const Tensor& x, const Tensor& packed, const Tensor& rows, const Tensor& out,
+                 int n, cudaStream_t stream) {
+  if (planes.entries.empty() || (reinterpret_cast<uintptr_t>(Data<__half>(x)) & 7)) return false;
+  auto it = planes.entries.find(Data<uint8_t>(packed));
+  if (it == planes.entries.end()) return false;
+  const auto& p = it->second;
+  TVM_FFI_ICHECK(p.n == n && Data<int32_t>(rows) == Data<int32_t>(p.descriptors));
+  Launch(q8fast(Data<__half>(x), Data<uint8_t>(planes.slab) + p.offset, n, 2048,
+                Data<__half>(out), stream, n == 6176 ? 13 : 10));
+  return true;
+}
+
 void Linear(Tensor x, Tensor packed, Tensor rows, Tensor columns, Tensor out) {
   Type(x, kDLFloat, 16);
   Type(out, kDLFloat, 16);
@@ -271,6 +355,7 @@ void Linear(Tensor x, Tensor packed, Tensor rows, Tensor columns, Tensor out) {
   TVM_FFI_ICHECK(x->ndim == 2 && out->ndim == 2 && out->shape[0] == m);
   CheckPacked(packed, rows, columns, n, k);
   auto stream = GetStream(packed, {&x, &rows, &columns, &out});
+  if (m == 1 && k == 2048 && !Columns(columns) && DecodePlane(x, packed, rows, out, n, stream)) return;
   if (m == 1 && !Columns(columns) && RepackedDecode(x, packed, rows, out, n, k, stream)) return;
   const char* decode_mode = NativeDecodeMode();
   if (m == 1 && !Columns(columns) && decode_mode && k % 32 == 0) {
@@ -371,6 +456,32 @@ void Embedding(Tensor ids, Tensor packed, Tensor rows, Tensor columns, Tensor ou
   auto stream = GetStream(packed, {&ids, &rows, &columns, &out});
   Launch(embedding(Data<int32_t>(ids), Data<uint8_t>(packed), Data<int32_t>(rows),
                    Columns(columns), m, n, k, Data<__half>(out), stream));
+}
+
+tvm::ffi::Array<Tensor> GdnFront(Tensor input, Tensor weight, Tensor storage, Tensor seq, Tensor hist,
+                                 Tensor a, Tensor dt, Tensor q, Tensor k, Tensor v, Tensor z,
+                                 Tensor gate, Tensor beta) {
+  for (auto* t : {&input, &weight, &storage, &q, &k, &v, &z}) Type(*t, kDLFloat, 16);
+  for (auto* t : {&a, &dt, &gate, &beta}) {
+    Type(*t, kDLFloat, 32);
+    TVM_FFI_ICHECK_EQ(t->Shape().Product(), 16);
+  }
+  for (auto* t : {&seq, &hist}) {
+    Type(*t, kDLInt, 32);
+    TVM_FFI_ICHECK_EQ(t->Shape().Product(), 1);
+  }
+  TVM_FFI_ICHECK(input.Shape().Product() == 6176 && weight->ndim == 3 &&
+                 weight->shape[0] == 4096 && weight->shape[1] == 1 && weight->shape[2] == 4 &&
+                 storage->ndim == 4 && storage->shape[0] > 0 && storage->shape[2] == 3 &&
+                 storage->shape[3] == 4096 && q.Shape().Product() == 1024 &&
+                 k.Shape().Product() == 1024 && v.Shape().Product() == 2048 &&
+                 z.Shape().Product() == 2048);
+  auto stream = GetStream(input, {&weight, &storage, &seq, &hist, &a, &dt, &q, &k, &v, &z, &gate, &beta});
+  Launch(gdn_front(Data<__half>(input), Data<__half>(weight), Data<__half>(storage),
+                   Data<int32_t>(seq), Data<int32_t>(hist), Data<float>(a), Data<float>(dt),
+                   Data<__half>(q), Data<__half>(k), Data<__half>(v), Data<__half>(z),
+                   Data<float>(gate), Data<float>(beta), Extent(storage, 1), stream));
+  return {q, k, v, z, gate, beta, storage};
 }
 
 template <bool Serial, bool Step = false>
@@ -568,9 +679,16 @@ void ExchangeSum(Tensor x, Tensor out) {
                    (*t)->shape[2] == 2048);
   }
   auto stream = GetStream(x, {&out});
-  TVM_FFI_ICHECK(!exchange.bound || exchange.stream == stream);
-  exchange.bound = true;
-  exchange.stream = stream;
+  // TVM warms up on the owner stream and records on a private stream. Only
+  // recording may use a second stream: execution and replay remain serialized.
+  if (exchange.bound && exchange.stream != stream) {
+    cudaStreamCaptureStatus capture;
+    Launch(cudaStreamIsCapturing(stream, &capture));
+    TVM_FFI_ICHECK_EQ(capture, cudaStreamCaptureStatusActive);
+  } else {
+    exchange.bound = true;
+    exchange.stream = stream;
+  }
   Launch(tp2_exchange(exchange.mapped, worker->worker_id, Data<__half>(x), Data<__half>(out),
                       exchange.state, stream));
 }
@@ -589,6 +707,10 @@ int64_t ExchangeClose() {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   tvm::ffi::reflection::GlobalDef()
+      .def("mlc.gguf_native.planes.open", PlaneOpen)
+      .def("mlc.gguf_native.planes.prepare", PreparePlane)
+      .def("mlc.gguf_native.planes.close", PlaneClose)
+      .def("mlc.gguf_native.capture.gdn_front", GdnFront)
       .def("mlc.gguf_native.capture.gdn_qkv", [](Tensor x, Tensor q, Tensor k, Tensor v) {
         for (const auto* t : {&x, &q, &k, &v}) Type(*t, kDLFloat, 16);
         TVM_FFI_ICHECK(x->ndim == 3 && x->shape[0] == 1 && x->shape[1] == 1 && x->shape[2] == 4096);
@@ -602,6 +724,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 #ifdef __linux__
       .def("mlc.qwen4.tp2_exchange.open", ExchangeOpen)
       .def("mlc.qwen4.tp2_exchange.close", ExchangeClose)
+      .def("mlc.gguf_native.capture.tp2_sum", ExchangeSum)
       .def("vm.builtin.mlc_gguf_native_tp2_sum", ExchangeSum)
 #endif
       .def("vm.builtin.mlc_gguf_native_routed_swiglu",

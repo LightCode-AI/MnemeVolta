@@ -47,6 +47,7 @@ def run_engine(args, pending, ready):
         # Reserve BOTH slots before any optional weight caching, as in the
         # benchmark. Otherwise the first decode can consume slot 1's budget.
         if args.runtime_greedy:
+            target.prepare_decode()
             for slot in target.slots:
                 # Prime the graph and optional byte-preserving weight caches
                 # before readiness, never from a user's prompt.
@@ -64,6 +65,8 @@ def run_engine(args, pending, ready):
             if sizes != [[1813176320, 1813176320]] * 2:
                 raise RuntimeError(f"unexpected dual Seal4 allocation: {sizes}")
             details = {"slot_bytes_by_rank": sizes, "profile": os.environ["MLC_NATIVE_SERVICE_PROFILE"]}
+            details['kernels'] = 'optimized' if target.optimized else 'baseline'
+            details['q8_plane_bytes_per_rank'] = target.plane_bytes
             if details["profile"] == "ram64-512k":
                 data = target.call("mlc.disk_table.stats")("qwen4_ngram_table_0")
                 reads = [json.loads(str(data.debug_get_from_remote(r))) for r in range(2)]

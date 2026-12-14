@@ -1656,6 +1656,51 @@ class Qwen35GatedDeltaNet(nn.Module):
         n_vh = self.num_value_heads
         layer_idx = self.linear_layer_idx
 
+        # Qwen4 TP2 scalar decode only. Consume [Q|K|V|Z|A|B] before the split;
+        # dynamic prefill and history graphs have different reduction schedules.
+        if (
+            os.environ.get("QWEN4_SM70_GDN_FRONT") == "1"
+            and os.environ.get("QWEN4_VOLTA_LONG_CACHE") == "1"
+            and isinstance(b, int) and isinstance(s, int) and b == s == 1
+            and state_io is not None and self.dtype == "float16"
+            and (n_kh, n_vh, K, V) == (8, 16, 128, 128)
+            and self.config.linear_conv_kernel_dim == 4
+            and self.output_gate_type == "sigmoid"
+        ):
+            projected = self.in_proj_qkvzab(hidden_states)
+            conv = state_io.conv_storages[layer_idx]
+            args = [
+                projected, self.conv1d_weight, conv, state_io.seq_slot_ids,
+                state_io.history_slot_ids, self.A_log, self.dt_bias,
+            ]
+            outputs = [
+                op.empty((b, s, n_kh, K), dtype=self.dtype, name="q_out"),
+                op.empty((b, s, n_kh, K), dtype=self.dtype, name="k_out"),
+                op.empty((b, s, n_vh, V), dtype=self.dtype, name="v_out"),
+                op.empty((b, s, n_vh * V), dtype=self.dtype, name="z_out"),
+                op.empty((b, s, n_vh), dtype="float32", name="gate_out"),
+                op.empty((b, s, n_vh), dtype="float32", name="beta_out"),
+            ]
+            joined = R.BlockBuilder.current().emit(call_inplace_packed(
+                "mlc.gguf_native.capture.gdn_front", *(a._expr for a in args + outputs),
+                inplace_indices=[7, 8, 9, 10, 11, 12, 2],
+                sinfo_args=[a._expr.struct_info for a in outputs + [conv]],
+            ))
+            q, k, v, gate, beta = (Tensor(_expr=R.TupleGetItem(joined, i)) for i in (0, 1, 2, 4, 5))
+            storage = state_io.storages[layer_idx]
+            args = [q, k, v, gate, beta, storage, state_io.seq_slot_ids, state_io.history_slot_ids]
+            dst = op.empty((b, s, n_vh, V), dtype="float32", name="gdn_step_out")
+            result = R.BlockBuilder.current().emit(call_inplace_packed(
+                "mlc.gguf_native.capture.gdn_step", *(a._expr for a in args), dst._expr,
+                inplace_indices=[len(args), 5],
+                sinfo_args=[dst._expr.struct_info, storage._expr.struct_info],
+            ))
+            value = op.astype(Tensor(_expr=R.TupleGetItem(result, 0)), self.dtype)
+            # Use the original allocation: the tuple alias alone lets TVM recycle
+            # the Z buffer before the recurrent step and output gate finish.
+            mixed = op.reshape(self.norm(value), (b, s, n_vh * V)) * self._output_gate(outputs[3])
+            return self.out_proj(mixed), state
+
         # Input projections — one GEMV, then split
         qkv, z, alpha, beta_raw = self._in_proj(hidden_states)
 

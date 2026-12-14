@@ -339,6 +339,8 @@ def main():
         for slot in target.slots:
             target.call("mlc.qwen4_long_cache.begin")(target.cache, slot.index, 1, False)
             target.call("mlc.qwen4_long_cache.abort")(target.cache)
+        report['q8_plane_bytes_per_rank'] = target.prepare_decode()
+        report['kernels'] = 'optimized' if target.optimized else 'baseline'
         sync()
         report["load_and_reserve_s"] = time.monotonic() - begin
         audit_memory("reserved")

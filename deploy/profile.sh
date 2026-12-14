@@ -4,6 +4,25 @@ for key in ${!MLC_NATIVE_@} ${!MLC_SEAL_@} ${!MLC_VOLTA_@} ${!MLC_QSA_@} ${!MLC_
     unset "$key"
 done
 unset MLC_HOST_PLE_DECODE MLC_GDN_PIPE_COLUMNS MLC_DISK_TABLE_TRACE
+# Pair the runtime with the compiled graph, including in the benchmark drivers.
+if [[ ! -r ${QV_WORK:?source build/env.sh first}/graph/kernels ]]; then
+    echo 'Missing graph profile; rebuild the runtime and graph in a fresh workspace.' >&2
+    return 2
+fi
+IFS= read -r compiled_kernels < "$QV_WORK/graph/kernels" || return 2
+if [[ ${QV_KERNELS-$compiled_kernels} != "$compiled_kernels" ]]; then
+    echo 'QV_KERNELS does not match the compiled graph.' >&2
+    return 2
+fi
+case $compiled_kernels in
+    optimized)
+        export MLC_NATIVE_PARAM_ARENA=1 MLC_NATIVE_MAP_EMBED=1 MLC_NATIVE_DISABLE_REPACK=1
+        export MLC_SEAL_COMPACT_WORKSPACE=1 MLC_TP2_EXCHANGE_SCHEDULE=overlap
+        export MLC_NATIVE_Q8_PLANES=1 MLC_NATIVE_LOCAL_TOP1=0 ;;
+    baseline) export MLC_NATIVE_Q8_PLANES=0 ;;
+    *) echo 'Unknown kernel profile.' >&2; return 2 ;;
+esac
+unset compiled_kernels
 export MLC_NATIVE_SERVICE_PROFILE=ram64-512k MLC_TP2_EXCHANGE=1
 export MLC_NATIVE_BLAS_PREFILL=1 MLC_NATIVE_DECODE_FAST=qwen4-dense MLC_NATIVE_DOWN_PAIR=1
 export MLC_NATIVE_EXACT_GROUP=1 MLC_NATIVE_EXACT_Q8=tall MLC_NATIVE_EXACT_TILED=1

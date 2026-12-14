@@ -28,14 +28,21 @@ common=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70
         -DUSE_CUTLASS=OFF -DUSE_FLASHINFER=OFF -DUSE_GTEST=OFF -DUSE_CUDNN=OFF)
 if [[ -n ${NCCL_HOME:-} ]]; then
     [[ -s $NCCL_HOME/include/nccl.h ]] || fail 'NCCL_HOME 下缺少 include/nccl.h'
-    [[ -s $NCCL_HOME/lib/libnccl.so || -s $NCCL_HOME/lib64/libnccl.so ]] || fail '缺少开发版 libnccl.so'
-    common+=("-DCMAKE_PREFIX_PATH=$NCCL_HOME" "-DNCCL_ROOT=$NCCL_HOME")
+    nccl_lib=$NCCL_HOME/lib/libnccl.so
+    [[ -s $nccl_lib ]] || nccl_lib=$NCCL_HOME/lib64/libnccl.so
+    [[ -s $nccl_lib ]] || fail '缺少开发版 libnccl.so'
+    common+=("-DCMAKE_PREFIX_PATH=$NCCL_HOME" "-DNCCL_ROOT=$NCCL_HOME"
+            "-DNCCL_INCLUDE_DIR=$NCCL_HOME/include" "-DNCCL_LIBRARY=$nccl_lib")
     export CPLUS_INCLUDE_PATH="$NCCL_HOME/include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
 fi
 cmake -S "$QV_TVM" -B "$TVM_LIBRARY_PATH" "${common[@]}" \
     "-DUSE_LLVM=$(command -v "$llvm") --link-shared" -DBUILD_DUMMY_LIBTVM=OFF
 cmake --build "$TVM_LIBRARY_PATH" --parallel "$jobs" --target tvm tvm_runtime
 export CPLUS_INCLUDE_PATH="$QV_MLC/3rdparty/tokenizers-cpp/sentencepiece${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+if [[ -n ${QV_ABSL_DIR:-} ]]; then
+    [[ -s $QV_ABSL_DIR/abslConfig.cmake ]] || fail 'QV_ABSL_DIR must contain abslConfig.cmake'
+    common+=(-DSPM_ABSL_PROVIDER=package "-Dabsl_DIR=$QV_ABSL_DIR")
+fi
 cmake -S "$QV_MLC" -B "$MLC_LIBRARY_PATH" "${common[@]}" \
     "-DTVM_SOURCE_DIR=$QV_TVM" -DMLC_QWEN4_VOLTA_QSA=ON
 cmake --build "$MLC_LIBRARY_PATH" --parallel "$jobs" --target mlc_llm_module mlc_llm
@@ -51,7 +58,10 @@ if Path(mlc_llm.base._LIB_PATH).resolve() != Path(os.environ['MLC_LIBRARY_PATH']
 if 'gguf_q4_k_m' not in QUANTIZATION:
     raise SystemExit('未注册原生 GGUF，请检查 overlay')
 for name in ('tvm.codegen.llvm.GetDefaultTargetTriple', 'mlc.qwen4.tp2_exchange.open',
-             'mlc.gguf_native.capture.gdn_step', 'mlc.qwen4_long_cache.begin'):
+             'mlc.gguf_native.capture.gdn_step', 'mlc.gguf_native.capture.gdn_front',
+             'mlc.gguf_native.capture.tp2_sum', 'mlc.gguf_native.planes.open',
+             'mlc.gguf_native.planes.prepare', 'mlc.gguf_native.planes.close',
+             'mlc.qwen4_long_cache.host_prefix', 'mlc.qwen4_long_cache.begin'):
     tvm.get_global_func(name)
 print('TVM', tvm.__version__, 'MLC', mlc_llm.base._LIB_PATH)
 PY

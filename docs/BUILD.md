@@ -50,6 +50,8 @@ python3.11 -m venv .venv
 
 ## 3. 编译 TVM 与 MLC 运行库
 
+如果 SentencePiece 需要 Abseil 而构建机不能联网获取它，可将 `QV_ABSL_DIR` 指向本机匹配版本的 `abslConfig.cmake` 所在目录；不设置则沿用上游依赖方案。使用非系统 NCCL 时将 `NCCL_HOME` 指向含 `include/nccl.h` 和 `lib/libnccl.so`（或 `lib64`）的目录。
+
 ```bash
 JOBS=4 bash build/runtime.sh
 ```
@@ -92,9 +94,11 @@ bash build/graph.sh
 sha256sum -c work/graph/BUILD.sha256
 ```
 
-[graph.sh](../build/graph.sh) 检查两张可见卡都是 SM70，再以逻辑 `cuda:1` 推导编译目标，输出 `work/graph/qwen4-v100-native.so` 和 `compile.log`。图启用 CUDA Graph、原生混合权重、GDN 单步融合和 TP2 交换，禁用通用 IPC all-reduce、FlashInfer 和 CUTLASS。`QWEN4_DFLASH2_TARGET=1` 仅导出驱动调用的目标模型函数，不加载草稿。图选项中的 `cublas_gemm=0` 针对通用编译器优化，不禁用原生运行库里的 cuBLAS 路径。
+[graph.sh](../build/graph.sh) 检查两张可见卡都是 SM70，再以逻辑 `cuda:1` 推导编译目标，输出 `work/graph/qwen4-v100-native.so`、`kernels` 和 `compile.log`。默认 `optimized` 融合单步 GDN 前处理，并将 TP2 单步求和纳入 CUDA 图。动态预填充和 KV 状态更新沿用原路径。关闭通用 IPC all-reduce、FlashInfer 和 CUTLASS；`cublas_gemm=0` 不禁用原生运行库里的 cuBLAS 路径。贪心选词仍使用完整词表归约，不走分卡局部 top-1，也不加载草稿模型。
 
-`BUILD.sha256` 的路径相对仓库根目录，覆盖图、四个主库、配置、tokenizer、布局与两秩缓存索引，**不覆盖所有参数二进制或 PLE**。它用于发现本地混用构建，不是上游签名或不同机器按字节复现的承诺。
+**回退构建**：如需旧算子路径或 DFlash2 目标函数，在另一份独立工作区把上面的编图命令换成 `QV_KERNELS=baseline bash build/graph.sh`。默认优化图不导出草稿验证及中间层采集函数。两种构建都使用相同的原生 GGUF 打包布局、上下文缓存和 HTTP 接口。部署与基准脚本从 `work/graph/kernels` 读取模式；启动时指定不同的 `QV_KERNELS` 会报错，不会绕过配套编图。
+
+`BUILD.sha256` 的路径相对仓库根目录，覆盖图、内核模式、四个主库、配置、tokenizer、布局与两秩缓存索引，**不覆盖所有参数二进制或 PLE**。它用于发现本地混用构建，不是上游签名或不同机器按字节复现的承诺。
 
 在两卡空闲时，可单独验证 NCCL 求和与 PLE 查表，预期输出含 `"status": "pass"`、`"gpus": 2` 和 `"nccl_fp16_sum": 3`。它不运行完整推理，也不验证共享映射是否生效：
 
@@ -108,6 +112,24 @@ sha256sum -c work/graph/BUILD.sha256
 [env.sh](../build/env.sh) 可从任意目录 `source`，不切换目录。提供 `QV_ROOT`、`QV_WORK`、`QV_MLC`、`QV_TVM`、`QV_PYTHON`、`QV_MODEL`、`QV_GRAPH` 和两个库目录，设置 Python、动态链接器搜索路径；单机默认 `NCCL_P2P_DISABLE=1`、`NCCL_SOCKET_IFNAME=lo`。部署须配套使用这次的图、运行库、模型和服务开关。
 
 **下一步：** 在本目录运行 `bash deploy/serve.sh`，另开终端按[部署指南](DEPLOY.md)检查回环接口并发起一次短补全。若已选择 systemd 目录，请先按该指南配置服务账号的访问权限。
+
+## 可选：验证优化算子
+
+以下命令需要独占两张空闲 V100，不能与服务或基准同时运行。在仓库根目录执行：
+
+```bash
+source build/env.sh
+src="$QV_MLC/cpp/gguf_native"
+tests="$QV_MLC/tests/cpp"
+nvcc -O3 -std=c++17 -arch=sm_70 -I"$src" "$tests/q8fast_test.cu" \
+  "$src"/{q8fast,q8_direct_v2,gguf_decode_fast}.cu -o work/q8fast-test
+nvcc -O3 -std=c++17 -arch=sm_70 -I"$src" "$tests/tp2_overlap_test.cu" \
+  "$src/tp2_exchange.cu" -o work/tp2-overlap-test
+flock -n work/inference.lock work/q8fast-test
+flock -n work/inference.lock timeout 90s work/tp2-overlap-test
+```
+
+第一项测试检查 4 种矩阵形状的图重放结果与原始 Q8_0 路径逐位相同。第二项检查双卡通信在两侧进度不同时的结果、超时和计数回绕处理。它们都不加载模型，不能替代[完整输出链测试](PERFORMANCE.md#运行自己的输入)。
 
 ## 常见问题与复现边界
 

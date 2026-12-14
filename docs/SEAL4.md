@@ -37,10 +37,10 @@ TP2 每卡一个 rank。[模型的 40 层](../overlay/mlc-qwen4-exp/python/mlc_l
 
 **封存决定怎样存，QSA 决定读哪些位置。** 两种分组不能混算：
 
-- **16 个 token 一个封存块。** 前 128 个位置和近期位置保留 FP16，较早的完整块压缩。对从零开始的查询位置 `p`，[读取分界](../overlay/mlc-qwen4-exp/cpp/sealkv/long_cache.cc#L491-L503)为 `b = max(128, 16 × floor((p − 240) / 16))`，只有 `[128, b)` 读封存数据。例如 `p = 384` 时，位置 128–143 首次按封存格式读取。物理尾环容量不等于每次查询保留的近期长度。
+- **16 个 token 一个封存块。** 前 128 个位置和近期位置保留 FP16，较早的完整块压缩。对从零开始的查询位置 `p`，[读取分界](../overlay/mlc-qwen4-exp/cpp/sealkv/long_cache.cc#L506-L518)为 `b = max(128, 16 × floor((p − 240) / 16))`，只有 `[128, b)` 读封存数据。例如 `p = 384` 时，位置 128–143 首次按封存格式读取。物理尾环容量不等于每次查询保留的近期长度。
 - **4 个 token 一个 QSA 索引组。** 每个完整组[汇聚出一个 128 维 FP16 索引键](../overlay/mlc-qwen4-exp/cpp/sealkv/volta_attention.cu#L91-L115)。按[默认预算 2,048](../overlay/mlc-qwen4-exp/python/mlc_llm/model/qwen4_moe/qwen4_moe_model.py#L99-L103)，完整组不超过 512 个时全部可见；超过时每行选出 512 个完整组，再加末尾未成组的 0–3 个位置。参见[选组与位置展开](../overlay/mlc-qwen4-exp/cpp/sealkv/volta_attention.h#L68-L76)。未选中的历史仍占容量，保留为 FP16 也不等于必然入选。
 
-[512K 服务配置](../overlay/mlc-qwen4-exp/scripts/v100_qwen4_native_serve.py#L136-L146)的容量 `C = 524,288`，预填充分块为 512 行。[缓存构造函数](../overlay/mlc-qwen4-exp/cpp/sealkv/long_cache.cc#L99-L125)将内部追加分块限制为 `min(512, 240 − 16) = 224` 行；尾环向上对齐到 16 行后为 `224 + 256 + 16 = 496` 行。此容量不启用整段解码镜像。逐项代入 [`Allocate`](../overlay/mlc-qwen4-exp/cpp/sealkv/long_cache.cc#L565-L589)：
+[512K 服务配置](../overlay/mlc-qwen4-exp/scripts/v100_qwen4_native_serve.py#L139-L149)的容量 `C = 524,288`，预填充分块为 512 行。[缓存构造函数](../overlay/mlc-qwen4-exp/cpp/sealkv/long_cache.cc#L99-L125)将内部追加分块限制为 `min(512, 240 − 16) = 224` 行；尾环向上对齐到 16 行后为 `224 + 256 + 16 = 496` 行。此容量不启用整段解码镜像。逐项代入 [`Allocate`](../overlay/mlc-qwen4-exp/cpp/sealkv/long_cache.cc#L580-L604)：
 
 | 单卡、单槽的常驻张量 | 每层字节计算 | 10 层字节合计 |
 |---|---:|---:|
@@ -51,7 +51,7 @@ TP2 每卡一个 rank。[模型的 40 层](../overlay/mlc-qwen4-exp/python/mlc_l
 | FP16 尾环 K/V | `496 × 2 × 256 × 2` | 5,079,040 |
 | **合计** | **181,317,632 字节/层** | **1,813,176,320** |
 
-封存区按**全部容量**预留，不能先从 `C` 中扣掉前缀和尾环。服务[启动时分配两槽并逐卡核对字节数](../overlay/mlc-qwen4-exp/scripts/v100_qwen4_native_serve.py#L44-L65)，合计每卡 **3,626,352,640 字节**。这与[公开记录](../benchmarks/results.json#L3-L13)一致。[`ResidentBytes`](../overlay/mlc-qwen4-exp/cpp/sealkv/long_cache.cc#L375-L393)统计各槽张量，不含跨槽共享的码表、临时解码和注意力工作区，也不含模型权重、GDN 状态或分配器开销。[主机快照](DEPLOY.md#上下文缓存)另按实际有效状态计入主存预算，不额外预留一套 GPU 槽。
+封存区按**全部容量**预留，不能先从 `C` 中扣掉前缀和尾环。服务[启动时分配两槽并逐卡核对字节数](../overlay/mlc-qwen4-exp/scripts/v100_qwen4_native_serve.py#L44-L68)，合计每卡 **3,626,352,640 字节**。这与[公开记录](../benchmarks/results.json#L3-L13)一致。[`ResidentBytes`](../overlay/mlc-qwen4-exp/cpp/sealkv/long_cache.cc#L390-L408)统计各槽张量，不含跨槽共享的码表、临时解码和注意力工作区，也不含模型权重、GDN 状态或分配器开销。[主机快照](DEPLOY.md#上下文缓存)另按实际有效状态计入主存预算，不额外预留一套 GPU 槽。
 
 按满容量摊销，`1,813,176,320 / (524,288 × 10 × 2 × 256) ≈ 0.67546` 字节，即 **5.404 位/标量**。其中 QSA 索引池就相当于额外 1 位/标量。这是槽位预算，短输入也不会让已经预留的槽变小。
 

@@ -913,8 +913,9 @@ def _reduce_layer_output(y: Tensor) -> Tensor:
             and os.environ.get("QWEN4_VOLTA_LONG_CACHE") == "1"
             and y.dtype == "float16" and all(isinstance(i, int) for i in y.shape)
             and tuple(y.shape) == (1, 1, 2048)):
-        return op.extern("vm.builtin.mlc_gguf_native_tp2_sum", [y],
-                         out=Tensor.placeholder((1, 1, 2048), "float16"))
+        symbol = ("mlc.gguf_native.capture.tp2_sum" if os.environ.get("QWEN4_CAPTURE_TP2") == "1"
+                  else "vm.builtin.mlc_gguf_native_tp2_sum")
+        return op.extern(symbol, [y], out=Tensor.placeholder((1, 1, 2048), "float16"))
     return op.ccl_allreduce(y, "sum")
 
 

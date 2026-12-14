@@ -13,18 +13,24 @@
 #include <tvm/runtime/disco/builtin.h>
 #include <tvm/runtime/disco/disco_worker.h>
 #include <tvm/runtime/vm/tensor_cache_support.h>
+#ifdef MLC_QWEN4_VOLTA_QSA
+#include <cuda_runtime_api.h>
+#endif
 
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../metadata/model.h"
@@ -317,6 +323,212 @@ Array<Optional<Tensor>> LoadMultiGPUPresharded(const std::string& model_path, Mo
   return params;
 }
 
+namespace {
+
+using NativeShard = TensorCacheMetadata::FileRecord;
+
+std::string NativeMapKey(const NativeShard::ParamRecord& rec, const std::string& buffer,
+                         bool share_maps) {
+  if (!share_maps || rec.format != "raw" || rec.dtype != DataType::Int(32) || rec.nbytes <= 0 ||
+      rec.byte_offset < 0 || static_cast<uint64_t>(rec.byte_offset) > buffer.size() ||
+      static_cast<uint64_t>(rec.nbytes) > buffer.size() - rec.byte_offset) {
+    return {};
+  }
+  auto ends = [&](const std::string& s) {
+    return rec.name.size() >= s.size() &&
+           rec.name.compare(rec.name.size() - s.size(), s.size(), s) == 0;
+  };
+  const bool rows = ends(".rows") && rec.shape.size() == 2 && rec.shape[1] == 2;
+  const bool cols = ends(".columns") && rec.shape.size() == 1;
+  if (!(rows || cols) || rec.shape[0] <= 0 || rec.nbytes % (rows ? 8 : 4) != 0 ||
+      rec.shape[0] != rec.nbytes / (rows ? 8 : 4)) {
+    return {};
+  }
+  // The kind and byte count uniquely specify the checked shape.
+  std::string key(1, rows ? 'r' : 'c');
+  key.append(buffer.data() + rec.byte_offset, rec.nbytes);
+  return key;
+}
+
+bool NativeArenaCompatible(const NativeShard& file) {
+  if (file.format != "raw-shard" || file.nbytes <= 0 ||
+      static_cast<uint64_t>(file.nbytes) > std::numeric_limits<size_t>::max()) {
+    return false;
+  }
+  for (const auto& rec : file.records) {
+    if (rec.format != "raw" ||
+        !(rec.dtype == DataType::UInt(8) || rec.dtype == DataType::Int(32) ||
+          rec.dtype == DataType::Float(16) || rec.dtype == DataType::Float(32))) {
+      return false;
+    }
+    TVM_FFI_ICHECK(rec.byte_offset >= 0 && rec.nbytes >= 0 && rec.byte_offset <= file.nbytes &&
+                    rec.nbytes <= file.nbytes - rec.byte_offset)
+        << "Out-of-bounds native cache record: " << rec.name;
+    if (rec.nbytes == 0) return false;
+    int64_t bytes = rec.dtype.bits() / 8;
+    for (int64_t extent : rec.shape) {
+      TVM_FFI_ICHECK(extent > 0 && bytes <= rec.nbytes / extent) << rec.name;
+      bytes *= extent;
+    }
+    TVM_FFI_ICHECK_EQ(bytes, rec.nbytes) << "Native cache byte count mismatch: " << rec.name;
+  }
+  return true;
+}
+
+void ReadNativeArenaShard(const NativeShard& file, const std::string& dir, std::string* buffer) {
+  const std::string path = dir + "/" + file.data_path;
+  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  TVM_FFI_ICHECK(input && input.tellg() == static_cast<std::streamoff>(file.nbytes) &&
+                  file.nbytes <= std::numeric_limits<std::streamsize>::max())
+      << "Native cache shard is missing or has an unexpected size: " << path;
+  buffer->resize(static_cast<size_t>(file.nbytes));
+  input.seekg(0);
+  TVM_FFI_ICHECK(input.read(buffer->data(), static_cast<std::streamsize>(file.nbytes)))
+      << "Short read of native cache shard: " << path;
+}
+
+constexpr size_t kNativeArenaAlignment = 256;
+constexpr size_t kNativeArenaSlabBytes = size_t{256} << 20;
+
+// TVM's ordinary Tensor::CreateView leaves the base pointer unchanged and
+// sets byte_offset. Use the same allocator/lifetime mechanism, but pass a
+// pointer already rebased to this tensor for generated kernels and FFI code.
+class NativeArenaSlice {
+ public:
+  explicit NativeArenaSlice(Tensor owner) : owner_(std::move(owner)) {}
+
+  void AllocData(DLTensor* tensor, size_t offset) {
+    auto base = reinterpret_cast<uintptr_t>(owner_->data);
+    TVM_FFI_ICHECK(owner_->byte_offset == 0 && base % kNativeArenaAlignment == 0);
+    tensor->data = reinterpret_cast<void*>(base + offset);
+    tensor->byte_offset = 0;
+  }
+
+  void FreeData(DLTensor*) {}  // The allocator retains the slab until this tensor is destroyed.
+
+ private:
+  Tensor owner_;
+};
+
+struct NativeArenaUsage {
+  size_t files = 0, slabs = 0, tensors = 0, payload_bytes = 0, slab_bytes = 0;
+};
+
+#ifdef MLC_QWEN4_VOLTA_QSA
+// Only the input embedding is a sparse gather. Its bytes are immutable, and
+// the native embedding kernel reads ordinary device addresses on the worker.
+struct MappedInputEmbedding {
+  void* mapping = nullptr;
+  void AllocData(DLTensor* tensor, size_t bytes) {
+    auto status = cudaHostAlloc(&mapping, bytes, cudaHostAllocMapped);
+    TVM_FFI_ICHECK_EQ(status, cudaSuccess) << cudaGetErrorString(status);
+    status = cudaHostGetDevicePointer(&tensor->data, mapping, 0);
+    if (status != cudaSuccess) {
+      cudaFreeHost(mapping);
+      mapping = nullptr;
+      TVM_FFI_THROW(InternalError) << cudaGetErrorString(status);
+    }
+    tensor->byte_offset = 0;
+  }
+  void FreeData(DLTensor*) {
+    if (mapping) cudaFreeHost(mapping);
+  }
+};
+#endif
+
+Array<Tensor> LoadNativeArenaFile(const NativeShard& file, const std::string& buffer, Device device,
+                                  bool share_maps, const std::unordered_map<std::string, Tensor>& maps,
+                                  NativeArenaUsage* usage) {
+  constexpr size_t kUnique = std::numeric_limits<size_t>::max();
+  struct Placement {
+    Tensor shared;
+    size_t duplicate = kUnique;
+    size_t slab = 0, offset = 0;
+  };
+  std::vector<Placement> placements(file.records.size());
+  std::vector<size_t> slab_sizes;
+  std::unordered_map<std::string, size_t> pending;
+#ifdef MLC_QWEN4_VOLTA_QSA
+  const char* option = std::getenv("MLC_NATIVE_MAP_EMBED");
+  const bool map_embed = option && std::strcmp(option, "1") == 0;
+#endif
+  usage->files++;
+  // Resolve aliases before sizing slabs so repeated maps occupy no device space.
+  for (size_t i = 0; i < file.records.size(); ++i) {
+    const auto& rec = file.records[i];
+    auto& p = placements[i];
+#ifdef MLC_QWEN4_VOLTA_QSA
+    if (map_embed && rec.name == "model.embed_tokens.packed") {
+      TVM_FFI_ICHECK(rec.dtype == DataType::UInt(8) && rec.shape.size() == 1 &&
+                     rec.nbytes == rec.shape[0] && rec.nbytes == 174817280);
+      p.shared = Tensor::FromNDAlloc(MappedInputEmbedding(), rec.shape, rec.dtype, device,
+                                     static_cast<size_t>(rec.nbytes));
+      cudaPointerAttributes attrs{};
+      TVM_FFI_ICHECK_EQ(cudaPointerGetAttributes(&attrs, p.shared->data), cudaSuccess);
+      TVM_FFI_ICHECK(attrs.hostPointer && attrs.type == cudaMemoryTypeHost);
+      std::memcpy(attrs.hostPointer, buffer.data() + rec.byte_offset, rec.nbytes);
+      LOG(INFO) << "Mapped input embedding bytes=" << rec.nbytes;
+      continue;
+    }
+#endif
+    auto key = NativeMapKey(rec, buffer, share_maps);
+    if (!key.empty()) {
+      auto saved = maps.find(key);
+      if (saved != maps.end()) {
+        p.shared = saved->second;
+        continue;
+      }
+      auto prior = pending.emplace(std::move(key), i);
+      if (!prior.second) {
+        p.duplicate = prior.first->second;
+        continue;
+      }
+    }
+    const size_t bytes = static_cast<size_t>(rec.nbytes);
+    size_t offset = 0;
+    if (!slab_sizes.empty() && slab_sizes.back() <= kNativeArenaSlabBytes) {
+      offset = (slab_sizes.back() + kNativeArenaAlignment - 1) & ~(kNativeArenaAlignment - 1);
+    }
+    if (slab_sizes.empty() || slab_sizes.back() > kNativeArenaSlabBytes ||
+        bytes > kNativeArenaSlabBytes - offset) {
+      slab_sizes.push_back(0);
+      offset = 0;
+    }
+    p.slab = slab_sizes.size() - 1;
+    p.offset = offset;
+    slab_sizes.back() = offset + bytes;
+    usage->tensors++;
+    usage->payload_bytes += bytes;
+  }
+
+  std::vector<Tensor> slabs(slab_sizes.size());
+  usage->slabs += slab_sizes.size();
+  Array<Tensor> values;
+  values.reserve(file.records.size());
+  for (size_t i = 0; i < file.records.size(); ++i) {
+    const auto& rec = file.records[i];
+    const auto& p = placements[i];
+    if (p.shared.defined()) {
+      values.push_back(p.shared);
+    } else if (p.duplicate != kUnique) {
+      values.push_back(values[p.duplicate]);
+    } else {
+      auto& slab = slabs[p.slab];
+      if (!slab.defined()) {
+        const auto bytes = slab_sizes[p.slab];
+        slab = Tensor::Empty({static_cast<int64_t>(bytes)}, DataType::UInt(8), device);
+        usage->slab_bytes += bytes;
+      }
+      Tensor value = Tensor::FromNDAlloc(NativeArenaSlice(slab), rec.shape, rec.dtype, device, p.offset);
+      value.CopyFromBytes(buffer.data() + rec.byte_offset, rec.nbytes);
+      values.push_back(value);
+    }
+  }
+  return values;
+}
+
+}  // namespace
+
 Array<Optional<Tensor>> LoadNativeGGUFRank(const std::string& model_path, Module vm_module,
                                           const std::string& model_config_str,
                                           const std::string& layout_sha256) {
@@ -353,6 +565,9 @@ Array<Optional<Tensor>> LoadNativeGGUFRank(const std::string& model_path, Module
   std::unordered_map<std::string, Tensor> maps;
   size_t saved = 0, aliases = 0;
   std::string buffer;
+  const char* arena_option = std::getenv("MLC_NATIVE_PARAM_ARENA");
+  const bool use_arena = arena_option && std::strcmp(arena_option, "1") == 0;
+  NativeArenaUsage arena_usage;
 #if defined(__linux__) && !defined(__ANDROID__)
   const bool pages = ple_cache::Enabled();
   ple_cache::Stats totals;
@@ -366,16 +581,27 @@ Array<Optional<Tensor>> LoadNativeGGUFRank(const std::string& model_path, Module
 #endif
   for (const auto& file : cache.records) {
     Array<Tensor> values;
+    const bool arena_file = use_arena && NativeArenaCompatible(file);
+    bool host_loaded = false;
 #if defined(__linux__) && !defined(__ANDROID__)
     ple_cache::Stats io;
     if (pages && file.format == "raw-shard" && file.nbytes > 0 &&
         ple_cache::LoadShard(dir + "/" + file.data_path, file.nbytes, &buffer, &io)) {
-      // Keep TVM's per-parameter loader, including dtype conversions. Only the
-      // host byte source changes; never skip a shard or a hot extent.
+      // The host byte source is independent of the device allocation strategy.
       totals.cached += io.cached;
       totals.direct += io.direct;
       totals.buffered += io.buffered;
       totals.runs += io.runs;
+      host_loaded = true;
+    } else if (pages) {
+      ++fallback_files;
+    }
+#endif
+    if (arena_file) {
+      if (!host_loaded) ReadNativeArenaShard(file, dir, &buffer);
+      values = LoadNativeArenaFile(file, buffer, device, share_maps, maps, &arena_usage);
+    } else if (host_loaded) {
+      // Keep TVM's per-parameter loader for non-arena shards, including dtype conversions.
       values.reserve(file.records.size());
       for (const auto& rec : file.records) {
         TVM_FFI_ICHECK(rec.byte_offset >= 0 && rec.nbytes >= 0 && rec.byte_offset <= file.nbytes &&
@@ -383,12 +609,8 @@ Array<Optional<Tensor>> LoadNativeGGUFRank(const std::string& model_path, Module
         values.push_back(rec.Load(device, &buffer));
       }
     } else {
-      if (pages) ++fallback_files;
       values = file.Load(device, dir, &buffer);
     }
-#else
-    values = file.Load(device, dir, &buffer);
-#endif
     // The next file load may overwrite the pinned or pageable host source.
     DeviceAPI::Get(device)->StreamSync(device, nullptr);
     TVM_FFI_ICHECK_EQ(values.size(), file.records.size());
@@ -419,27 +641,13 @@ Array<Optional<Tensor>> LoadNativeGGUFRank(const std::string& model_path, Module
         ++checked_columns;
       }
       Tensor value = values[i];
-      if (share_maps && rec.format == "raw" && rec.dtype == DataType::Int(32) &&
-          rec.nbytes > 0 && rec.byte_offset >= 0 &&
-          static_cast<uint64_t>(rec.byte_offset) <= buffer.size() &&
-          static_cast<uint64_t>(rec.nbytes) <= buffer.size() - rec.byte_offset) {
-        const std::string name(rec.name);
-        auto ends = [&](const std::string& s) {
-          return name.size() >= s.size() && name.compare(name.size() - s.size(), s.size(), s) == 0;
-        };
-        const bool rows = ends(".rows") && rec.shape.size() == 2 && rec.shape[1] == 2;
-        const bool cols = ends(".columns") && rec.shape.size() == 1;
-        if ((rows || cols) && rec.shape[0] > 0 && rec.nbytes % (rows ? 8 : 4) == 0 &&
-            rec.shape[0] == rec.nbytes / (rows ? 8 : 4)) {
-          // The kind and byte count uniquely specify the checked shape.
-          std::string key(1, rows ? 'r' : 'c');
-          key.append(buffer.data() + rec.byte_offset, rec.nbytes);
-          auto inserted = maps.emplace(std::move(key), value);
-          if (!inserted.second) {
-            value = inserted.first->second;
-            saved += rec.nbytes;
-            ++aliases;
-          }
+      auto key = NativeMapKey(rec, buffer, share_maps);
+      if (!key.empty()) {
+        auto inserted = maps.emplace(std::move(key), value);
+        if (!inserted.second) {
+          value = inserted.first->second;
+          saved += rec.nbytes;
+          ++aliases;
         }
       }
       TVM_FFI_ICHECK(loaded.emplace(rec.name, value).second) << rec.name;
@@ -448,6 +656,12 @@ Array<Optional<Tensor>> LoadNativeGGUFRank(const std::string& model_path, Module
   if (share_maps) {
     LOG(INFO) << "[Worker #" << worker->worker_id << "] shared GGUF maps: unique=" << maps.size()
               << " aliases=" << aliases << " saved_bytes=" << saved;
+  }
+  if (use_arena) {
+    LOG(INFO) << "[Worker #" << worker->worker_id << "] Native parameter arena: files="
+              << arena_usage.files << "/" << cache.records.size() << " slabs=" << arena_usage.slabs
+              << " unique_tensors=" << arena_usage.tensors
+              << " payload_bytes=" << arena_usage.payload_bytes << " slab_bytes=" << arena_usage.slab_bytes;
   }
   Array<Optional<Tensor>> params;
   params.reserve(meta.params.size());
