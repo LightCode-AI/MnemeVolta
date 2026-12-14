@@ -1,14 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Keep any credential out of helper subprocesses. Preserve even an empty
+# value: only an unset QV_API_KEY disables authentication.
+if [[ -v QV_API_KEY ]]; then export -n QV_API_KEY; fi
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 source build/env.sh
 source deploy/profile.sh
-[[ $# == 0 ]] || { echo 'Use QV_PORT to select the local port.' >&2; exit 2; }
+[[ $# == 0 ]] || { echo 'Configure QV_PORT and optional QV_API_KEY via environment only.' >&2; exit 2; }
+scripts="$QV_MLC/scripts"
+server="$scripts/v100_qwen4_native_serve.py"
+# tools/prepare.py copies the overlay once. Never pass a key to a legacy
+# server that would silently ignore it and allow unauthenticated requests.
+if [[ -v QV_API_KEY ]]; then
+    if [[ ! -r $scripts/mneme_api.py || ! -r $scripts/mneme_chat.py ]] || ! grep -q 'validate_key(' "$server"; then
+        echo 'Missing authentication support in the prepared overlay; see docs/DEPLOY.md.' >&2
+        exit 2
+    fi
+fi
 exec 9>work/inference.lock
 flock -n 9 || { echo 'Another process owns this build.' >&2; exit 2; }
 sha256sum --quiet -c work/graph/BUILD.sha256
 "$QV_PYTHON" build/prepare.py --verify-model
 apps=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)
 [[ -z $apps ]] || { echo 'GPU workload detected; no processes were stopped.' >&2; exit 2; }
-exec "$QV_PYTHON" -Bu "$QV_MLC/scripts/v100_qwen4_native_serve.py" \
+if [[ -v QV_API_KEY ]]; then export QV_API_KEY; fi
+exec "$QV_PYTHON" -Bu "$server" \
     --model "$QV_MODEL" --lib "$QV_GRAPH" --fast-512k --port "${QV_PORT:-8092}"
