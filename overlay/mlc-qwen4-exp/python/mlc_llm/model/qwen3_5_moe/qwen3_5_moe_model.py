@@ -67,6 +67,18 @@ class Qwen35MoEMLP(nn.Module):
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, x: Tensor):
+        if (os.environ.get("QWEN4_PUSH_SHARED") == "1" and self.intermediate_size == 256
+                and all(isinstance(i, int) for i in x.shape) and tuple(x.shape) in ((1,2048),(2,1,2048))
+                and hasattr(self.gate_up_proj, "packed") and hasattr(self.down_proj, "packed")):
+            b = x.shape[0]
+            gate, down = self.gate_up_proj, self.down_proj
+            hidden = op.extern("mlc.gguf_native.capture.shared_gate",
+                [x.reshape(b,2048), gate.packed, gate.rows, gate.columns],
+                out=Tensor.placeholder((b,256), "float16"))
+            out = op.extern("mlc.gguf_native.capture.shared_down",
+                [hidden, down.packed, down.rows, down.columns],
+                out=Tensor.placeholder((b,2048), "float16"))
+            return out.reshape(*x.shape)
         # Per-token GEMV dispatch when called from the MoE block at small batch
         # (verify spec entries with seq_len pinned to literal). 5× small-batch
         # tax in dense matmul → ~13 ms savings per verify on the 35B at γ=2.
@@ -133,21 +145,33 @@ class Qwen35MoESparseMoeBlock(nn.Module):
         num_tokens = batch_size * seq_len
         x_flat = x.reshape(num_tokens, hidden_size)
 
-        gate_logits = self.gate(x_flat)
+        pair = (isinstance(batch_size, int) and isinstance(seq_len, int)
+                and (batch_size, seq_len) == (2, 1) and self._use_native_routed_swiglu
+                and hasattr(self.moe_gate_up_proj, "routed_swiglu"))
+
+        def project_gate(proj):
+            if pair and not hasattr(proj, "packed"):
+                return op.concat([proj(row) for row in op.split(x_flat, 2, axis=0)], dim=0)
+            return proj(x_flat)
+
+        gate_logits = project_gate(self.gate)
         if self._use_volta_router_topk and num_experts == 256 and experts_per_tok == 8 and self.norm_topk_prob:
             # This TVM frontend's op.extern packs a sequence of output tensors
             # into one TupleStructInfo; use two explicit DPS TensorStructInfos.
-            capture = (isinstance(num_tokens, int) and num_tokens == 1
+            capture = (isinstance(num_tokens, int) and (num_tokens == 1 or pair)
                        and os.environ.get("QWEN4_CAPTURE_FUSED") == "1")
             symbol = "mlc.gguf_native.capture.router_topk" if capture else "vm.builtin.mlc_gguf_native_router_topk"
+            fused_route = capture and os.environ.get("QWEN4_PUSH_NORM") == "1"
+            if fused_route:
+                symbol = "mlc.gguf_native.capture.router_weights"
             outputs = R.BlockBuilder.current().emit(
                 R.call_dps_packed(symbol, [gate_logits._expr],
-                                  out_sinfo=[R.TensorStructInfo((num_tokens, 8), "float32"),
+                                  out_sinfo=[R.TensorStructInfo((num_tokens, 8), "float16" if fused_route else "float32"),
                                              R.TensorStructInfo((num_tokens, 8), "int32")]),
             )
             scores = Tensor(_expr=R.TupleGetItem(outputs, 0))
             expert_indices = Tensor(_expr=R.TupleGetItem(outputs, 1))
-            expert_weights = op.softmax(scores, axis=-1).astype(gate_logits.dtype)
+            expert_weights = scores if fused_route else op.softmax(scores, axis=-1).astype(gate_logits.dtype)
         elif self._use_relax_router:
             logits = gate_logits.astype("float32")
             if not self.norm_topk_prob:
@@ -168,7 +192,7 @@ class Qwen35MoESparseMoeBlock(nn.Module):
         # MLC_MOE_FUSED_COMBINE=0 restores scatter -> multiply -> sum (fp16 products, tree sum)
         fused_combine = os.environ.get("MLC_MOE_FUSED_COMBINE", "1") != "0"
         combined = False
-        if num_tokens == 1:
+        if pair or num_tokens == 1:
             if (self._use_native_routed_swiglu and num_experts == 256 and experts_per_tok == 8
                     and hasattr(self.moe_gate_up_proj, "routed_swiglu")):
                 activated = self.moe_gate_up_proj.routed_swiglu(x_flat, expert_indices)
@@ -212,6 +236,15 @@ class Qwen35MoESparseMoeBlock(nn.Module):
                     moe_hidden_states, reverse_indices
                 )
 
+        if (os.environ.get("QWEN4_PUSH_COMBINE") == "1" and fused_combine
+                and isinstance(num_tokens, int) and (num_tokens == 1 or pair)
+                and hidden_size == 2048 and num_experts == 256 and experts_per_tok == 8
+                and hasattr(self.shared_expert.gate_up_proj, "packed") and hasattr(self.shared_expert_gate, "weight")):
+            shared = self.shared_expert(x if pair else x_flat).reshape(num_tokens, hidden_size)
+            out = op.extern("mlc.gguf_native.capture.moe_tail",
+                            [x_flat, self.shared_expert_gate.weight, shared, moe_hidden_states, expert_weights],
+                            out=Tensor.placeholder((num_tokens, hidden_size), "float16"))
+            return out.reshape(batch_size, seq_len, hidden_size)
         if combined:
             pass
         elif fused_combine:
@@ -225,8 +258,12 @@ class Qwen35MoESparseMoeBlock(nn.Module):
             )
             moe_hidden_states = op_ext.moe_misc.moe_sum(moe_hidden_states, dim=1)
 
-        shared = self.shared_expert(x_flat)
-        shared = op.sigmoid(self.shared_expert_gate(x_flat)) * shared
+        if pair and hasattr(self.shared_expert.gate_up_proj, "packed") and hasattr(self.shared_expert.down_proj, "packed"):
+            # The rank-2 verify shortcut splits M<=5; keep both GGUF rows here.
+            shared = self.shared_expert(x).reshape(num_tokens, hidden_size)
+        else:
+            shared = self.shared_expert(x_flat)
+        shared = op.sigmoid(project_gate(self.shared_expert_gate)) * shared
 
         out = moe_hidden_states + shared
         return out.reshape(batch_size, seq_len, hidden_size)

@@ -52,7 +52,11 @@ __device__ __forceinline__ unsigned SortEight(unsigned key, int lane) {
   return key;
 }
 
-__global__ void MergeRouter(const __half* logits, float* scores, int32_t* indices) {
+template<bool Normalize>
+__global__ void MergeRouter(const __half* logits, float* scores, int32_t* indices, __half* probs) {
+  logits += 256 * blockIdx.x; indices += 8 * blockIdx.x;
+  if constexpr (Normalize) probs += 8 * blockIdx.x;
+  else scores += 8 * blockIdx.x;
   __shared__ unsigned winners[64];
   const int i = threadIdx.x, lane = i % 32;
   unsigned k = ordered_key(logits[i], i);
@@ -78,7 +82,17 @@ __global__ void MergeRouter(const __half* logits, float* scores, int32_t* indice
   if (i < 8) {
     const int id = 255 - (k & 255);
     indices[i] = id;
-    scores[i] = __half2float(logits[id]);
+    const float value = __half2float(logits[id]);
+    if constexpr (Normalize) {
+      // Sorting has put the maximum in lane zero. TIR sums the same eight
+      // nonzero terms in the order 4,2,1; all other lanes were zero padding.
+      const float peak = __shfl_sync(0xffu, value, 0, 8);
+      const float e = __expf(__fsub_rn(value, peak));
+      float total = e;
+      #pragma unroll
+      for (int d=4; d; d>>=1) total = __fadd_rn(total, __shfl_down_sync(0xffu,total,d,8));
+      probs[i] = __float2half_rn(__fdiv_rn(e, __shfl_sync(0xffu,total,0,8)));
+    } else scores[i] = value;
   }
 }
 
@@ -102,6 +116,12 @@ __global__ void RouterTopK(const __half* logits, float* scores, int32_t* indices
 }
 }  // namespace
 
+cudaError_t router_weights(const __half* logits,int count,__half* probs,int32_t* indices,cudaStream_t stream) {
+  if (!logits || !probs || !indices || (count != 1 && count != 2)) return cudaErrorInvalidValue;
+  MergeRouter<true><<<count,256,0,stream>>>(logits,nullptr,indices,probs);
+  return cudaGetLastError();
+}
+
 cudaError_t router_topk(const __half* logits, int count, float* scores, int32_t* indices,
                         cudaStream_t stream) {
   if (!logits || !scores || !indices || count <= 0 || count > 8192) return cudaErrorInvalidValue;
@@ -113,7 +133,7 @@ cudaError_t router_topk(const __half* logits, int count, float* scores, int32_t*
     const auto* opt = std::getenv("MLC_NATIVE_WARP_ROUTER");
     return opt && std::strcmp(opt, "merge") == 0;
   }();
-  if (count == 1 && merge) MergeRouter<<<1, 256, 0, stream>>>(logits, scores, indices);
+  if (count <= 2 && merge) MergeRouter<false><<<count, 256, 0, stream>>>(logits, scores, indices, nullptr);
   else if (count == 1 && warp) WarpRouter<<<1, 32, 0, stream>>>(logits, scores, indices);
   else RouterTopK<<<count, 128, 0, stream>>>(logits, scores, indices);
   return cudaGetLastError();

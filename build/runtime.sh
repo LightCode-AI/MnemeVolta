@@ -60,6 +60,10 @@ if 'gguf_q4_k_m' not in QUANTIZATION:
 for name in ('tvm.codegen.llvm.GetDefaultTargetTriple', 'mlc.qwen4.tp2_exchange.open',
              'mlc.gguf_native.capture.gdn_step', 'mlc.gguf_native.capture.gdn_front',
              'mlc.gguf_native.capture.tp2_sum', 'mlc.gguf_native.planes.open',
+             'mlc.qwen4_long_cache.forward_pair', 'mlc.next.planes.head',
+             'mlc.gguf_native.capture.shared_gate', 'mlc.gguf_native.capture.shared_down',
+             'mlc.gguf_native.capture.router_weights', 'mlc.gguf_native.capture.tp2_write',
+             'mlc.gguf_native.capture.gdn_tail', 'mlc.gguf_native.capture.moe_tail',
              'mlc.gguf_native.planes.prepare', 'mlc.gguf_native.planes.close',
              'mlc.qwen4_long_cache.host_prefix', 'mlc.qwen4_long_cache.begin'):
     tvm.get_global_func(name)

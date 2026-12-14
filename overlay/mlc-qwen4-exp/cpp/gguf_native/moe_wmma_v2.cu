@@ -351,6 +351,211 @@ cudaError_t launch(const __half* x, const int32_t* indptr, const uint8_t* packed
 
 #include "moe_wmma_v3.cuh"
 
+namespace {
+
+// 512 tokens x top-8, one CTA per (expert, N32). Each producer warp owns
+// four GGML rows. Decode all four headers together: one lane per K32 group
+// instead of each lane decoding the same four pairs of scales independently.
+// Only metadata is exchanged. Keep the FP32 expressions and V2's FP16 stores.
+template <bool Q5>
+__device__ __forceinline__ void next_k(const uint8_t* p, int off, int lane,
+                                       __half (*b)[264]) {
+  const int g = lane & 7;
+  const uint4 h = *reinterpret_cast<const uint4*>(p + __shfl_sync(kAll, off, lane / 8));
+  const int sh = (g & 3) * 8;
+  const unsigned s = h.y >> sh, m = h.z >> sh, t = h.w >> sh;
+  const unsigned sc = g < 4 ? s & 63 : ((s >> 2) & 48) | (t & 15);
+  const unsigned mn = g < 4 ? m & 63 : ((m >> 2) & 48) | ((t >> 4) & 15);
+  const float scale = fp16(h.x) * sc, bias = fp16(h.x >> 16) * mn;
+  const int pair = lane / 8;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const auto* row = p + __shfl_sync(kAll, off, i);
+    const unsigned lo = load_q<4>(row + (Q5 ? 48 : 16) + lane * 4);
+    const unsigned hi = Q5 ? load_q<4>(row + 16 + (lane & 7) * 4) >> (2 * pair) : 0;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int src = i * 8 + pair * 2 + j;
+      const float d = __shfl_sync(kAll, scale, src), dm = __shfl_sync(kAll, bias, src);
+      const unsigned qs = ((lo >> (4 * j)) & 0x0f0f0f0fu) | (((hi >> j) & 0x01010101u) << 4);
+      float w[4];
+#pragma unroll
+      for (int v = 0; v < 4; ++v) w[v] = d * static_cast<int>((qs >> (8 * v)) & 31) - dm;
+      put(b[i] + j * 128 + lane * 4, w);
+    }
+  }
+}
+
+__device__ __forceinline__ void next_iq(const uint8_t* p, int off, int lane,
+                                        __half (*b)[264]) {
+  const float code = iq4_code(lane & 15);
+  const int group = lane & 7;
+  const uint2 h = *reinterpret_cast<const uint2*>(p + __shfl_sync(kAll, off, lane / 8));
+  const unsigned lo = (h.y >> (group * 4)) & 15, hi = (h.x >> (16 + group * 2)) & 3;
+  const float scale = fp16(h.x) * (static_cast<int>(lo | (hi << 4)) - 32);
+  // Read the same 128 bytes but own even K32 groups in the first half warp,
+  // odd in the second. Thus concurrent shared stores no longer alias banks.
+  const int g = ((lane / 4) & 3) * 2 + lane / 16;
+  const int col = (lane & 3) * 4;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const auto* row = p + __shfl_sync(kAll, off, i);
+    const unsigned qs = load_q<4>(row + 8 + g * 16 + col);
+    const float d = __shfl_sync(kAll, scale, i * 8 + g);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      float w[4];
+#pragma unroll
+      for (int v = 0; v < 4; ++v) {
+        const unsigned q = (qs >> (8 * v + 4 * j)) & 15;
+        w[v] = d * __shfl_sync(kAll, code, q);
+      }
+      put(b[i] + (lane / 4) * 32 + col + 16 * j, w);
+    }
+  }
+}
+
+__device__ __forceinline__ void next_q6(const uint8_t* p, int off, int lane,
+                                        __half (*b)[264]) {
+  const int half = lane / 16, col = (lane & 15) * 2;
+  // Two rows at a time, each lane scales one signed K16 coefficient.
+#pragma unroll
+  for (int t = 0; t < 4; t += 2) {
+    const auto* head = p + __shfl_sync(kAll, off, t + half);
+    const float scale = fp16(load_q<2>(head + 208)) * static_cast<int8_t>(head[192 + (lane & 15)]);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const auto* row = p + __shfl_sync(kAll, off, t + i);
+      const unsigned high = load_q<2>(row + 128 + half * 32 + col);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const unsigned low = load_q<2>(row + half * 64 + (j % 2) * 32 + col);
+        const float d = __shfl_sync(kAll, scale, i * 16 + half * 8 + 2 * j + col / 16);
+        const unsigned qs = ((low >> (j / 2 * 4)) & 0x0f0f) | (((high >> (2 * j)) & 0x0303) << 4);
+        float w[2];
+#pragma unroll
+        for (int v = 0; v < 2; ++v) w[v] = d * (static_cast<int>((qs >> (8 * v)) & 63) - 32);
+        put(b[t + i] + b_index<256>(half * 128 + j * 32 + col), w);
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ void next_unpack(const uint8_t* p, int2 desc, int type, int format,
+                                           int base, int lane, __half (*b)[264]) {
+  switch (format) {
+    case kQ4_K: next_k<false>(p + (base / 256) * 144, desc.x, lane, b); break;
+    case kQ5_K: next_k<true>(p + (base / 256) * 176, desc.x, lane, b); break;
+    case kIQ4_XS: next_iq(p + (base / 256) * 136, desc.x, lane, b); break;
+    case kQ6_K: next_q6(p + (base / 256) * 210, desc.x, lane, b); break;
+    default:
+#pragma unroll 1
+      for (int i = 0; i < 4; ++i) {
+        const int off = __shfl_sync(kAll, desc.x, i);
+        generic<256>(p + max(off, 0), __shfl_sync(kAll, type, i), base, lane, b[i]);
+      }
+  }
+}
+
+// Down has just one K tile: keep it resident through *all* 32-row batches
+// of this expert. Its shared partials do not alias B. Gate retains V3's
+// coalesced A staging, reusing that space for partials after the last K tile.
+template <bool Down>
+__global__ __launch_bounds__(kThreads, Down ? 3 : 2) void project_next(
+    const __half* __restrict__ x, const int32_t* __restrict__ indptr,
+    const uint8_t* __restrict__ packed, const int2* __restrict__ rows, __half* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  constexpr int M = 4096, N = Down ? 2048 : 512, K = Down ? 256 : 2048;
+  __shared__ __align__(32) __half b[32][264];
+  union Scratch {
+    __half a[Down ? 1 : 32][264];
+    float partial[2][32][32];
+  };
+  __shared__ __align__(32) Scratch smem;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
+  const int wk = warp & 1, wm = (warp / 2) * 8;
+  const int expert = blockIdx.y, col = blockIdx.x * 32;
+  const int start = indptr[expert], end = indptr[expert + 1];
+  if (start < 0 || end > M || start >= end) return;
+  const int2 desc = rows[expert * N + col + warp * 4 + (lane & 3)];
+  const int type = desc.x < 0 ? -1 : desc.y;
+  const int first_type = __shfl_sync(kAll, type, 0);
+  const int align = type == kQ6_K ? 2 : type == kIQ4_XS ? 8 : 16;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(packed) + desc.x;
+  const bool uniform = __all_sync(kAll, type == first_type && !(addr & (align - 1)));
+  const int format = uniform ? first_type : -1;
+  if constexpr (Down) {
+    next_unpack(packed, desc, type, format, 0, lane, &b[warp * 4]);
+    __syncthreads();
+  }
+#pragma unroll 1
+  for (int first = start; first < end; first += 32) {
+    const int count = min(32, end - first);
+    wmma::fragment<wmma::accumulator, 8, 32, 16, float> sum;
+    wmma::fill_fragment(sum, 0.f);
+#pragma unroll 1
+    for (int base = 0; base < K; base += 256) {
+      if constexpr (!Down) {
+#pragma unroll
+        for (int tr = warp; tr < 32; tr += kWarps) {
+          if (tr < ((count + 7) & ~7)) {
+            const int row = min(M - 1, first + tr);
+            *reinterpret_cast<uint4*>(&smem.a[tr][lane * 8]) =
+                *reinterpret_cast<const uint4*>(x + row * K + base + lane * 8);
+          }
+        }
+        next_unpack(packed, desc, type, format, base, lane, &b[warp * 4]);
+        __syncthreads();
+      }
+      if (wm < count) {
+        constexpr int unroll_k = Down ? 4 : 8;
+#pragma unroll unroll_k
+        for (int j = 0; j < 128; j += 16) {
+          const int ka = (j / 32) * 64 + wk * 32 + j % 32;
+          wmma::fragment<wmma::matrix_b, 8, 32, 16, __half, wmma::col_major> bf;
+          wmma::fragment<wmma::matrix_a, 8, 32, 16, __half, wmma::row_major> af;
+          wmma::load_matrix_sync(bf, &b[0][wk * 128 + j], 264);
+          if constexpr (Down) {
+            wmma::load_matrix_sync(af, x + min(M - 8, first + wm) * K + ka, K);
+          } else {
+            wmma::load_matrix_sync(af, &smem.a[wm][ka], 264);
+          }
+          wmma::mma_sync(sum, af, bf, sum);
+        }
+      }
+      if constexpr (!Down) __syncthreads();
+    }
+    if (wm < count) wmma::store_matrix_sync(&smem.partial[wk][wm][0], sum, 32, wmma::mem_row_major);
+    __syncthreads();
+    for (int j = tid * 2; j < count * 32; j += 2 * kThreads) {
+      const int tr = j / 32, tc = j % 32;
+      const int src = tr + (Down ? max(0, first + (tr & ~7) + 8 - M) : 0);
+      const auto a = *reinterpret_cast<float2*>(&smem.partial[0][src][tc]);
+      const auto d = *reinterpret_cast<float2*>(&smem.partial[1][src][tc]);
+      *reinterpret_cast<__half2*>(out + (first + tr) * N + col + tc) =
+          __floats2half2_rn(a.x + d.x, a.y + d.y);
+    }
+    if (first + 32 < end) __syncthreads();  // protect shared partials on reuse
+  }
+#else
+  asm volatile("trap;");
+#endif
+}
+
+template <bool Down>
+cudaError_t launch_next(const __half* x, const int32_t* indptr, const uint8_t* packed,
+                        const int32_t* rows, int m, int n, int k, __half* out, cudaStream_t stream) {
+  if (Down && (reinterpret_cast<uintptr_t>(x) & 31)) {
+    return launch<32, 64, 128>(x, indptr, packed, rows, m, n, k, out, stream);
+  }
+  const dim3 grid(n / 32, kExperts);
+  project_next<Down><<<grid, kThreads, 0, stream>>>(
+      x, indptr, packed, reinterpret_cast<const int2*>(rows), out);
+  return cudaGetLastError();
+}
+
+}  // namespace
+
 cudaError_t moe_group_prefill_v2_mode(const __half* x, const int32_t* indptr, const uint8_t* packed,
                                       const int32_t* rows, const int32_t* columns, int m, int e,
                                       int n, int k, __half* out, cudaStream_t stream,
@@ -364,6 +569,18 @@ cudaError_t moe_group_prefill_v2_mode(const __half* x, const int32_t* indptr, co
   if (!x || !indptr || !packed || !rows || !out) return cudaErrorInvalidValue;
   if (mode == MoeWmmaMode::kAuto) {
 #ifndef MLC_WMMA_V3_TEST
+    // 1 = both, 2 = gate/up only, 3 = down only. All other values retain
+    // the previous V3/V2 dispatch, including the non-selected projection.
+    if (m == 4096) {
+      static const int next = [] {
+        const char* v = std::getenv("MLC_NEXT_PP");
+        return v && v[0] >= '1' && v[0] <= '3' && !v[1] ? v[0] - '0' : 0;
+      }();
+      if (next == 1 || next == (n == 512 ? 2 : 3)) {
+        return n == 512 ? launch_next<false>(x, indptr, packed, rows, m, n, k, out, stream)
+                        : launch_next<true>(x, indptr, packed, rows, m, n, k, out, stream);
+      }
+    }
     // Tested for 512 tokens x eight selected experts. Keep the original
     // auto choices for all other sizes and for the differential test.
     static const bool adaptive = [] {

@@ -25,7 +25,7 @@ using mlc::llm::gguf_native::tp2_exchange;
 constexpr int kRounds = 80, kPairs = 1024, kWords = kRounds * kPairs;
 constexpr int kReplays = 8;
 constexpr size_t kBytes = kWords * sizeof(unsigned);
-static_assert(kPairs * sizeof(unsigned) == 4096 && kExchangeBytes == 32768);
+static_assert(kPairs * sizeof(unsigned) == 4096 && kExchangeBytes == 65536);
 
 void Check(cudaError_t ret) {
   if (ret != cudaSuccess) throw std::runtime_error(cudaGetErrorString(ret));

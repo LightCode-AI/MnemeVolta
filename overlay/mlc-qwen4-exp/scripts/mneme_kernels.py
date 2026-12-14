@@ -56,10 +56,21 @@ def prepare_planes(target):
         warnings.warn('low free VRAM: both ranks will use native Q8 GEMV', RuntimeWarning)
         return 0
     get = target.call('vm.builtin.tuple_getitem')
+    # Reuse the empty slab as temporary storage for the rank-local LM head.
+    # The immutable shard on disk is never changed. Once the in-memory head
+    # has moved, preparation failure requires full teardown, not fallback.
+    head = os.environ.get('MLC_NEXT_EXPAND') == '1'
+    if head:
+        names = {p['name']: i for i, p in enumerate(params)}
+        args = [get(target.params, names['lm_head.' + part]) for part in ('packed', 'rows', 'columns')]
+        if both(target.call('mlc.next.planes.head')(*args)) != [124160, 124160]:
+            raise RuntimeError('incompatible LM head')
     prepare = target.call('mlc.gguf_native.planes.prepare')
     for p, r, c, n in plan:
         done = prepare(get(target.params, p), get(target.params, r), get(target.params, c))
         if both(done) != [n, n]:
+            if head:
+                raise RuntimeError("invalid Q8 layout after LM head repack; restart workers")
             close_planes(target)
             warnings.warn('incompatible Q8 rows: both ranks will use native GEMV', RuntimeWarning)
             return 0

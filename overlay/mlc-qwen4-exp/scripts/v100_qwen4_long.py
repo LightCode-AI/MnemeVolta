@@ -252,6 +252,27 @@ class LongTarget:
         self._commit_ple_ids(slot, ids)
         return token
 
+    def greedy_pair(self, ids):
+        if (not self.optimized or self.host_ple or self.rank_top1 or len(self.slots)!=2 or len(ids)!=2 or
+                any(not 0<=v<self.active_vocab for v in ids) or
+                any(slot.verify_rows or not 0<slot.length<self.context for slot in self.slots)):
+            raise ValueError('invalid decode pair')
+        staging,_ = self._greedy_input(ids)
+        if not hasattr(self, '_pair_vm'):
+            self._pair_vm = self.call('ffi.ModuleGetFunction')(self.mlc,'batch_decode_pair',False)
+            self._pair_work = self.session.empty((2,256),'int32')
+            self._pair_out = self.session.empty((2,),'int32')
+            self.pair_calls = 0
+        reply = self.call('mlc.qwen4_long_cache.forward_pair')(
+            self.cache,self.rnn,self._greedy_embed,self._pair_vm,self.params,staging,
+            self._pair_work,self._pair_out,self.h,self.active_vocab)
+        tokens = reply.debug_get_from_remote(0).numpy().tolist()
+        if len(tokens)!=2 or any(not 0<=v<self.active_vocab for v in tokens):
+            raise RuntimeError('invalid result from paired decode')
+        self.pair_calls+=1
+        for slot in self.slots: slot.length+=1
+        return tokens
+
     def greedy_block(self, slot, anchor, steps):
         """Measure fixed-length single-stream decode without per-token controller trips."""
         if self.host_ple or self.rank_top1:
@@ -355,7 +376,7 @@ class LongTarget:
         for rank in range(2):
             self.session._sync_worker(rank)
         self.functions.clear()
-        for name in ("_greedy_embed", "_greedy_fns", "_greedy_staging", "_greedy_trajectory",
+        for name in ("_pair_vm", "_pair_work", "_pair_out", "_greedy_embed", "_greedy_fns", "_greedy_staging", "_greedy_trajectory",
                      "_greedy_work", "_greedy_answer", "_ple_fn", "_ple_device_out", "_rank_greedy_fn", "mlc"):
             if hasattr(self, name):
                 delattr(self, name)

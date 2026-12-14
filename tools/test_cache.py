@@ -89,6 +89,49 @@ class Target:
         slot.ranks[:] = ["", ""]
 
 
+class PairedSchedulerTests(unittest.TestCase):
+    def exercise(self, prompts, limits, *, cancel=False, optimized=True):
+        target = Target()
+        target.optimized = optimized
+        requests = [Request(p, n) for p, n in zip(prompts, limits)]
+        pending = Queue()
+        for req in requests:
+            pending.put(req)
+        pending.put(None)
+        pairs = []
+
+        def pair(ids):
+            pairs.append(tuple(slot.length for slot in target.slots))
+            values = [target.greedy(slot, [v], 'decode') for slot, v in zip(target.slots, ids)]
+            if cancel:
+                requests[0].cancelled.set()
+            return values
+
+        target.greedy_pair = pair
+        schedule(target, Tokenizer(), {EOS}, pending)
+        self.assertEqual([s.length for s in target.slots], [0, 0])
+        for i, req in enumerate(requests):
+            if not (i == 0 and cancel):
+                result = req.events.get_nowait()
+                self.assertEqual(result['slot'], i)
+                self.assertEqual(result['token_ids'], req.generated)
+                self.assertEqual(len(req.generated), 1 if prompts[i].endswith('!') else limits[i])
+        return pairs
+
+    def test_asymmetric_prefill_then_pair_then_single(self):
+        self.assertEqual(self.exercise(['A', 'BCDEF'], [5, 3]), [(2, 5), (3, 6)])
+
+    def test_first_token_eos_is_never_fed_back(self):
+        self.assertEqual(self.exercise(['A!', 'BC'], [3, 4]), [])
+
+    def test_cancel_during_pair_keeps_survivor(self):
+        self.assertEqual(self.exercise(['A', 'BC'], [7, 6], cancel=True), [(1, 2)])
+
+    def test_baseline_keeps_round_robin(self):
+        self.assertEqual(self.exercise(['A', 'BC'], [4, 4], optimized=False), [])
+
+
+
 class CacheTests(unittest.TestCase):
     def setUp(self):
         self.target = Target()

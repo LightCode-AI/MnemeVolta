@@ -27,6 +27,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdlib>
+
 namespace mlc::llm::gguf_native {
 namespace {
 
@@ -207,11 +209,123 @@ cudaError_t launch(const __half* x, const int32_t* ids, const uint8_t* packed, c
   return cudaGetLastError();
 }
 
+// SPDX-License-Identifier: Apache-2.0
+// Each octet owns one 256-column row; a thread emulates original lanes
+// 2*l, 2*l+1, 2*l+16, 2*l+17. Both 210-byte Q6 and 176-byte Q5 rows
+// are safe on 2-byte alignment. No cross-row loads or partially valid warps.
+__device__ __forceinline__ unsigned stripe_bytes(const uint8_t* p) {
+  return quants<2>(p) | (quants<2>(p + 16) << 16);
+}
+
+template <bool Q5>
+__device__ __forceinline__ void stripe_dot(const uint8_t* p, const __half* x, int lane,
+                                           unsigned mask, float (&acc)[4]) {
+  const int c = 2 * lane;
+  const float d = __half2float(*reinterpret_cast<const __half*>(p + (Q5 ? 0 : 208)));
+  float s, z;
+  if constexpr (Q5) {
+    const int a = p[4 + (lane & 3)], b = p[8 + (lane & 3)], h = p[12 + (lane & 3)];
+    const float dm = __half2float(*reinterpret_cast<const __half*>(p + 2));
+    s = d * (lane < 4 ? a & 63 : ((a >> 6) << 4) | (h & 15));
+    z = dm * (lane < 4 ? b & 63 : ((b >> 6) << 4) | (h >> 4));
+  } else {
+    const unsigned sc = quants<2>(p + 192 + c);
+    s = d * int8_t(sc);
+    z = d * int8_t(sc >> 8);
+  }
+  const unsigned h0 = stripe_bytes(p + (Q5 ? 16 : 128) + c);
+  const unsigned h1 = Q5 ? h0 : stripe_bytes(p + 160 + c);
+  #pragma unroll
+  for (int g = 0; g < 8; ++g) {
+    const int pair = Q5 ? g / 2 : g / 4 * 2 + g % 2;
+    const int shift = Q5 ? (g & 1) * 4 : (g & 2) * 2;
+    const unsigned lo = stripe_bytes(p + (Q5 ? 48 : 0) + 32 * pair + c);
+    const unsigned hi = g < 4 ? h0 : h1;
+    const unsigned bits = ((lo >> shift) & 0x0f0f0f0fu) |
+        (((hi >> (Q5 ? g : (g & 3) * 2)) & (Q5 ? 0x01010101u : 0x03030303u)) << 4);
+    const float sc = __shfl_sync(mask, s, g, 8), other = __shfl_sync(mask, z, g, 8);
+    const auto* v = reinterpret_cast<const __half2*>(x + 32 * g + c);
+    const float2 ab = __half22float2(v[0]), cd = __half22float2(v[8]);
+    const float a[4] = {ab.x, ab.y, cd.x, cd.y};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      // The mantissa trick changes only byte -> float, not dequantization.
+      const unsigned raw = __byte_perm(bits, 0x4b000000u, 0x7650 + j);
+      const float q = __fsub_rn(__uint_as_float(raw), Q5 ? 8388608.f : 8388640.f);
+      const float w = Q5 ? sc * q - other : (j < 2 ? sc : other) * q;
+      acc[j] = __fmaf_rn(w, a[j], acc[j]);
+    }
+  }
+}
+
+__global__ void StripeDown(const __half* __restrict__ x, const int32_t* __restrict__ ids,
+                           const uint8_t* __restrict__ packed, const int2* __restrict__ rows,
+                           __half* __restrict__ out) {
+  const int lane = threadIdx.x & 7, r = (blockIdx.x * blockDim.x + threadIdx.x) / 8;
+  const unsigned mask = 0xffu << (threadIdx.x & 24);
+  const int route = blockIdx.y, expert = ids[route];
+  x += route * kK;
+  int2 desc = make_int2(-1, -1);
+  if (static_cast<unsigned>(expert) < kExperts) desc = rows[expert * kN + r];
+  const auto* p = packed + max(0, desc.x);
+  const int type = desc.x < 0 ? -1 : desc.y;
+  const bool even = !(reinterpret_cast<uintptr_t>(p) & 1);
+  float acc[4] = {};
+  if (even && type == kQ5_K) {
+    stripe_dot<true>(p, x, lane, mask, acc);
+  } else if (even && type == kQ6_K) {
+    stripe_dot<false>(p, x, lane, mask, acc);
+  } else {
+    #pragma unroll 1
+    for (int g = 0; g < 8; ++g) {
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int c = 32 * g + lane * 2 + (j & 1) + 16 * (j / 2);
+        acc[j] = __fmaf_rn(decode_other(p, type, c), __half2float(x[c]), acc[j]);
+      }
+    }
+  }
+  // Distance 16 in registers; 8,4,2 via shuffle; 1 in registers.
+  float a = acc[0] + acc[2], b = acc[1] + acc[3];
+  #pragma unroll
+  for (int d = 4; d; d >>= 1) {
+    a += __shfl_down_sync(mask, a, d, 8);
+    b += __shfl_down_sync(mask, b, d, 8);
+  }
+  if (!lane) out[route * kN + r] = __float2half_rn(a + b);
+}
+
 }  // namespace
+
+cudaError_t down_two(const __half* x, const int32_t* ids, const uint8_t* packed,
+                     const int32_t* rows, __half* out, cudaStream_t stream) {
+  StripeDown<<<dim3(kN*8/128,2*kRoutes),128,0,stream>>>(x,ids,packed,reinterpret_cast<const int2*>(rows),out);
+  return cudaGetLastError();
+}
 
 cudaError_t moe_down_fast(const __half* x, const int32_t* expert_ids, const uint8_t* packed,
                           const int32_t* rows, const int32_t* columns, int routes, int x_rows,
                           int e, int n, int k, __half* out, cudaStream_t stream) {
+  // Bit 4 selects the validated eight-lane expert down projection.
+  static const int tg = [] {
+    const char* p = std::getenv("MLC_NEXT_TG");
+    if (!p || !*p) return 0;
+    int v = 0;
+    for (; *p; ++p) {
+      if (*p < '0' || *p > '9') return 0;
+      v = 10 * v + (*p - '0');
+      if (v > 62) return 0;
+    }
+    return v == 4 ? 4 : 0;
+  }();
+  if ((tg & 4) && !columns && routes == kRoutes && x_rows == kRoutes && e == kExperts &&
+      n == kN && k == kK && !(reinterpret_cast<uintptr_t>(rows) & 7) &&
+      !(reinterpret_cast<uintptr_t>(x) & 3)) {
+    if (!x || !expert_ids || !packed || !rows || !out) return cudaErrorInvalidValue;
+    const dim3 grid(kN * 8 / 128, kRoutes);
+    StripeDown<<<grid, 128, 0, stream>>>(x, expert_ids, packed, reinterpret_cast<const int2*>(rows), out);
+    return cudaGetLastError();
+  }
   return launch<kDownWidth, kShareX>(x, expert_ids, packed, rows, columns, routes, x_rows, e, n, k,
                                     out, stream, kDownThreads);
 }

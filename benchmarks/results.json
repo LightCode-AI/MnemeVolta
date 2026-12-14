@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "measurement_scope": {
     "host_memory_budget_gib": 64,
     "tensor_parallel_workers": 2,
@@ -173,6 +173,66 @@
     "request_seconds": [9.6547, 9.6455],
     "readiness_seconds_observed": 29.9924,
     "reference_scope": "The optimized-build chains, not the legacy-deployment chains."
+  },
+  "paired_decode": {
+    "profile": "paired-tp2-v2",
+    "build": "isolated_incremental_sm70",
+    "capacity_per_slot_tokens": 524288,
+    "slot_bytes_per_rank": [[1813176320, 1813176320], [1813176320, 1813176320]],
+    "q8_plane_bytes_per_rank": 581427200,
+    "prefill_chunk_tokens": 512,
+    "decode_steps_per_stream": 128,
+    "prefix_reuse": false,
+    "draft_model": false,
+    "full_depth_tested": false,
+    "quality_evaluated": false,
+    "peak_used_mib": [15985, 15985],
+    "minimum_free_mib": [160, 160],
+    "sample_interval_ms": 150,
+    "reference": "fixed_greedy_chains",
+    "matched_chains": 24,
+    "matched_predictions": 3096,
+    "decode_gain_vs_interleaved_8k_percent": 46.30,
+    "cases": [
+      {
+        "input_per_stream": 8192, "schedule": "single",
+        "prefill_ns": [3141661131, 3112657508, 3161430217],
+        "decode_ns": [939149838, 936067083, 939406605],
+        "median_prefill_tok_s": 2607.54, "median_decode_tok_s": 136.29
+      },
+      {
+        "input_per_stream": 8192, "schedule": "interleaved",
+        "prefill_ns": [6230006585, 6225189221, 6349193006],
+        "decode_ns": [1873149307, 1870684501, 1908196869],
+        "median_prefill_tok_s": 2629.85, "median_decode_tok_s": 136.67
+      },
+      {
+        "input_per_stream": 8192, "schedule": "paired",
+        "prefill_ns": [6217979220, 6210584329, 6322927357],
+        "decode_ns": [1277535098, 1283308728, 1280332200],
+        "median_prefill_tok_s": 2634.94, "median_decode_tok_s": 199.95
+      },
+      {
+        "input_per_stream": 32768, "schedule": "single",
+        "prefill_ns": [13668563331, 13549213855, 13637118573],
+        "decode_ns": [951428262, 949424130, 953796375],
+        "median_prefill_tok_s": 2402.85, "median_decode_tok_s": 134.53
+      },
+      {
+        "input_per_stream": 32768, "schedule": "paired",
+        "prefill_ns": [27120048913, 26794967402, 27200893313],
+        "decode_ns": [1299270071, 1299722612, 1303819313],
+        "median_prefill_tok_s": 2416.51, "median_decode_tok_s": 196.97
+      }
+    ],
+    "http_check": {
+      "host_cache_gib": 16,
+      "matched_output_lengths": [[129, 129], [33, 129], [129, 17]],
+      "cancel_and_reuse": true,
+      "paired_request_steps": 322,
+      "paired_warmup_steps": 1,
+      "second_row_exchanges_per_rank": 25840
+    }
   },
   "quality_evaluation": {
     "new_64_gib_profile_build_evaluated": false,

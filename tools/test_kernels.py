@@ -67,7 +67,7 @@ class Target:
         raise AssertionError(name)
 
 
-@patch.dict('os.environ', MLC_NATIVE_Q8_PLANES='1')
+@patch.dict('os.environ', MLC_NATIVE_Q8_PLANES='1', MLC_NEXT_EXPAND='0')
 class KernelTests(unittest.TestCase):
     def test_selected_shapes_only(self):
         spec = params([6176, 4608, 2048, 2048, 2048])

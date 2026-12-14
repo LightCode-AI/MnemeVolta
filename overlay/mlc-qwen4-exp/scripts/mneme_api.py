@@ -1,4 +1,4 @@
-"""Text-only OpenAI compatibility over a single, slot-interleaved TP worker."""
+"""Text-only OpenAI compatibility with chunked prefill and optional paired decode."""
 
 from dataclasses import dataclass, field
 import hmac
@@ -104,6 +104,14 @@ def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None):
     stopping = False
     try:
         while not stopping or any(active):
+            # Never wait for another request. Only pair two committed rows;
+            # prefix restore and final prefill must publish their anchors first.
+            pair_tokens = None
+            if (runtime_greedy and len(active)==2 and getattr(target, 'optimized', False) and hasattr(target, 'greedy_pair') and
+                    all(req is not None and not req.cancelled.is_set() and req.generated and
+                        req.anchor is None and req.offset == len(req.ids) and len(req.generated)<req.limit
+                        for req in active)):
+                pair_tokens = target.greedy_pair([req.generated[-1] for req in active])
             for i, slot in enumerate(target.slots):
                 req = active[i]
                 if req is None:
@@ -137,7 +145,9 @@ def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None):
                     target.reset(slot)
                     active[i] = None
                     continue
-                if req.anchor is not None:
+                if pair_tokens is not None:
+                    token = pair_tokens[i]
+                elif req.anchor is not None:
                     # A complete prompt hit already includes the first prediction.
                     # Feed it back only on the next decode step, exactly as on a miss.
                     token, req.anchor = req.anchor, None

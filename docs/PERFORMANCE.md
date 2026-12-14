@@ -2,7 +2,41 @@
 
 各组结果注明构建和槽容量。默认配置为 2 × 512K，[llama.cpp 对照](LLAMA.md)使用双方均能分配的 2 × 256K。实际输入深度另列，512K 容量不代表满深性能。
 
-## 主线重建验收
+## 双流合批验收
+
+**8K 单流解码 136.29 tok/s，双流合计 199.95 tok/s。** 在同一进程中，双流从轮转改为合批，吞吐提高 **46.30%**。两路各解码 128 步的中位时间从 1.873 秒降至 1.280 秒，按总时间均摊每路约 99.97 tok/s。只有首轮超过 200 tok/s。
+
+2026-12-14，2 × V100-SXM2 16 GB、64 GiB 主存，Qwen4-35B-A3B 原生 `UD-Q4_K_M`、TP2、Seal4。测试基于 `60078ce` 之后的两轮改动，离线编译 SM70 图，增量链接运行库，复用已验证的长缓存对象和测量驱动。以下是合入内核的隔离验收记录，不是从最终发布提交全新检出、完整重编后的独立复测。
+
+| 每路输入 | 负载 | 预填充 1 / 2 / 3 | 预填充中位数 | 解码 1 / 2 / 3 | 解码中位数 |
+|---|---|---:|---:|---:|---:|
+| 8K | 单流 | 2,607.54 / 2,631.83 / 2,591.23 | **2,607.54** | 136.29 / 136.74 / 136.26 | **136.29** |
+| 8K | 双流轮转 | 2,629.85 / 2,631.89 / 2,580.49 | 2,629.85 | 136.67 / 136.85 / 134.16 | 136.67 |
+| 8K | 双流合批 | 2,634.94 / 2,638.08 / 2,591.20 | 2,634.94 | 200.39 / 199.48 / 199.95 | **199.95** |
+| 32K | 单流 | 2,397.33 / 2,418.44 / 2,402.85 | 2,402.85 | 134.53 / 134.82 / 134.20 | **134.53** |
+| 32K | 双流合批 | 2,416.51 / 2,445.83 / 2,409.33 | 2,416.51 | 197.03 / 196.97 / 196.35 | **196.97** |
+
+**计时口径**：表中单位为 tok/s，8K 和 32K 分别为每路 8,192 和 32,768 个 token。两槽都先分配 524,288 个位置，单流使用第一路输入，双流使用两份不同输入。预热后每轮清空序列，不循环填充、不复用前缀、不用草稿。预填充按 512 个 token 分块，双流逐槽轮转，计至所有首个预测可用。随后每路贪心解码 128 步，逐步取回；计时含同步和采样，不含加载、分词、预热及 HTTP。第二轮反转测试顺序。双流按总 token 数除以同一段墙钟时间，阶段中位数分别计算。
+
+8K 的三轮单流读入、单流解码和双流合计解码分别超过 2,500、135、170 tok/s。32K 只有双流合计超过相应目标。未用短输入替代满深度结果，也未在本窗口重跑 llama.cpp。
+
+### 算子和调度变化
+
+- 服务保留单行入口。两路都进入解码时，[调度器](../overlay/mlc-qwen4-exp/scripts/mneme_api.py)调用 `batch_decode_pair`，一次前向处理两条独立序列。每槽有自己的位置、GDN/PLE 状态和 Seal4 历史；一方结束后，另一方不等新请求即可继续单流生成。
+- [双行 mHC 投影](../overlay/mlc-qwen4-exp/cpp/gguf_native/mhc_pair.cu)和 [Q8 投影](../overlay/mlc-qwen4-exp/cpp/gguf_native/push_q8.cu)复用权重读取。单步计算融合了[跨卡求和与残差写回](../overlay/mlc-qwen4-exp/cpp/gguf_native/write.cu)、[共享专家激活](../overlay/mlc-qwen4-exp/cpp/gguf_native/shared.cu)、[GDN 归一化和 MoE 输出](../overlay/mlc-qwen4-exp/cpp/gguf_native/tails.cu)。优化模式下 NCCL 使用 Simple，单步层间交换仍走独立的映射区。
+- 筛选阶段使用轮换权重，按单行、双行分别测试 2,048、6,176、124,160 三种 Q8 输出宽度。新模式先与原始输出逐位对照，七轮中位耗时改善超过 2% 才切换。正式验收前固定单行 `8 / 原路径 / 8`、双行 `7 / 7 / 7`，不再调参。
+
+### 正确性和显存
+
+- 8K 的 15 条链和 32K 的 9 条链均匹配同输入的既有生产参考。每条比较首个预测和后续 128 步，共 **24 条链、3,096 个预测位置**。另测 513 与 1,027 个 token 的不等长输入、反转 RNN 物理槽、合批 12 步后各自单流续写 4 步。有限输入一致不代表通用质量等价。
+- 两卡交换计数一致。含预热和自检，8K 每秩的两个计数分别为 129,600 / 32,320，32K 为 68,160 / 32,320。第二计数只随合批推进。每卡每槽 1,813,176,320 字节，计时前后不变；每卡显存采样峰值 **15,985 MiB**，最低剩余 **160 MiB**，采样间隔 150 ms，可能漏掉瞬时峰值。尚未验证双槽同时填满 512K。
+- 单独的 HTTP 验收启用了 16 GiB 主机 LRU。两路分别输出 129/129、33/129、129/17 个 token 时，均与各自单流结果一致。并发 Chat、鉴权、SSE 取消时另一流继续、取消后槽复用均通过。请求触发 322 次合批；计入一次预热，第二行每秩共 25,840 次交换。该测试包含缓存命中，未用于上表测速。
+
+[公开的阶段耗时与统计](../benchmarks/results.json)见 `paired_decode`，可用[校验脚本](#本地数据校验)离线复算。[使用自己的输入复测](#运行自己的输入)。
+
+## 合批前主线重建验收
+
+以下为 [60078ce](https://github.com/LightCode-AI/MnemeVolta/commit/60078ce44b033a233bd7dbccfecd27644c549a14) 的历史结果。该版本尚无双行解码，表中的双流均为轮转。
 
 双 V100-SXM2 16 GB、64 GiB 主存。从校验后的原始 `UD-Q4_K_M` 重新打包两秩权重，在独立目录用主线源码重建 MLC 运行库和默认 `optimized` 图，复用固定版本的 TVM 编译器。未加载实验图或实验运行库。启动时每卡映射输入词嵌入、预排 70 个 Q8_0 矩阵（581,427,200 字节），并复用 Seal4 选组与注意力临时区。预热后每卡剩余显存约 175.5 MiB（2 × 512K），整场验收每卡显存采样峰值 15,973 MiB；150 ms 采样可能漏掉瞬时峰值。
 
@@ -17,7 +51,7 @@
 | 256K | 8K | 单流 | 2,334.85 / 2,322.39 / 2,326.91 | 2,326.91 | 123.51 / 123.89 / 123.53 | **123.53** |
 | 256K | 8K | 双流合计 | 2,341.79 / 2,344.74 / 2,327.01 | 2,341.79 | 121.90 / 123.90 / 124.17 | **123.90** |
 
-默认 512K 配置的 8K 单流预填充三轮都未达 2,300 tok/s。另测的 256K 配置不能替代这个结果，也不能与另一窗口的 llama.cpp 数据混算。两种容量都实际分配两个槽；每卡每槽分别为 1,813,176,320 和 910,090,240 字节。
+这个旧版本在 512K 配置下的 8K 单流预填充三轮都未达 2,300 tok/s。另测的 256K 配置不能替代这个结果，也不能与另一窗口的 llama.cpp 数据混算。两种容量都实际分配两个槽；每卡每槽分别为 1,813,176,320 和 910,090,240 字节。
 
 **正确性检查：** 三组容量与输入组合，每组三轮，每轮单流一条、双流两条，共 27 条链。每条的全部 129 个预测均与同输入的既有 64 GiB 生产参考匹配。另用完整 logits 核对 8K 首个预测和后续 8 步。计入预热与自检，512K 和 256K 分别完成每秩 186,880 和 94,080 次跨卡求和，双秩计数相同。独立算子测试覆盖 4 种 Q8 形状、模式 0–18 的图重放逐位比较，以及每秩 2,560 次双卡交换、超时和回绕。固定链一致不代表通用质量等价，也未验证双槽同时填满 512K。
 
@@ -95,7 +129,7 @@
 
 ## 历史构建：64 GiB 内存预算对照
 
-本节历史数据见 [`benchmarks/results.json`](../benchmarks/results.json) 和 [`benchmarks/validate_public_data.py`](../benchmarks/validate_public_data.py)。这些文件不含上述新增的 HTTP 和实验引擎测量。所有结果只描述相应测试输入与配置。
+本节历史数据见 [`benchmarks/results.json`](../benchmarks/results.json) 中的 `measurement_scope`、`runs`、`legacy_deployment` 和 `http_check`。它们与新版 `paired_decode` 分开记录；旧版峰值和链差异不适用于新版。
 
 这组记录标记为 64 GiB 主机内存预算测试配置。两个 TP worker、两个独立序列槽，每槽配置容量 **524,288 token**；计时前两个槽都已经实际分配。每槽每 worker 报告的分配量为 **1,813,176,320 字节**；观测到的设备内存峰值为每 worker **16,001 MiB**。这些是容量/内存占用的性能字段，不应推导成可在其他机器上照搬的最低硬件要求。
 
@@ -141,7 +175,7 @@
 
 - 新构建没有新的通用质量评测分数；因此只陈述固定输入贪心链的差异位置，不将一致性自检、首 token 命中或一次 HTTP 链匹配称作质量等价。
 - 历史报告中另有固定小型问答集的混合精度对照，但并非本组 RAM64 新构建的质量评估，不能外推给这里的配置。
-- 延迟和吞吐只覆盖指定输入深度、提示分布、无草稿、固定 128 步和两槽交替运行；不代表连续长生成、满容量注意力质量、多用户并发或不同权重/编译的表现。
+- 引擎吞吐只覆盖指定输入深度、提示分布、无草稿、固定 128 步及所列调度模式；不代表连续长生成、满容量注意力质量、长期并发或其他权重和编译环境的表现。
 - 编译、服务启动和预读不计入表中的 prefill/decode tok/s；HTTP 请求耗时则包含端到端开销，统计口径不同。
 
 ## 本地数据校验
@@ -152,24 +186,30 @@
 python3 benchmarks/validate_public_data.py
 ```
 
-工具会检查字段白名单、敏感信息拒绝规则、64 GiB/双槽 512K 预分配声明、三轮及每流 128 步、冷热页读标记、旧部署链差异、HTTP 129-token 结果和“新构建质量未评测”限制。通过只表示发布 JSON 内部一致且符合脱敏约束，不重新计算原始模型计时，也不替代端到端复测。
+校验器从 `paired_decode.cases` 中每轮的 `prefill_ns`、`decode_ns` 复算中位吞吐及 8K 合批增幅。每轮吞吐为 `活跃流数 × 每流 token 数 × 10⁹ / 耗时纳秒数`，增幅以未舍入中位数计算。它也检查字段白名单、敏感信息、槽分配、链数量、HTTP 交换计数及历史数据。通过表示公开记录内部一致，不会重新执行模型或验证未公开的原始序列。
 
 ## 运行自己的输入
 
 完成构建后，在无其他 GPU 进程的机器上用两份不同的 UTF-8 文本测试。先做 8K；核对三轮速度、首 token 和贪心序列后才改为 32768。两份输入都必须足够长；驱动会拒绝循环填充。历史输入未发布，结果不应与本页做逐 token 横向对比。
 
 ```bash
+set -euo pipefail
 source build/env.sh
 source deploy/profile.sh
 depth=8192
 umask 077
 mkdir -p work/runs
-flock -n work/inference.lock "$QV_PYTHON" -Bu "$QV_MLC/scripts/v100_qwen4_long_bench.py" \
-  --model "$QV_MODEL" --model-lib "$QV_GRAPH" --expect-quantization gguf_q4_k_m \
-  --ctx 524288 --chunk 512 --prefill-tokens "$depth" --decode-context "$depth" \
-  --prompt-file work/input/a.txt --prompt-file work/input/b.txt \
-  --decode-steps 128 --runs 3 --runtime-greedy --check-greedy-steps 128 \
-  --audit-dual512 --release-target-before-shutdown --out "work/runs/test-$depth.json"
+for mode in interleaved paired; do
+  flags=()
+  if [[ $mode == paired ]]; then flags+=(--paired-decode); fi
+  flock -n work/inference.lock "$QV_PYTHON" -Bu "$QV_MLC/scripts/v100_qwen4_long_bench.py" \
+    --model "$QV_MODEL" --model-lib "$QV_GRAPH" --expect-quantization gguf_q4_k_m \
+    --ctx 524288 --chunk 512 --prefill-tokens "$depth" --decode-context "$depth" \
+    --prompt-file work/input/a.txt --prompt-file work/input/b.txt \
+    --decode-steps 128 --runs 3 --runtime-greedy --check-greedy-steps 128 \
+    --audit-dual512 --release-target-before-shutdown "${flags[@]}" \
+    --out "work/runs/$mode-$depth.json"
+done
 ```
 
-结果包含本机文件路径和 token 序列，**不要提交原始结果**。比较同一轮次的 `single_prefill.tokens_per_s` 和两个 decode 项的 `aggregate_tokens_per_s`，分别取三轮中位数；检查 `greedy_parity`、各轮 `greedy_chains` 和 `dual512_memory`，不要把双流合计当成单流。对应运行开关固定在 [profile.sh](../deploy/profile.sh)。
+使用 `optimized` 构建。以上两次运行使用独立进程，不是上表的同进程交错测试。`--paired-decode` 只改变双流解码；单流和双流读入分别看 `single_prefill`、`dual_prefill` 的 `tokens_per_s`，两种解码看 `aggregate_tokens_per_s`。逐项取三轮中位数。检查 `greedy_parity`、两次运行各槽的 `greedy_chains`、`dual512_memory` 和合批的 `tp2_paired_calls`。对应开关见 [profile.sh](../deploy/profile.sh)。结果包含本机路径和 token 序列，**不要提交原始结果**。

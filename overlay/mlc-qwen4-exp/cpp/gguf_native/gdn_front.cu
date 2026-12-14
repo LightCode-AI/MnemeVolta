@@ -18,6 +18,10 @@ __global__ void Front(const __half* __restrict__ in, const __half* __restrict__ 
                       __half* storage, const int32_t* seq, const int32_t* hist,
                       const float* log_a, const float* dt, __half* q, __half* k, __half* v,
                       __half* z, float* gate, float* beta, int history) {
+  const int row = blockIdx.y;
+  in += row * 6176; seq += row; hist += row;
+  q += row * 1024; k += row * 1024; v += row * 2048; z += row * 2048;
+  gate += row * 16; beta += row * 16;
   const int h = blockIdx.x, i = threadIdx.x, lane = i & 31;
   if (h >= kQkvHeads) {
     if (h < kQkvHeads + kValueHeads) {
@@ -75,12 +79,13 @@ __global__ void Front(const __half* __restrict__ in, const __half* __restrict__ 
 cudaError_t gdn_front(const __half* input, const __half* weight, __half* storage,
                       const int32_t* seq, const int32_t* hist, const float* log_a, const float* dt,
                       __half* q, __half* k, __half* v, __half* z, float* gate, float* beta,
-                      int history, cudaStream_t stream) {
+                      int history, cudaStream_t stream, int batch) {
   if (!input || !weight || !storage || !seq || !hist || !log_a || !dt || !q || !k || !v || !z ||
       !gate || !beta || history <= 0) {
     return cudaErrorInvalidValue;
   }
-  Front<<<kQkvHeads + kValueHeads + 1, kDim, 0, stream>>>(
+  if (batch != 1 && batch != 2) return cudaErrorInvalidValue;
+  Front<<<dim3(kQkvHeads + kValueHeads + 1,batch), kDim, 0, stream>>>(
       input, weight, storage, seq, hist, log_a, dt, q, k, v, z, gate, beta, history);
   return cudaGetLastError();
 }

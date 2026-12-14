@@ -194,7 +194,35 @@ class LongCacheObj : public Object {
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("mlc.Qwen4LongCache", LongCacheObj, Object);
 
+  // Only the combined worker entry may open a paired append. Logical slot
+  // order is also the row order passed to RNN BeginForward, not a physical
+  // RNN storage index. Check BOTH capacities before touching either slot.
+  void BeginPair(DLDevice worker) {
+    TVM_FFI_ICHECK(worker.device_type == device_.device_type && worker.device_id == device_.device_id);
+    TVM_FFI_ICHECK(!reset_mask_ && active_slot_ == -1 && !waiting_accept_ && slots_.size() == 2);
+    for (const Slot& slot : slots_) TVM_FFI_ICHECK(slot.length < context_);
+    DeviceAPI::Get(device_)->SetDevice(device_);
+    for (Slot& slot : slots_) {
+      if (slot.layers.empty()) Allocate(slot);
+    }
+    active_slot_ = 0;
+    n_rows_ = 1;
+    layer_cursor_ = 0;
+    provisional_ = false;
+    paired_ = true;
+  }
+
+  void EndPair(const ObjectRef& rnn) {
+    TVM_FFI_ICHECK(paired_ && layer_cursor_ == layers_);
+    static const auto end = tvm::ffi::Function::GetGlobalRequired("vm.builtin.kv_state_end_forward");
+    end(rnn);
+    // After EndForward these two length/floor updates cannot throw.
+    for (Slot& slot : slots_) Advance(slot, 1);
+    ClearActive();
+  }
+
   void Begin(int slot, int rows, bool provisional) {
+    TVM_FFI_ICHECK(!reset_mask_);
     CheckSlot(slot);
     TVM_FFI_ICHECK(active_slot_ == -1 && !waiting_accept_)
         << "finish or explicitly resolve the previous append before starting another";
@@ -210,6 +238,7 @@ class LongCacheObj : public Object {
   }
 
   void End() {
+    TVM_FFI_ICHECK(!paired_);
     TVM_FFI_ICHECK(active_slot_ >= 0 && layer_cursor_ == layers_ && !waiting_accept_)
         << "all attention layers must finish before ending a block";
     if (provisional_) {
@@ -229,6 +258,10 @@ class LongCacheObj : public Object {
   // Validation failure before End must not make any tentative data visible.
   void Abort() {
     TVM_FFI_ICHECK(active_slot_ >= 0);
+    // A failed decoder can have written RNN/PLE state in place (history=1).
+    // Neither length is committed. Require reset of BOTH sequences, including
+    // the controller's usual RNN remove/add, before any further append.
+    if (paired_) reset_mask_ = 3;
     ClearActive();
   }
 
@@ -238,6 +271,7 @@ class LongCacheObj : public Object {
     Slot& s = slots_[slot];
     s.length = 0;
     s.rewind_floor = 0;
+    reset_mask_ &= ~(1 << slot);
     for (Layer& layer : s.layers) layer.sealed_until = kSink;
   }
 
@@ -269,7 +303,7 @@ class LongCacheObj : public Object {
     using tvm::ffi::Shape;
     CheckSlot(slot);
     Slot& s = slots_[slot];
-    TVM_FFI_ICHECK(active_slot_ == -1 && !waiting_accept_ && !s.layers.empty());
+    TVM_FFI_ICHECK(!reset_mask_ && active_slot_ == -1 && !waiting_accept_ && !s.layers.empty());
     TVM_FFI_ICHECK(length > 0 && length <= context_ && handle >= 0 && layers_ == 10 &&
                    bits_k_ == 4 && bits_v_ == 4 && !mirror_ && slots_.size() == 2);
     const int sealed = std::max(kSink, (length - 1 - kSealCold) / kBlock * kBlock);
@@ -409,7 +443,7 @@ class LongCacheObj : public Object {
 
   void Rollback(int slot, int count) {
     CheckSlot(slot);
-    TVM_FFI_ICHECK(active_slot_ == -1 && count >= 0 && count <= Available(slot));
+    TVM_FFI_ICHECK(!reset_mask_ && active_slot_ == -1 && count >= 0 && count <= Available(slot));
     slots_[slot].length -= count;
   }
 
@@ -425,20 +459,24 @@ class LongCacheObj : public Object {
     CheckShape(index_k, rows, 1, kIndexDim);
     CheckShape(out, rows, kQueryHeads, kHeadDim);
     TVM_FFI_ICHECK(index_weight->ndim == 1 && index_weight->shape[0] == kIndexDim);
-    Slot& slot = slots_[active_slot_];
     DeviceAPI::Get(device_)->SetDevice(device_);
     const auto stream = Stream();
-    int unpacked = kSink;
-    const bool reuse = reuse_rows_ > 0 && rows >= 64 &&
-                       slot.length + rows <= kSink + reuse_positions_;
-    for (int i = 0; i < rows; i += tile_append_) {
-      // Verify fits in a single tile, so only an ordinary bulk append can
-      // seal rows written by an earlier tile of this same layer.
-      RunTile(slot.layers[layer], slot.length + i, std::min(rows - i, tile_append_),
-              ptr<__half>(q) + i * kQueryHeads * kHeadDim, ptr<__half>(k) + i * kHeadDim,
-              ptr<__half>(v) + i * kHeadDim, ptr<__half>(index_q) + i * kIndexHeads * kIndexDim,
-              ptr<__half>(index_k) + i * kIndexDim, ptr<__half>(index_weight),
-              ptr<__half>(out) + i * kQueryHeads * kHeadDim, stream, reuse ? &unpacked : nullptr);
+    // Reuse attention scratch on this stream. A batch row changes the slot
+    // and tensor offset, never the causal position within another sequence.
+    for (int b = 0; b < (paired_ ? 2 : 1); ++b) {
+      Slot& slot = slots_[active_slot_ + b];
+      int unpacked = kSink;
+      const bool reuse = reuse_rows_ > 0 && rows >= 64 &&
+                         slot.length + rows <= kSink + reuse_positions_;
+      for (int i = 0; i < rows; i += tile_append_) {
+        // Only a bulk append can seal rows written by an earlier tile.
+        const int offset = b * rows + i;
+        RunTile(slot.layers[layer], slot.length + i, std::min(rows - i, tile_append_),
+                ptr<__half>(q) + offset * kQueryHeads * kHeadDim, ptr<__half>(k) + offset * kHeadDim,
+                ptr<__half>(v) + offset * kHeadDim, ptr<__half>(index_q) + offset * kIndexHeads * kIndexDim,
+                ptr<__half>(index_k) + offset * kIndexDim, ptr<__half>(index_weight),
+                ptr<__half>(out) + offset * kQueryHeads * kHeadDim, stream, reuse ? &unpacked : nullptr);
+      }
     }
     CheckCUDA(cudaGetLastError());
     ++layer_cursor_;
@@ -609,12 +647,14 @@ class LongCacheObj : public Object {
 
   void ClearActive() {
     active_slot_ = -1;
+    paired_ = false;
     waiting_accept_ = false;
     provisional_ = false;
   }
 
-  void Advance(int count) {
-    Slot& st = slots_[active_slot_];
+  void Advance(int count) { Advance(slots_[active_slot_], count); }
+
+  static void Advance(Slot& st, int count) {
     st.length += count;
     st.rewind_floor = std::max(st.rewind_floor, st.length - 8);
   }
@@ -625,8 +665,8 @@ class LongCacheObj : public Object {
     TVM_FFI_ICHECK(t.IsContiguous());
   }
 
-  static void CheckShape(const Tensor& t, int rows, int heads, int dim) {
-    TVM_FFI_ICHECK(t->ndim == 4 && t->shape[0] == 1 && t->shape[1] == rows &&
+  void CheckShape(const Tensor& t, int rows, int heads, int dim) const {
+    TVM_FFI_ICHECK(t->ndim == 4 && t->shape[0] == (paired_ ? 2 : 1) && t->shape[1] == rows &&
                    t->shape[2] == heads && t->shape[3] == dim);
   }
 
@@ -649,6 +689,8 @@ class LongCacheObj : public Object {
   std::vector<Slot> slots_;
   std::unordered_map<int64_t, HostPrefix> prefixes_;
   int active_slot_ = -1, n_rows_ = 0, layer_cursor_ = 0;
+  bool paired_ = false;
+  int reset_mask_ = 0;
   bool provisional_ = false, waiting_accept_ = false, mirror_ = false, direct_mirror_ = false;
   Tensor q_rot_, q_index_rot_, positions_, gathered_k_, gathered_v_, work_, select_work_;
   Tensor packed_positions_, dense_positions_;
@@ -710,6 +752,57 @@ Tensor ForwardGreedyImpl(const LongCache& cache, const ObjectRef& rnn, const tvm
   auto stream = static_cast<cudaStream_t>(DeviceAPI::Get(device)->GetCurrentStream(device));
   CheckCUDA(gguf_native::greedy_reduce(ptr<float>(logits), active_vocab, ptr<int32_t>(workspace),
                                        ptr<int32_t>(answer), stream, guarded_next));
+  return answer;
+}
+
+// One Disco call, one embed and one decoder invocation per pair. The compiled
+// graph broadcasts both raw ids independently of the embedding broadcast.
+Tensor ForwardPair(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
+                   tvm::ffi::Function decode, tvm::ffi::Array<tvm::ffi::Any> params,
+                   Tensor ids, Tensor workspace, Tensor answer, int hidden_size, int active_vocab) {
+  using tvm::ffi::Function;
+  using tvm::ffi::Shape;
+  const auto device = tvm::runtime::DiscoWorker::ThreadLocal()->default_device;
+  auto local = [device](const Tensor& t, DLDataType dtype) {
+    return t->device.device_type == kDLCUDA && t->device.device_id == device.device_id &&
+           SameType(t->dtype, dtype) && t.IsContiguous();
+  };
+  TVM_FFI_ICHECK(hidden_size == 2048 && active_vocab > 0);
+  TVM_FFI_ICHECK(local(ids, kInt32) && ids->ndim == 1 && ids->shape[0] == 2);
+  TVM_FFI_ICHECK(local(workspace, kInt32) && workspace->ndim == 2 && workspace->shape[0] == 2 &&
+                 workspace->shape[1] == gguf_native::kGreedyScratchWords);
+  TVM_FFI_ICHECK(local(answer, kInt32) && answer->ndim == 1 && answer->shape[0] == 2);
+  static const auto history = Function::GetGlobalRequired("vm.builtin.rnn_state_set_use_history_mode");
+  static const auto begin = Function::GetGlobalRequired("vm.builtin.kv_state_begin_forward");
+  auto* state = cache.mutable_object();
+  state->BeginPair(device);
+  try {
+    history(rnn, false);
+    // TVM resolves logical ids to physical seq/history slots on each Begin.
+    // In particular, after reset the physical rows may be reversed.
+    begin(rnn, Shape{0, 1}, Shape{1, 1});
+    Tensor embedding = embed(ids, params).cast<Tensor>();
+    TVM_FFI_ICHECK(local(embedding, kFloat16) && embedding->ndim == 2 &&
+                   embedding->shape[0] == 2 && embedding->shape[1] == hidden_size);
+    auto shaped = embedding.CreateView(Shape{2, 1, hidden_size}, kFloat16);
+    auto raw = ids.CreateView(Shape{2, 1}, kInt32);
+    auto values = decode(shaped, raw, cache, rnn, params).cast<tvm::ffi::Array<tvm::ffi::Any>>();
+    TVM_FFI_ICHECK(values.size() == 3);
+    Tensor logits = values[0].cast<Tensor>();
+    TVM_FFI_ICHECK(local(logits, kFloat32) && logits->ndim == 3 && logits->shape[0] == 2 &&
+                   logits->shape[1] == 1 && logits->shape[2] >= active_vocab);
+    const auto stream = static_cast<cudaStream_t>(DeviceAPI::Get(device)->GetCurrentStream(device));
+    for (int b = 0; b < 2; ++b) {
+      // The physical row stride includes any inactive vocabulary padding.
+      CheckCUDA(gguf_native::greedy_reduce(ptr<float>(logits) + b * logits->shape[2], active_vocab,
+                                           ptr<int32_t>(workspace) + b * gguf_native::kGreedyScratchWords,
+                                           ptr<int32_t>(answer) + b, stream));
+    }
+    state->EndPair(rnn);
+  } catch (...) {
+    state->Abort();
+    throw;
+  }
   return answer;
 }
 
@@ -787,6 +880,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
         return self.mutable_object()->DropPrefix(handle);
       })
       .def("mlc.qwen4_long_cache.forward_greedy", ForwardGreedy)
+      .def("mlc.qwen4_long_cache.forward_pair", ForwardPair)
       .def("mlc.qwen4_long_cache.forward_greedy_with_ple", ForwardGreedyWithPLE)
       .def("mlc.qwen4_long_cache.forward_rank_greedy", ForwardRankGreedy)
       .def("mlc.qwen4_long_cache.decode_greedy_block", DecodeGreedyBlock)

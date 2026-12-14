@@ -1,6 +1,6 @@
 # MnemeVolta：在双 V100 上从源码构建
 
-MnemeVolta 是非官方实验项目。本文只构建 **Qwen4-35B-A3B 文本模型、原生 UD-Q4_K_M、TP2、c512-step 计算图**。`512` 是一次预填充最多 512 个 token，不是上下文长度。单槽容量为 524,288 token；一个模型实例交替调度两个槽，图的 `max_batch_size` 仍是 1。编图成功不等于双槽已分配，更不是满深度或生成质量验收。
+MnemeVolta 是非官方实验项目。本文只构建 **Qwen4-35B-A3B 文本模型、原生 UD-Q4_K_M、TP2、每槽 524,288 token**。预填充每次最多处理一个槽的 512 个 token。打包配置的 `max_batch_size` 仍为 1；双行解码通过另一个固定形状的 `batch_decode_pair` 入口实现，无需手改配置。编图成功不等于双槽已分配，更不是满深度或生成质量验收。
 
 **先选目录，再建环境。** 只试跑可用普通用户的全新目录。如果打算用 [systemd 模板](DEPLOY.md#systemd)，先按该节准备 `/opt/qwen4-volta`，直接在那里构建；不要搬移已有 venv。以下命令在同一个干净的 Bash 会话中以非 root 用户执行，某一步失败就先停下。脚本不会安装服务或清理其他进程；请勿用符号链接把 `work/` 指向已有部署。
 
@@ -94,11 +94,13 @@ bash build/graph.sh
 sha256sum -c work/graph/BUILD.sha256
 ```
 
-[graph.sh](../build/graph.sh) 检查两张可见卡都是 SM70，再以逻辑 `cuda:1` 推导编译目标，输出 `work/graph/qwen4-v100-native.so`、`kernels` 和 `compile.log`。默认 `optimized` 融合单步 GDN 前处理，并将 TP2 单步求和纳入 CUDA 图。动态预填充和 KV 状态更新沿用原路径。关闭通用 IPC all-reduce、FlashInfer 和 CUTLASS；`cublas_gemm=0` 不禁用原生运行库里的 cuBLAS 路径。贪心选词仍使用完整词表归约，不走分卡局部 top-1，也不加载草稿模型。
+[graph.sh](../build/graph.sh) 检查两张可见卡都是 SM70，再以逻辑 `cuda:1` 推导编译目标。默认 `optimized` 导出单行和双行解码入口，检查 GDN、共享专家、路由、MoE 输出以及跨卡求和与残差写回的融合符号。贪心选词仍使用完整词表归约，不走分卡局部 top-1，也不加载草稿模型。关闭通用 IPC all-reduce、FlashInfer 和 CUTLASS；`cublas_gemm=0` 不禁用原生运行库里的 cuBLAS 路径。
 
-**回退构建**：如需旧算子路径或 DFlash2 目标函数，在另一份独立工作区把上面的编图命令换成 `QV_KERNELS=baseline bash build/graph.sh`。默认优化图不导出草稿验证及中间层采集函数。两种构建都使用相同的原生 GGUF 打包布局、上下文缓存和 HTTP 接口。部署与基准脚本从 `work/graph/kernels` 读取模式；启动时指定不同的 `QV_KERNELS` 会报错，不会绕过配套编图。
+**升级必须重建**：模型分片格式不变，但跨卡交换区由 32 KiB 改为 64 KiB。新图目录同时包含 `qwen4-v100-native.so`、`kernels`、`runtime-abi` 和 `compile.log`。`runtime-abi` 应为 `paired-tp2-v2`；不要给旧图手工补写标记。请在独立目录重新准备 overlay、编译运行库和图，配套使用本版服务脚本。
 
-`BUILD.sha256` 的路径相对仓库根目录，覆盖图、内核模式、四个主库、配置、tokenizer、布局与两秩缓存索引，**不覆盖所有参数二进制或 PLE**。它用于发现本地混用构建，不是上游签名或不同机器按字节复现的承诺。
+**回退构建**：如需逐槽轮转或 DFlash2 目标函数，在另一份独立工作区把上面的编图命令换成 `QV_KERNELS=baseline bash build/graph.sh`。默认优化图不导出草稿验证及中间层采集函数。两种构建都使用本版运行库、相同的原生 GGUF 打包布局、上下文缓存和 HTTP 接口。部署与基准脚本从 `work/graph/kernels` 读取模式；启动时指定不同的 `QV_KERNELS` 会报错。
+
+`BUILD.sha256` 的路径相对仓库根目录，覆盖图、内核模式、ABI 标记、四个主库、配置、tokenizer、布局与两秩缓存索引，**不覆盖所有参数二进制或 PLE**。它用于发现本地混用构建，不是上游签名或不同机器按字节复现的承诺。
 
 在两卡空闲时，可单独验证 NCCL 求和与 PLE 查表，预期输出含 `"status": "pass"`、`"gpus": 2` 和 `"nccl_fp16_sum": 3`。它不运行完整推理，也不验证共享映射是否生效：
 
@@ -125,11 +127,14 @@ nvcc -O3 -std=c++17 -arch=sm_70 -I"$src" "$tests/q8fast_test.cu" \
   "$src"/{q8fast,q8_direct_v2,gguf_decode_fast}.cu -o work/q8fast-test
 nvcc -O3 -std=c++17 -arch=sm_70 -I"$src" "$tests/tp2_overlap_test.cu" \
   "$src/tp2_exchange.cu" -o work/tp2-overlap-test
+nvcc -O3 -std=c++17 -arch=sm_70 -I"$src" "$tests/bench_q8.cu" \
+  "$src"/{push_q8,q8fast,pair}.cu -o work/bench-q8
 flock -n work/inference.lock work/q8fast-test
 flock -n work/inference.lock timeout 90s work/tp2-overlap-test
+flock -n work/inference.lock work/bench-q8
 ```
 
-第一项测试检查 4 种矩阵形状的图重放结果与原始 Q8_0 路径逐位相同。第二项检查双卡通信在两侧进度不同时的结果、超时和计数回绕处理。它们都不加载模型，不能替代[完整输出链测试](PERFORMANCE.md#运行自己的输入)。
+第一项测试检查 4 种矩阵形状的图重放结果与原始 Q8_0 路径逐位相同。第二项检查双卡通信在两侧进度不同时的结果、超时和计数回绕处理。第三项在轮换权重上对比单行、双行 Q8 内核，逐位检查后报告七轮中位耗时，不会修改部署开关。它们都不加载模型，不能替代[完整输出链测试](PERFORMANCE.md#运行自己的输入)。
 
 ## 常见问题与复现边界
 

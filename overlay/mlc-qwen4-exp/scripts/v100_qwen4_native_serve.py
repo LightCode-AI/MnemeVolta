@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback-only Qwen4 Volta server with two interleaved request slots."""
+"""Loopback-only Qwen4 Volta server with two independent request slots."""
 
 import argparse
 from concurrent.futures import Future
@@ -36,7 +36,7 @@ def run_engine(args, pending, ready):
             # both workers pin; the name is unlinked once both have opened it.
             mailbox = tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="mlc-qwen4-")
             os.fchmod(mailbox.fileno(), 0o600)
-            os.ftruncate(mailbox.fileno(), 32768)
+            os.ftruncate(mailbox.fileno(), 65536)
             opened = target.call("mlc.qwen4.tp2_exchange.open")(mailbox.name)
             if [opened.debug_get_from_remote(rank) for rank in range(2)] != [0, 1]:
                 raise RuntimeError("TP2 mailbox rank mismatch")
@@ -48,11 +48,15 @@ def run_engine(args, pending, ready):
         # benchmark. Otherwise the first decode can consume slot 1's budget.
         if args.runtime_greedy:
             target.prepare_decode()
+            anchors = []
             for slot in target.slots:
                 # Prime the graph and optional byte-preserving weight caches
                 # before readiness, never from a user's prompt.
                 anchor = target.greedy(slot, [1] * (args.chunk if args.fast_512k else 32), "prefill")
-                target.greedy(slot, [anchor], "decode")
+                anchors.append(target.greedy(slot, [anchor], 'decode'))
+            if target.optimized:
+                target.greedy_pair(anchors)
+            for slot in target.slots:
                 target.reset(slot)
         for rank in range(2):
             session._sync_worker(rank)
@@ -77,7 +81,8 @@ def run_engine(args, pending, ready):
                 # publishing machine paths or arbitrary environment values.
                 import hashlib
                 keys = [k for k in os.environ if k.startswith(("MLC_NATIVE_", "MLC_SEAL_", "MLC_QSA_",
-                                                               "MLC_VOLTA_", "MLC_TP2_"))
+                                                               "MLC_VOLTA_", "MLC_TP2_", "MLC_NEXT_", "MV_SINGLE_",
+                                                               "MV_PAIR_", "MV_WRITE_", "MV_MOE_"))
                         and k != "MLC_NATIVE_SERVICE_PROFILE"]
                 keys += ["NCCL_PROTO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"]
                 config = {k: os.environ[k] for k in keys}
@@ -95,7 +100,7 @@ def run_engine(args, pending, ready):
         ready.set_result({"model": "Qwen4-35B-A3B", "quantization": "Q4_K_M (native GGUF blocks)",
                           "tp": 2, "slots": 2, "context_per_slot": args.capacity, "kv": "seal4",
                           "runtime_greedy": args.runtime_greedy, "prefill_chunk": args.chunk, **details,
-                          "scheduler": "round-robin slot interleave", "draft": False})
+                          "scheduler": "paired decode / chunk prefill" if target.optimized else "round-robin slot interleave", "draft": False})
 
         try:
             schedule(target, tok, eos, pending, args.runtime_greedy, cache=cache if cache.budget else None)
@@ -103,11 +108,16 @@ def run_engine(args, pending, ready):
         finally:
             cache.backend = None
         if args.runtime_greedy:
+            if target.optimized:
+                print('paired_request_steps', target.pair_calls - 1, flush=True)
             target.release()
         if mailbox is not None:
             closed = session.get_global_func("mlc.qwen4.tp2_exchange.close")()
             # ExchangeClose raises on a wait timeout; surface the call count.
-            print("TP2 exchanges: " + str([closed.debug_get_from_remote(r) for r in range(2)]), flush=True)
+            counts=[int(closed.debug_get_from_remote(r)) for r in (0,1)]
+            if counts[0]!=counts[1] or counts[0] >> 32 != getattr(target, 'pair_calls', 0) * 80:
+                raise RuntimeError('TP2 paired epochs mismatch')
+            print('paired_epochs_verified',counts[0]>>32,flush=True)
             del closed
             mailbox.close()
     except BaseException as exc:

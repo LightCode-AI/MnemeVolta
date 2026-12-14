@@ -95,6 +95,7 @@ __global__ void paired_gate_up_v3(const __half* __restrict__ x, const int32_t* _
   const int branch = Split ? octet / features : octet & 1;
   const int local = Split ? octet % features : octet / 2;
   const int route = blockIdx.y, expert = ids[route];
+  x += (route / kRoutes) * kHidden;
   const int feature = blockIdx.x * features + local;
   const unsigned mask = 0xffu << (threadIdx.x & 24);
   if (static_cast<unsigned>(expert) >= kExperts) {

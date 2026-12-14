@@ -444,12 +444,15 @@ class Qwen4GatedResidual(nn.Module):
         inv_hc = 1.0 / self.hc
         decode = isinstance(b, int) and isinstance(s, int)
         down = self.input_mix_down_inject if self.use_combine else self.input_mix_weight_down
-        fused_mhc = (decode and b == s == 1 and self.hc == 4 and self.hidden == 2048
+        fused_mhc = (decode and b in (1, 2) and s == 1 and self.hc == 4 and self.hidden == 2048
                      and self.lowrank == 256 and hasattr(down, "mhc_down_silu")
                      and os.environ.get("QWEN4_MHC_FUSED_SILU") == "1")
         if fused_mhc:
             act, raw = down.mhc_down_silu(normed, inject=self.use_combine)
-            inject = None if raw is None else _proj_epilogue(raw, 0, self.hc, inv_hc, "inject", opaque=False)
+            if os.environ.get("QWEN4_PUSH_RESIDUAL") == "1":
+                inject = raw  # consumed at the end of the block, not before the TP2 sum
+            else:
+                inject = None if raw is None else _proj_epilogue(raw, 0, self.hc, inv_hc, "inject", opaque=False)
             if hasattr(self.input_mix_weight_up, "mhc_up_mix") and os.environ.get("QWEN4_MHC_FUSED_UP") == "1":
                 return self.input_mix_weight_up.mhc_up_mix(act, normed), inject
             w = op.sigmoid(self.input_mix_weight_up(act))
@@ -912,10 +915,10 @@ def _reduce_layer_output(y: Tensor) -> Tensor:
     if (os.environ.get("QWEN4_TP2_EXCHANGE") == "1"
             and os.environ.get("QWEN4_VOLTA_LONG_CACHE") == "1"
             and y.dtype == "float16" and all(isinstance(i, int) for i in y.shape)
-            and tuple(y.shape) == (1, 1, 2048)):
+            and tuple(y.shape) in ((1, 1, 2048), (2, 1, 2048))):
         symbol = ("mlc.gguf_native.capture.tp2_sum" if os.environ.get("QWEN4_CAPTURE_TP2") == "1"
                   else "vm.builtin.mlc_gguf_native_tp2_sum")
-        return op.extern(symbol, [y], out=Tensor.placeholder((1, 1, 2048), "float16"))
+        return op.extern(symbol, [y], out=Tensor.placeholder(tuple(y.shape), "float16"))
     return op.ccl_allreduce(y, "sum")
 
 
@@ -949,6 +952,9 @@ class Qwen4DecoderLayer(nn.Module):
             else:
                 ple_out, state = self.ple(streams, input_ids, state, with_history, prefetched_ple)
             streams = streams + ple_out
+        fused_write = (os.environ.get("QWEN4_PUSH_RESIDUAL") == "1" and self.tensor_parallel_shards == 2
+                       and all(isinstance(i,int) for i in streams.shape)
+                       and tuple(streams.shape) in ((1,1,8192),(2,1,8192)))
         x, inject = self.attn_hyper_connection(streams)
         if dflash_taps is not None:
             dflash_taps.append(x)
@@ -960,18 +966,30 @@ class Qwen4DecoderLayer(nn.Module):
             y, state = self.linear_attn.forward(x, state, state_io)
         # The row-parallel output is a partial sum, but the streams/injection and
         # the local GDN state are not. Reduce only the block output before write-back.
-        if self.tensor_parallel_shards > 1:
-            y = _reduce_layer_output(y) if self.tensor_parallel_shards == 2 else op.ccl_allreduce(y, "sum")
-        if trace is not None:
-            trace += [x, y]
-        streams = self.attn_hyper_connection.write_back(streams, y, inject)
+        if fused_write:
+            if trace is not None:
+                raise ValueError("capture-only writeback has no trace output")
+            streams = op.extern("mlc.gguf_native.capture.tp2_write", [y, streams, inject],
+                                out=Tensor.placeholder(tuple(streams.shape), "float16"))
+        else:
+            if self.tensor_parallel_shards > 1:
+                y = _reduce_layer_output(y) if self.tensor_parallel_shards == 2 else op.ccl_allreduce(y, "sum")
+            if trace is not None:
+                trace += [x, y]
+            streams = self.attn_hyper_connection.write_back(streams, y, inject)
         x, inject = self.mlp_hyper_connection(streams)
         y = self.mlp(x)
-        if self.tensor_parallel_shards > 1:
-            y = _reduce_layer_output(y) if self.tensor_parallel_shards == 2 else op.ccl_allreduce(y, "sum")
-        if trace is not None:
-            trace += [x, y]
-        streams = self.mlp_hyper_connection.write_back(streams, y, inject)
+        if fused_write:
+            if trace is not None:
+                raise ValueError("capture-only writeback has no trace output")
+            streams = op.extern("mlc.gguf_native.capture.tp2_write", [y, streams, inject],
+                                out=Tensor.placeholder(tuple(streams.shape), "float16"))
+        else:
+            if self.tensor_parallel_shards > 1:
+                y = _reduce_layer_output(y) if self.tensor_parallel_shards == 2 else op.ccl_allreduce(y, "sum")
+            if trace is not None:
+                trace += [x, y]
+            streams = self.mlp_hyper_connection.write_back(streams, y, inject)
         return streams, state
 
 
@@ -1104,6 +1122,11 @@ class Qwen4MoEForCausalLM(nn.Module):
         return self._run(input_embeds, input_ids, paged_kv_cache, rnn_state, logit_positions, with_history=True)
 
     def batch_decode(self, input_embeds, input_ids, paged_kv_cache, rnn_state):
+        return self._run(input_embeds, input_ids, paged_kv_cache, rnn_state)
+
+    def batch_decode_pair(self, input_embeds, input_ids, paged_kv_cache, rnn_state):
+        # Keep B separate through PLE, slot_ids(B), GDN and causal attention.
+        # Flattening here to [1, 2, H] would advance a single sequence twice.
         return self._run(input_embeds, input_ids, paged_kv_cache, rnn_state)
 
     def batch_decode_with_ple(self, input_embeds, input_ids, ple_embedding, paged_kv_cache, rnn_state):
@@ -1319,5 +1342,22 @@ class Qwen4MoEForCausalLM(nn.Module):
             mod_spec["dflash2_target_unembed"] = {
                 "hidden": nn.spec.Tensor([1, 1, H], self.dtype),
                 **packed,
+            }
+        if (self.volta_long_cache and hasattr(self, "native_gguf_layout_sha256")
+                and os.environ.get("QWEN4_PAIRED_DECODE") == "1"):
+            required = ("QWEN4_NATIVE_CAPTURE_WEIGHTS", "QWEN4_VOLTA_ROUTER_TOPK",
+                        "QWEN4_NATIVE_ROUTED_SWIGLU", "QWEN4_SM70_GDN_FRONT",
+                        "QWEN4_MHC_FUSED_SILU", "QWEN4_MHC_FUSED_UP", "QWEN4_CAPTURE_FUSED")
+            missing = [k for k in required if os.environ.get(k) != "1"]
+            if missing or os.environ.get("MLC_QWEN35_INPLACE_STATE", "1") == "0":
+                raise ValueError(f"Paired decode requires optimized in-place kernels; missing {missing}")
+            if H != 2048 or self.dtype != "float16":
+                raise ValueError("Paired decode requires Qwen4 TP2 FP16, H=2048")
+            mod_spec = {k: v for k, v in mod_spec.items()
+                        if not k.startswith("dflash2_") and k != "batch_decode_rank_greedy"}
+            mod_spec["batch_decode_pair"] = {
+                **mod_spec["batch_decode"],
+                "input_embeds": nn.spec.Tensor([2, 1, H], self.dtype),
+                "input_ids": nn.spec.Tensor([2, 1], "int32"),
             }
         return nn.spec.ModuleSpec.from_raw(mod_spec, self)

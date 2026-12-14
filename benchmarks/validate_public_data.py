@@ -57,9 +57,11 @@ def validate_private_content(data: dict) -> None:
         require(not (address.is_private or address.is_loopback or address.is_link_local), "privacy scan: found local/private IP address")
 
     allowed = {
-        "schema_version", "measurement_scope", "legacy_deployment", "runs", "http_check", "quality_evaluation"
+        "schema_version", "measurement_scope", "legacy_deployment", "runs", "http_check", "quality_evaluation",
+        "paired_decode",
     }
     exact_keys(data, allowed, "root")
+    require(data["schema_version"] == 2, "expected results schema 2")
     require(len(data["runs"]) == 5, "expected five public 64-GiB-profile runs")
 
     # Exact schemas below prevent unreviewed fields from carrying raw evidence.
@@ -172,6 +174,64 @@ def validate_http(data: dict) -> None:
     require(len(http["request_seconds"]) == 2 and all(finite_number(x, "HTTP request time") > 0 for x in http["request_seconds"]), "HTTP timing mismatch")
 
 
+def validate_paired(data: dict) -> None:
+    """Recompute throughput from elapsed time, not from rounded table entries."""
+    run = data["paired_decode"]
+    fixed = {
+        "profile": "paired-tp2-v2", "build": "isolated_incremental_sm70",
+        "capacity_per_slot_tokens": 524288, "slot_bytes_per_rank": [[1813176320] * 2] * 2,
+        "q8_plane_bytes_per_rank": 581427200, "prefill_chunk_tokens": 512,
+        "decode_steps_per_stream": 128, "prefix_reuse": False, "draft_model": False,
+        "full_depth_tested": False, "quality_evaluated": False,
+        "sample_interval_ms": 150, "reference": "fixed_greedy_chains",
+    }
+    exact_keys(run, set(fixed) | {
+        "peak_used_mib", "minimum_free_mib", "matched_chains", "matched_predictions",
+        "decode_gain_vs_interleaved_8k_percent", "cases", "http_check",
+    }, "paired_decode")
+    for key, value in fixed.items():
+        require(type(run[key]) is type(value) and run[key] == value, f"paired_decode: unexpected {key}")
+    for key in ("peak_used_mib", "minimum_free_mib"):
+        require(isinstance(run[key], list) and len(run[key]) == 2 and
+                all(type(v) is int and 0 < v <= 16384 for v in run[key]), f"invalid {key}")
+    expected = {(8192, "single"), (8192, "interleaved"), (8192, "paired"),
+                (32768, "single"), (32768, "paired")}
+    rates = {}
+    chains = 0
+    for case in run["cases"]:
+        exact_keys(case, {"input_per_stream", "schedule", "prefill_ns", "decode_ns",
+                          "median_prefill_tok_s", "median_decode_tok_s"}, "paired_decode case")
+        depth, schedule = case["input_per_stream"], case["schedule"]
+        key = (depth, schedule)
+        require(key in expected and key not in rates, "unexpected or duplicate paired_decode case")
+        streams = 1 if schedule == "single" else 2
+        chains += 3 * streams
+        for phase, count in (("prefill", depth), ("decode", run["decode_steps_per_stream"])):
+            elapsed = case[phase + "_ns"]
+            require(isinstance(elapsed, list) and len(elapsed) == 3 and
+                    all(type(ns) is int and 0 < ns < 10**12 for ns in elapsed), f"{key}: invalid {phase} times")
+            measured = statistics.median(streams * count * 1e9 / ns for ns in elapsed)
+            recorded = finite_number(case[f"median_{phase}_tok_s"], phase)
+            require(round(measured, 2) == recorded, f"{key}: stale {phase} median")
+            if phase == "decode":
+                rates[key] = measured
+    require(set(rates) == expected, "missing paired_decode case")
+    gain = (rates[8192, "paired"] / rates[8192, "interleaved"] - 1) * 100
+    require(round(gain, 2) == run["decode_gain_vs_interleaved_8k_percent"], "stale paired gain")
+    require(run["matched_chains"] == chains and run["matched_predictions"] == chains * 129,
+            "expected a prefill prediction and 128 decode steps per chain")
+    http = run["http_check"]
+    exact_keys(http, {"host_cache_gib", "matched_output_lengths", "cancel_and_reuse",
+                      "paired_request_steps", "paired_warmup_steps", "second_row_exchanges_per_rank"},
+               "paired_decode HTTP")
+    require(http["host_cache_gib"] == 16 and http["cancel_and_reuse"] is True and
+            http["matched_output_lengths"] == [[129, 129], [33, 129], [129, 17]], "paired HTTP coverage")
+    require(http["paired_warmup_steps"] == 1 and type(http["paired_request_steps"]) is int and
+            http["paired_request_steps"] > 0 and
+            http["second_row_exchanges_per_rank"] == 80 * (1 + http["paired_request_steps"]),
+            "paired HTTP exchange count mismatch")
+
+
 def main() -> int:
     try:
         data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
@@ -180,6 +240,7 @@ def main() -> int:
         validate_legacy(data)
         validate_runs(data["runs"])
         validate_http(data)
+        validate_paired(data)
         quality = data["quality_evaluation"]
         require(set(quality) == {"new_64_gib_profile_build_evaluated", "note"}, "quality-evaluation fields mismatch")
         require(quality["new_64_gib_profile_build_evaluated"] is False, "do not imply a new-build quality evaluation")
@@ -209,7 +270,7 @@ def main() -> int:
     except (OSError, json.JSONDecodeError, KeyError, TypeError, ValidationError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
-    print("PASS: sanitized benchmark data, trial counts, capacity allocation, cold/warm labels, chain differences, and HTTP evidence validated")
+    print("PASS: sanitized historical data, paired wall times, throughput, chain counts and HTTP evidence validated")
     return 0
 
 

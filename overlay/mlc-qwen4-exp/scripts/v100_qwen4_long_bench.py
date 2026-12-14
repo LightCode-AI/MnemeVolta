@@ -34,6 +34,22 @@ def decode_metrics(ended, began, wall_s):
             "streams": streams}
 
 
+def dual_prefill(target, prompts, chunk, greedy):
+    """Interleave chunks, keeping both prompt states and last predictions distinct."""
+    if len(prompts) != 2 or len(target.slots) != 2 or any(slot.length for slot in target.slots):
+        raise ValueError("dual prefill requires two empty slots and two prompts")
+    anchors = [None, None]
+    for offset in range(0, max(map(len, prompts)), chunk):
+        for i, (slot, prompt) in enumerate(zip(target.slots, prompts)):
+            ids = prompt[offset:offset + chunk]
+            if len(ids):
+                anchors[i] = (target.greedy(slot, ids, "prefill") if greedy else
+                              int(target.forward(slot, ids, "prefill").logits[-1].argmax()))
+    if any(a is None or slot.length != len(ids) for a, slot, ids in zip(anchors, target.slots, prompts)):
+        raise RuntimeError("incomplete dual prefill")
+    return anchors
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", required=True, type=Path)
@@ -52,6 +68,8 @@ def main():
                    help="experimental CUDA Graph teardown: drop VM closures before NCCL shutdown")
     p.add_argument("--audit-dual512", action="store_true",
                    help="check the isolated graph and count physical slot storage on both workers")
+    p.add_argument("--paired-decode", action="store_true",
+                   help="batch both active sequences in one VM invocation per decode step")
     p.add_argument("--worker-decode-block", type=int, default=0,
                    help="fixed-length single-stream timing with one worker call per block; no per-token TPOT")
     p.add_argument("--profile-case", choices=["single_prefill", "single_decode", "dual_decode"],
@@ -75,10 +93,13 @@ def main():
             args.runs == 1 and args.prefill_tokens == args.decode_context and
             args.decode_context + 2 * args.decode_steps <= args.ctx):
         p.error("deep prefix reuse needs one trial and room for two decode phases")
-    if args.worker_decode_block and not (1 <= args.worker_decode_block <= 128 and args.runtime_greedy):
-        p.error("worker decode blocks need --runtime-greedy and a width between 1 and 128")
     host_ple = os.environ.get("MLC_HOST_PLE_DECODE") == "1"
     rank_top1 = os.environ.get("MLC_NATIVE_LOCAL_TOP1") == "1"
+    if args.paired_decode and (not args.audit_dual512 or args.chunk != 512 or not args.runtime_greedy or host_ple or
+                               rank_top1 or os.environ.get('MLC_NATIVE_Q8_PLANES') != '1'):
+        p.error('--paired-decode requires optimized dual512 greedy profile and --chunk 512')
+    if args.worker_decode_block and not (1 <= args.worker_decode_block <= 128 and args.runtime_greedy):
+        p.error("worker decode blocks need --runtime-greedy and a width between 1 and 128")
     exchange = os.environ.get("MLC_TP2_EXCHANGE") == "1"
     # The mailbox exchanges two fixed 4 KiB decode partials per layer; it does
     # not depend on the slot capacity, the prefill length or the decode depth.
@@ -168,6 +189,11 @@ def main():
                                                        "NCCL_MAX_NCHANNELS", "NCCL_P2P_DISABLE")
                            if k in os.environ},
               "runtime_greedy": args.runtime_greedy, "profile_case": args.profile_case, "trials": []}
+    report['paired_decode'] = args.paired_decode
+    report['paired_kernel_options'] = {k: os.environ[k] for k in (
+        'MLC_NEXT_PP', 'MLC_NEXT_TG', 'MLC_NEXT_EXPAND', 'MV_WRITE_FMA', 'MV_MOE_FMA',
+        'MV_PAIR_MHC', 'MV_SINGLE_2048', 'MV_SINGLE_6176', 'MV_SINGLE_HEAD',
+        'MV_PAIR_2048', 'MV_PAIR_6176', 'MV_PAIR_HEAD') if k in os.environ}
     report["host_ple"] = host_ple
     report["rank_local_top1"] = rank_top1
     report["qsa_compact_sort_requested"] = os.environ.get("MLC_QSA_COMPACT_SORT") == "1"
@@ -270,12 +296,16 @@ def main():
                     "end_context": [end], "next_token_ids": [chains[0][-1]], "greedy_chains": chains,
                     "streams": [{"steps": args.decode_steps, "effective_tokens_per_s": args.decode_steps / elapsed,
                                  "tpot_p50_ms": None, "tpot_p95_ms": None}]}
-        # Sequential device-ready steps, interleaved by request. This is two
-        # active streams, not a fused batch or two independent model replicas.
+        paired = args.paired_decode and len(active) == 2
         for _ in range(args.decode_steps):
+            if paired:
+                anchors[:] = target.greedy_pair(anchors)
+                completed = time.monotonic()
             for i, slot in enumerate(active):
-                anchors[i] = decode(target, slot, anchors[i])
-                ended[i].append(time.monotonic())
+                if not paired:
+                    anchors[i] = decode(target, slot, anchors[i])
+                    completed = time.monotonic()
+                ended[i].append(completed)
                 chains[i].append(anchors[i])
         sync()
         result = decode_metrics(ended, [begin] * len(anchors), time.monotonic() - begin)
@@ -283,7 +313,7 @@ def main():
         result.update(case=case, trial=trial,
                       start_context=starts, end_context=[s.length for s in active],
                       next_token_ids=anchors, greedy_chains=chains)
-        if args.audit_dual512 and not args.profile_case:
+        if args.audit_dual512 and not args.profile_case and not paired:
             # Derive per-request execution time from already collected stamps.
             # Unlike TPOT this excludes the other slot's turn.
             previous = begin
@@ -328,7 +358,7 @@ def main():
             # Drop the filesystem name once both workers have mapped the file.
             with tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="mlc-qwen4-") as mailbox:
                 os.fchmod(mailbox.fileno(), 0o600)
-                os.ftruncate(mailbox.fileno(), 32768)
+                os.ftruncate(mailbox.fileno(), 65536)
                 opened = target.call("mlc.qwen4.tp2_exchange.open")(mailbox.name)
                 ranks = [opened.debug_get_from_remote(rank) for rank in range(2)]
                 if ranks != [0, 1]:
@@ -351,6 +381,13 @@ def main():
                 decode(target, slot, anchor)
             target.reset(slot)
 
+        if args.paired_decode:
+            if target.plane_bytes != 581427200:
+                raise RuntimeError('paired benchmarks require complete Q8 reservation')
+            warm = [target.greedy(slot, ids[:args.chunk], 'prefill') for slot, ids in zip(target.slots, prompt)]
+            target.greedy_pair(warm)
+            for slot in target.slots:
+                target.reset(slot)
         if args.check_greedy_steps:
             slot = target.slots[0]
             first = legacy_prompt(target, slot, prompt[0])
@@ -400,7 +437,17 @@ def main():
 
             for slot in target.slots:
                 target.reset(slot)
-            anchors = [process_prompt(target, slot, ids) for slot, ids in zip(target.slots, prompt)]
+            if args.audit_dual512:
+                sync()
+                start = time.monotonic()
+                anchors = dual_prefill(target, prompt, args.chunk, args.runtime_greedy)
+                sync()
+                elapsed = time.monotonic() - start
+                total = sum(map(len, prompt))
+                record({"case": "dual_prefill", "trial": i, "seconds": elapsed,
+                        "input_tokens": total, "tokens_per_s": total / elapsed})
+            else:
+                anchors = [process_prompt(target, slot, ids) for slot, ids in zip(target.slots, prompt)]
             record(timed_decodes(target, anchors, i))
         audit_memory("after_trials")
         sample_ple("after_trials")
@@ -414,6 +461,14 @@ def main():
             # Two singleton warmups, two validation passes, then three timed
             # streams per trial. Prefill must never enter this path.
             expected = 80 * (2 + 2 * args.check_greedy_steps + 3 * args.runs * args.decode_steps)
+            if args.paired_decode:
+                pair_updates = args.runs * args.decode_steps
+                expected += 80 * (1 - pair_updates)
+                second = [n >> 32 for n in epochs]
+                if second != [80 * (1 + pair_updates)] * 2:
+                    raise RuntimeError('paired TP2 epoch mismatch')
+                report['tp2_paired_calls'] = second
+                epochs = [n & 0xffffffff for n in epochs]
             if epochs != [expected, expected]:
                 raise RuntimeError(f"TP2 mailbox expected {expected} calls per rank, observed {epochs}")
             report["tp2_exchange_calls"] = epochs

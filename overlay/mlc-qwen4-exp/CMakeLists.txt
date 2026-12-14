@@ -106,6 +106,12 @@ if(MLC_QWEN4_VOLTA_QSA)
                                         cpp/gguf_native/gguf_decode_fast.cu
                                         cpp/gguf_native/q8_direct_v2.cu
                                         cpp/gguf_native/q8fast.cu
+                                        cpp/gguf_native/pair.cu
+                                        cpp/gguf_native/write.cu
+                                        cpp/gguf_native/tails.cu
+                                        cpp/gguf_native/mhc_pair.cu
+                                        cpp/gguf_native/shared.cu
+                                        cpp/gguf_native/push_q8.cu
                                         cpp/gguf_native/gguf_exact_tiled.cu
                                         cpp/gguf_native/gguf_exact_q8.cu
                                         cpp/gguf_native/gguf_exact_group.cu

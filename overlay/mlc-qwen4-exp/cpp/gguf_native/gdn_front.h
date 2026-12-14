@@ -17,6 +17,6 @@ namespace mlc::llm::gguf_native {
 cudaError_t gdn_front(const __half* input, const __half* weight, __half* storage,
                       const int32_t* seq, const int32_t* hist, const float* log_a, const float* dt,
                       __half* q, __half* k, __half* v, __half* z, float* gate, float* beta,
-                      int history, cudaStream_t stream);
+                      int history, cudaStream_t stream, int batch = 1);
 
 }  // namespace mlc::llm::gguf_native

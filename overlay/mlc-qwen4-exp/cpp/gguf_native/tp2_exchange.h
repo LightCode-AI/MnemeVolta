@@ -5,7 +5,7 @@
 
 namespace mlc::llm::gguf_native {
 // Only for the experimental two-process, single-stream, same-host SM70 run.
-constexpr int kExchangeBytes = 32768;
+constexpr int kExchangeBytes = 65536;
 cudaError_t tp2_exchange(void* mailbox, int rank, const void* input, void* output,
                          uint32_t* state, cudaStream_t stream);
 }  // namespace mlc::llm::gguf_native

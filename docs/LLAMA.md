@@ -1,8 +1,10 @@
-# MnemeVolta 与 llama.cpp：双 V100，2 × 256K
+# 历史对照：MnemeVolta 与 llama.cpp，双 V100，2 × 256K
+
+> 本页测试早于双流合批。新版 [2 × 512K 合批验收](PERFORMANCE.md#双流合批验收) 没有在同一窗口复测 llama.cpp，不能据此更新本页百分比。
 
 **同窗口对照中，优化内核单流解码比 llama.cpp 快 75.36%，双流合计快 9.98%。** 使用同一台双 Tesla V100-SXM2 16 GB 主机、同源 Qwen4-35B-A3B `UD-Q4_K_M` GGUF。两边都预分配两个独立的 256K 槽。单流只使用第一个槽；双流同时使用两个槽。每个活跃槽输入 8,192 个 token，随后解码 128 步。没有使用跨请求缓存或草稿模型。
 
-下表采用合并前已验证的优化内核。执行顺序为 llama.cpp 单流、MnemeVolta 单双流交替、llama.cpp 双流。[主线重建验收](PERFORMANCE.md#主线重建验收)另测同容量单流解码 123.53、双流合计 123.90 tok/s，未在该窗口重跑 llama.cpp。更早的 [114 tok/s 版本对照](https://github.com/LightCode-AI/MnemeVolta/blob/bdadf3c4fd695ffc08717c2d00edb40fbaffbbae/docs/LLAMA.md)单独保留。
+下表采用合批前已验证的优化内核。执行顺序为 llama.cpp 单流、MnemeVolta 单双流交替、llama.cpp 双流。[合批前主线重建验收](PERFORMANCE.md#合批前主线重建验收)另测同容量单流解码 123.53、双流合计 123.90 tok/s，未在该窗口重跑 llama.cpp。更早的 [114 tok/s 版本对照](https://github.com/LightCode-AI/MnemeVolta/blob/bdadf3c4fd695ffc08717c2d00edb40fbaffbbae/docs/LLAMA.md)单独保留。
 
 ## 单流：一个活跃槽
 
@@ -53,7 +55,7 @@
 
 ## 自行复测双流
 
-下面的公开驱动只复测双流。不能将双流合计除以二来推算单流，也不能把单流测试中空闲的第二个槽从显存预算里扣除。
+下面的公开驱动保留逐槽轮转调度，只测双流。用当前源码运行会用到更新后的单行内核，不能视为复现旧二进制。要测双行解码，请按[合批复测步骤](PERFORMANCE.md#运行自己的输入)操作。不能将双流合计除以二来推算单流，也不能把单流测试中空闲的第二个槽从显存预算里扣除。
 
 从仓库根目录运行。只测 llama.cpp 时，按[模型准备步骤](BUILD.md#4-获取指定模型输入并打包)取得原始 GGUF 和 `tokenizer-compat/tokenizer.json` 即可。要复测两边，先完成[完整构建](BUILD.md)。准备 Linux、Git、CMake、G++、支持 SM70 的 CUDA 12.x、NCCL 及已安装 `tokenizers` 的 Python 虚拟环境。请先确保两卡空闲，不要和服务共用显卡。
 

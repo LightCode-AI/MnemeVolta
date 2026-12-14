@@ -1661,7 +1661,7 @@ class Qwen35GatedDeltaNet(nn.Module):
         if (
             os.environ.get("QWEN4_SM70_GDN_FRONT") == "1"
             and os.environ.get("QWEN4_VOLTA_LONG_CACHE") == "1"
-            and isinstance(b, int) and isinstance(s, int) and b == s == 1
+            and isinstance(b, int) and isinstance(s, int) and b in (1, 2) and s == 1
             and state_io is not None and self.dtype == "float16"
             and (n_kh, n_vh, K, V) == (8, 16, 128, 128)
             and self.config.linear_conv_kernel_dim == 4
@@ -1695,6 +1695,13 @@ class Qwen35GatedDeltaNet(nn.Module):
                 inplace_indices=[len(args), 5],
                 sinfo_args=[dst._expr.struct_info, storage._expr.struct_info],
             ))
+            if os.environ.get("QWEN4_PUSH_NORM") == "1" and self.config.rms_norm_eps == 1e-6:
+                # Retain original Z allocation through its last use, not just its tuple alias.
+                recurrent = Tensor(_expr=R.TupleGetItem(result, 0))
+                mixed = op.extern("mlc.gguf_native.capture.gdn_tail",
+                                  [recurrent, self.norm.weight, outputs[3]],
+                                  out=Tensor.placeholder((b, 1, 2048), "float16"))
+                return self.out_proj(mixed), state
             value = op.astype(Tensor(_expr=R.TupleGetItem(result, 0)), self.dtype)
             # Use the original allocation: the tuple alias alone lets TVM recycle
             # the Z buffer before the recurrent step and output gate finish.

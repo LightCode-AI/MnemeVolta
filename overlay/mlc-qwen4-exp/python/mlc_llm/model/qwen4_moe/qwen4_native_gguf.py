@@ -41,33 +41,35 @@ class NativeGGUFLinear(_PackedWeight):
     def forward(self, x):
         leading = x.shape[:-1]
         m = math.prod(leading)
-        y = op.extern(_decode_weight_symbol("linear", isinstance(m, int) and m == 1),
+        y = op.extern(_decode_weight_symbol("linear", isinstance(m, int) and m in (1, 2)),
                       [x.reshape(m, self.k), self.packed, self.rows, self.columns],
                       out=nn.Tensor.placeholder((m, self.n), "float16"))
         return y.reshape(*leading, self.n)
 
     def mhc_down_silu(self, x, inject=False):
-        src = x.reshape(1, self.k)
+        b = x.shape[0]
+        src = x.reshape(b, self.k)
         inputs = [src, self.packed, self.rows, self.columns]
         prefix = _decode_weight_symbol("mhc_down", os.environ.get("QWEN4_CAPTURE_FUSED") == "1")
         if inject:
             result = R.BlockBuilder.current().emit(
                 R.call_dps_packed(prefix + "_inject_silu", [a._expr for a in inputs],
-                                  out_sinfo=[R.TensorStructInfo((1, 256), "float16"),
-                                             R.TensorStructInfo((1, 4), "float16")]),
+                                  out_sinfo=[R.TensorStructInfo((b, 256), "float16"),
+                                             R.TensorStructInfo((b, 4), "float16")]),
             )
             act, raw = (nn.Tensor(_expr=R.TupleGetItem(result, i)) for i in range(2))
-            return act.reshape(1, 1, 256), raw.reshape(1, 1, 4)
-        act = op.extern(prefix + "_silu", inputs, out=nn.Tensor.placeholder((1, 256), "float16"))
-        return act.reshape(1, 1, 256), None
+            return act.reshape(b, 1, 256), raw.reshape(b, 1, 4)
+        act = op.extern(prefix + "_silu", inputs, out=nn.Tensor.placeholder((b, 256), "float16"))
+        return act.reshape(b, 1, 256), None
 
     def mhc_up_mix(self, act, normed):
+        b = act.shape[0]
         symbol = _decode_weight_symbol("mhc_up_mix", os.environ.get("QWEN4_CAPTURE_FUSED") == "1")
         mixed = op.extern(symbol,
-                           [act.reshape(1, 256), normed.reshape(1, 8192), self.packed,
+                           [act.reshape(b, 256), normed.reshape(b, 8192), self.packed,
                             self.rows, self.columns],
-                           out=nn.Tensor.placeholder((1, 2048), "float16"))
-        return mixed.reshape(1, 1, 2048)
+                           out=nn.Tensor.placeholder((b, 2048), "float16"))
+        return mixed.reshape(b, 1, 2048)
 
 
 class NativeGGUFEmbedding(_PackedWeight):
@@ -120,12 +122,12 @@ class NativeGGUFExperts(_PackedWeight):
         symbol = _decode_weight_symbol("routed_swiglu", os.environ.get("QWEN4_CAPTURE_FUSED") == "1")
         return op.extern(symbol,
                          [x, routing, self.packed, self.rows, self.columns],
-                         out=nn.Tensor.placeholder((8, 256), "float16"))
+                         out=nn.Tensor.placeholder((x.shape[0] * 8, 256), "float16"))
 
     def forward(self, x, routing):
         e = self.shape[0]
         if routing.ndim == 2:
-            m = routing.shape[1]
+            m = routing.shape[0] * routing.shape[1]
             symbol = _decode_weight_symbol("moe_gemv", isinstance(m, int))
         else:
             m = x.shape[0]
