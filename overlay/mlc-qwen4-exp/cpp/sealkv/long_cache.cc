@@ -15,7 +15,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "volta_attention.h"
@@ -66,6 +69,14 @@ struct Slot {
   int length = 0;
   int rewind_floor = 0;
   std::vector<Layer> layers;
+};
+
+// One private copy per TP rank. No GPU pointers, temporary workspaces or
+// controller references survive in an entry. All mutations are worker-serial.
+struct HostPrefix {
+  int length;
+  size_t bytes;
+  std::unique_ptr<uint8_t[]> data;
 };
 
 class LongCacheObj : public Object {
@@ -223,6 +234,7 @@ class LongCacheObj : public Object {
     // Clear storage explicitly. Disco references to this object can outlive
     // the local Python binding to it, e.g. while a VM still holds arguments.
     slots_.clear();
+    prefixes_.clear();
     q_rot_ = q_index_rot_ = positions_ = gathered_k_ = gathered_v_ = work_ = select_work_ = Tensor();
     packed_positions_ = dense_positions_ = Tensor();
     seal_table_ = seal_signs_ = rope_table_ = Tensor();
@@ -234,6 +246,131 @@ class LongCacheObj : public Object {
   }
 
   int Available(int slot) const { return Length(slot) - slots_[slot].rewind_floor; }
+
+  // size: handle=0; save: positive fresh handle; load: existing handle.
+  // This ABI is only used by the committed Qwen4-35B TP2 service (history=1).
+  int64_t Prefix(const ObjectRef& rnn, int slot, int length, int64_t handle, bool load) {
+    using tvm::ffi::Function;
+    using tvm::ffi::Shape;
+    CheckSlot(slot);
+    Slot& s = slots_[slot];
+    TVM_FFI_ICHECK(active_slot_ == -1 && !waiting_accept_ && !s.layers.empty());
+    TVM_FFI_ICHECK(length > 0 && length <= context_ && handle >= 0 && layers_ == 10 &&
+                   bits_k_ == 4 && bits_v_ == 4 && !mirror_ && slots_.size() == 2);
+    const int sealed = std::max(kSink, (length - 1 - kSealCold) / kBlock * kBlock);
+    const auto found = prefixes_.find(handle);
+    if (load) {
+      if (s.length || found == prefixes_.end() || found->second.length != length) return -1;
+    } else {
+      if (s.length != length || found != prefixes_.end()) return -1;
+      for (const auto& l : s.layers) if (l.sealed_until != sealed) return -1;
+    }
+
+    DeviceAPI::Get(device_)->SetDevice(device_);
+    const auto stream = Stream();
+    static const auto storage = Function::GetGlobalRequired("vm.builtin.rnn_state_storage");
+    static const auto begin = Function::GetGlobalRequired("vm.builtin.kv_state_begin_forward");
+    static const auto end = Function::GetGlobalRequired("vm.builtin.kv_state_end_forward");
+    static const auto seq_ids = Function::GetGlobalRequired("vm.builtin.rnn_state_seq_slot_ids");
+    static const auto history = Function::GetGlobalRequired("vm.builtin.rnn_state_set_use_history_mode");
+
+    // The TVM sequence ID need not equal its physical row. The pinned RNN
+    // implementation supports a zero-length Begin/End for reading the mapping;
+    // max_history=1 makes the history index invariant. On a load we also restore
+    // the sequence length via EndForward without running a model kernel.
+    int32_t physical = 0;
+    if (handle) {
+      history(rnn, false);
+      begin(rnn, Shape{slot}, Shape{load ? length : 0});
+      Tensor indices = seq_ids(rnn).cast<Tensor>();
+      TVM_FFI_ICHECK(SameType(indices->dtype, kInt32) && indices.Shape().Product() == 1);
+      CheckCUDA(cudaMemcpyAsync(&physical, ptr<int32_t>(indices), sizeof(physical),
+                                cudaMemcpyDeviceToHost, stream));
+      CheckCUDA(cudaStreamSynchronize(stream));
+      TVM_FFI_ICHECK(physical >= 0 && physical < static_cast<int>(slots_.size()));
+      end(rnn);
+    }
+
+    struct Range { uint8_t* device; size_t bytes; };
+    std::vector<Range> spans;
+    spans.reserve(300);
+    size_t bytes = 0;
+    auto rows = [&](const Tensor& t, int first, int count) {
+      if (!count) return;
+      TVM_FFI_ICHECK(t.defined() && t.IsContiguous() && t->ndim >= 1 &&
+                     t->device.device_type == kDLCUDA && t->device.device_id == device_.device_id &&
+                     first >= 0 && count > 0 && first + count <= t->shape[0]);
+      size_t stride = t->dtype.bits / 8 * t->dtype.lanes;
+      for (int i = 1; i < t->ndim; ++i) stride *= t->shape[i];
+      spans.push_back({ptr<uint8_t>(t) + stride * first, stride * count});
+      bytes += stride * count;
+    };
+    auto ring = [&](const Tensor& t, int first) {
+      if (first >= length) return;
+      const int capacity = t->shape[0];
+      const int offset = first % capacity;
+      const int run = std::min(length - first, capacity - offset);
+      TVM_FFI_ICHECK_LE(length - first, capacity);
+      rows(t, offset, run);
+      rows(t, 0, length - first - run);
+    };
+    for (const Layer& l : s.layers) {
+      // Never copy unused capacity or stale bytes left by a different request.
+      for (const Tensor* t : {&l.ksink, &l.vsink}) rows(*t, 0, std::min(length, kSink));
+      for (const Tensor* t : {&l.ktail, &l.vtail}) ring(*t, sealed);
+      for (const Tensor* t : {&l.packed_k, &l.packed_v, &l.scale_k, &l.scale_v, &l.mean_k, &l.mean_v}) {
+        rows(*t, kSink / kBlock, (sealed - kSink) / kBlock);
+      }
+      rows(l.pool, 0, length / kIndexGroup);
+      ring(l.index_raw, length - length % kIndexGroup);
+    }
+    // All sequence state, not just attention: FP32 recurrent matrices, local
+    // convolution, PLE n-gram context and PLE convolution. Shapes are checked
+    // before enqueueing copies; get the layout from this worker, not the caller.
+    for (int layer = 0; layer < 30; ++layer) {
+      for (int kind = 0; kind < 4; ++kind) {
+        Tensor t = storage(rnn, layer, kind).cast<Tensor>();
+        TVM_FFI_ICHECK(t->ndim >= 3 && t->shape[0] == 2 && t->shape[1] == 1);
+        rows(t, physical, 1);
+      }
+    }
+    if (!handle) return static_cast<int64_t>(bytes);
+    HostPrefix fresh{length, bytes, nullptr};
+    if (!load) {
+      fresh.data.reset(new (std::nothrow) uint8_t[bytes]);
+      if (!fresh.data) return -1;
+    } else if (found->second.bytes != bytes) {
+      return -1;
+    }
+    auto* host = load ? found->second.data.get() : fresh.data.get();
+    for (const auto& span : spans) {
+      if (load) {
+        CheckCUDA(cudaMemcpyAsync(span.device, host, span.bytes, cudaMemcpyHostToDevice, stream));
+      } else {
+        CheckCUDA(cudaMemcpyAsync(host, span.device, span.bytes, cudaMemcpyDeviceToHost, stream));
+      }
+      host += span.bytes;
+    }
+    // The scheduler can evict the entry immediately after the next rank check.
+    CheckCUDA(cudaStreamSynchronize(stream));
+    if (load) {
+      for (auto& l : s.layers) l.sealed_until = sealed;
+      s.length = length;
+      s.rewind_floor = length;
+      return length;
+    }
+    try {
+      prefixes_.emplace(handle, std::move(fresh));
+    } catch (const std::bad_alloc&) {
+      return -1;
+    }
+    return static_cast<int64_t>(bytes);
+  }
+
+  int64_t DropPrefix(int64_t handle) {
+    TVM_FFI_ICHECK(active_slot_ == -1 && handle > 0);
+    return prefixes_.erase(handle);
+  }
 
   // Count only backing tensors of this slot, excluding shared compute scratch.
   // A configured but unallocated slot reports zero.
@@ -495,6 +632,7 @@ class LongCacheObj : public Object {
   bool pair_gather_ = false;
   std::size_t select_bytes_ = 0;
   std::vector<Slot> slots_;
+  std::unordered_map<int64_t, HostPrefix> prefixes_;
   int active_slot_ = -1, n_rows_ = 0, layer_cursor_ = 0;
   bool provisional_ = false, waiting_accept_ = false, mirror_ = false, direct_mirror_ = false;
   Tensor q_rot_, q_index_rot_, positions_, gathered_k_, gathered_v_, work_, select_work_;
@@ -626,6 +764,13 @@ Tensor ForwardRankGreedy(LongCache cache, ObjectRef rnn, tvm::ffi::Function embe
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   tvm::ffi::reflection::GlobalDef()
+      .def("mlc.qwen4_long_cache.host_prefix",
+           [](LongCache self, ObjectRef rnn, int slot, int length, int64_t handle, bool load) {
+             return self.mutable_object()->Prefix(rnn, slot, length, handle, load);
+           })
+      .def("mlc.qwen4_long_cache.drop_prefix", [](LongCache self, int64_t handle) {
+        return self.mutable_object()->DropPrefix(handle);
+      })
       .def("mlc.qwen4_long_cache.forward_greedy", ForwardGreedy)
       .def("mlc.qwen4_long_cache.forward_greedy_with_ple", ForwardGreedyWithPLE)
       .def("mlc.qwen4_long_cache.forward_rank_greedy", ForwardRankGreedy)

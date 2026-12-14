@@ -39,6 +39,7 @@ class Request:
     generated: list = field(default_factory=list, repr=False)
     offset: int = 0
     decoder: object = field(default=None, repr=False)
+    anchor: int = None
     overflow: bool = False
 
     def publish(self, event):
@@ -97,7 +98,7 @@ def parse_request(path, body, model):
     return Request(prompt, limit, chat, stream, options.get('include_usage', False))
 
 
-def schedule(target, tok, eos, pending, runtime_greedy=True):
+def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None):
     """Only this thread touches the two slots. Advance one chunk or token per turn."""
     active = [None] * len(target.slots)
     stopping = False
@@ -130,22 +131,34 @@ def schedule(target, tok, eos, pending, runtime_greedy=True):
                         continue
                     if req.stream:
                         req.decoder = IncrementalDecoder(tok)
+                    if cache is not None and not req.cancelled.is_set():
+                        req.offset, req.anchor = cache.restore(slot, req.ids)
                 if req.cancelled.is_set():
                     target.reset(slot)
                     active[i] = None
                     continue
-                prefill = req.offset < len(req.ids)
-                ids = (req.ids[req.offset:req.offset + target.chunk] if prefill else
-                       [req.generated[-1]])
-                mode = 'prefill' if prefill else 'decode'
-                if runtime_greedy:
-                    token = target.greedy(slot, ids, mode)
+                if req.anchor is not None:
+                    # A complete prompt hit already includes the first prediction.
+                    # Feed it back only on the next decode step, exactly as on a miss.
+                    token, req.anchor = req.anchor, None
                 else:
-                    token = int(target.forward(slot, ids, mode).logits[-1].argmax())
-                if prefill:
-                    req.offset += len(ids)
-                    if req.offset < len(req.ids):
-                        continue
+                    prefill = req.offset < len(req.ids)
+                    ids = (req.ids[req.offset:req.offset + target.chunk] if prefill else
+                           [req.generated[-1]])
+                    mode = 'prefill' if prefill else 'decode'
+                    if runtime_greedy:
+                        token = target.greedy(slot, ids, mode)
+                    else:
+                        token = int(target.forward(slot, ids, mode).logits[-1].argmax())
+                    if prefill:
+                        req.offset += len(ids)
+                        remaining = len(req.ids) - req.offset
+                        # Keep at most two checkpoints per prompt: its last full
+                        # chunk for extensions, plus its exact final state.
+                        if cache is not None and remaining < target.chunk and not req.cancelled.is_set():
+                            cache.save(slot, req.ids, req.offset, token)
+                        if remaining:
+                            continue
                 req.generated.append(token)
                 if req.stream:
                     req.publish(token)
@@ -200,7 +213,7 @@ def encode(data):
     return json.dumps(data, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
 
 
-def make_handler(pending, ready, worker, api_key=None):
+def make_handler(pending, ready, worker, api_key=None, cache_stats=None):
     key = validate_key(api_key)
     created = int(time.time())
 
@@ -253,7 +266,10 @@ def make_handler(pending, ready, worker, api_key=None):
             try:
                 if self.path == '/health':
                     if self.available():
-                        self.reply(200, ready.result())
+                        info = ready.result().copy()
+                        if cache_stats is not None:
+                            info['context_cache'] = cache_stats()
+                        self.reply(200, info)
                 elif self.authorized():
                     if self.path != '/v1/models':
                         self.error(404, 'not found')

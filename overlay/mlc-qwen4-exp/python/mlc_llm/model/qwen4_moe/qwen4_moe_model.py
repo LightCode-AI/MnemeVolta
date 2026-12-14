@@ -17,18 +17,17 @@ GDN (with its tuned kernels), gated GQA attention, the MoE block. What Qwen4 add
   two new recurrent states: the previous `ngram_size - 1` token ids, and the conv history.
   A token reads 16 rows of the table, so with `ngram_table_on_disk` it is not a parameter at
   all: it stays in a file and the rows are fetched on the host (`qwen4_ngram_table.py`).
-* **QSA (sparse attention).** Full-attention layers pick at most `indexer_budget` tokens via an
-  indexer over 4-token compressed keys. Up to ~budget tokens of context every token is selected
-  and QSA is exactly dense causal attention; this module currently implements that dense
-  regime only. The indexer's weights are declared so checkpoints load, but are unused.
+* **QSA (sparse attention).** The Volta long-cache path passes the indexer's projections to
+  the native attention operator. It selects up to 512 complete groups of four positions plus
+  the incomplete tail. The short-context fallback uses dense causal attention instead.
 * The GDN output gate is `sigmoid(z)` (`output_gate_type`), not SiLU.
 
 PLE's states live in the RNNState of the linear layer that hosts it, as state ids 2 and 3.
 RNNState allocates every state id on every layer, so the other GDN layers carry unused PLE
 slots (~7% extra RNN-state memory on the 35B); a per-layer RNNState would remove that.
 
-TP2 shards attention and GDN by whole heads and experts by intermediate channels. The
-hyper-connections, token embedding, LM head, and small PLE state are replicated. PLE fetches
+TP2 shards attention and GDN by whole heads and experts by intermediate channels. The native
+vocabulary-sharded build also splits the token embedding and LM head by rows. PLE fetches
 only the requested rows from the same host table on each worker; it is not a GPU parameter.
 """
 

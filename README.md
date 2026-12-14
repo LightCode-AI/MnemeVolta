@@ -1,120 +1,75 @@
 <p align="center">
-  <img src="assets/mnemevolta.svg" width="132" height="132" alt="MnemeVolta 的 MV 里拉琴标志">
+  <img src="assets/mnemevolta.svg" width="112" height="112" alt="MnemeVolta 的 MV 里拉琴标志">
 </p>
 
 <h1 align="center">MnemeVolta</h1>
 
-<p align="center"><strong>两张 16 GB V100，一个 Qwen4-35B-A3B 实例，两路独立的 512K 上下文。</strong></p>
+<p align="center"><strong>在两张 16 GB V100 上运行 Qwen4-35B-A3B，为两路请求各保留 512K 上下文。</strong></p>
 
 <p align="center">
-  <a href="docs/BUILD.md">从源码构建</a> · <a href="docs/DEPLOY.md">部署与 API</a> · <a href="docs/LLAMA.md">对比 llama.cpp</a> · <a href="docs/SEAL4.md">Seal4</a> · <a href="CONTRIBUTING.md">参与贡献</a>
+  <a href="docs/BUILD.md">构建</a> · <a href="docs/DEPLOY.md">部署与 API</a> · <a href="docs/PERFORMANCE.md">性能实测</a> · <a href="docs/LLAMA.md">llama.cpp 对照</a> · <a href="docs/SEAL4.md">Seal4 原理</a>
 </p>
 
-MnemeVolta 是为 NVIDIA Volta 优化的本地文本推理服务。一个模型实例可同时处理两份长文档或代码。支持 **OpenAI Chat Completions** 文本接口，可一次返回完整回答，也可用 SSE 边生成边显示。
+MnemeVolta 是面向 NVIDIA Volta（SM70）的本地文本推理服务。它用双卡张量并行（TP2）运行一份模型，保留 `UD-Q4_K_M` 的原生 GGUF 量化块，提供 OpenAI 兼容的文本对话、补全和流式输出。
 
-[调用示例](#3-发送请求) · [流式与非流式实测](docs/PERFORMANCE.md#http-接口实测) · [可选密钥鉴权](docs/DEPLOY.md#可选鉴权)
+围绕同一份文档或代码追问时，服务可以从主机内存恢复已计算的前缀，只对未命中的部分做预填充。两个请求槽各自维护生成状态，轮流使用同一套计算资源。
 
-## 流式输出要付出多少开销？
+## 性能实测
 
-**默认引擎上，流式回答约早 1.09 秒开始显示。** 对同一份 8K 输入，Chat 非流式在 4.725 秒后返回完整回答；SSE 在 3.630 秒收到第一段正文，4.757 秒收完。开启流式后，解码吞吐比原生接口低约 1%。
+在 **2 × V100-SXM2 16 GB、64 GiB 主存**的测试机上，关闭跨请求缓存后，默认引擎处理 8K 输入的单流预填充速度为 **2,317.74 tok/s**，解码速度为 **112.98 tok/s**。
 
-| 单流，每路预留 512K | 原生 `/completion` | Chat 非流式 | Chat 流式 | 流式相对原生 |
-|---|---:|---:|---:|---:|
-| 默认引擎 · 解码 tok/s | 114.54 | 114.57 | **113.37** | −1.03% |
-| 实验引擎 · 解码 tok/s | 123.73 | 123.95 | **122.72** | −0.81% |
+重复发送同一份输入时，完整命中可以让客户端提前 **3.49 秒**看到正文。以下为本机 Chat Completions 流式请求，输入含模板共 8,192 个 token，输出 129 个 token。
 
-双 V100、原生 `UD-Q4_K_M`、TP2、Seal4，无草稿。每种接口六轮，输入含模板共 8,192 token，输出 129 token。各引擎内三种接口返回的文本、用量与结束原因一致。吞吐只计首个预测后的 128 步，不是整次请求的平均速度。
+| 上下文缓存状态 | 实际预填充 | 收到首段正文 | 收完回答 |
+|---|---:|---:|---:|
+| 关闭缓存 | 8,192 token | 3.557 秒 | 4.688 秒 |
+| 开启，首次写入 | 8,192 token | 3.739 秒 | 4.868 秒 |
+| 开启，完整命中 | 0 token | **0.064 秒** | **1.190 秒** |
 
-实验引擎另测得 **8K 单流读入 2,346.08 tok/s、解码 123.74 tok/s**，32K 解码 123.02 tok/s。这是独立的引擎测试，实验内核尚未包含在默认构建中。[完整数据和复测方法](docs/PERFORMANCE.md)
+关闭缓存与完整命中各取三次中位数；首次写入只测了一次。命中省去的是预填充，首个预测之后的 128 步仍由模型生成。**512K 是每槽预分配容量，不是本次输入长度。** [计时方法和 32K 测试](docs/PERFORMANCE.md) · [实验引擎结果（非默认构建）](docs/PERFORMANCE.md#实验引擎的独立测试)
 
-## 与 llama.cpp 对比
-
-**双流预填充吞吐比 llama.cpp 高 28.4%。** 同时读入两份 8K 文本，两路都得到首个预测的时间从 **9.10 秒缩短到 7.09 秒**。解码吞吐略高，提升 1.7%。
-
-| 双 V100 · 同一套 Q4_K_M 权重 | 预填充（双流合计） | 解码（双流合计） |
-|---|---:|---:|
-| **MnemeVolta · Seal4** | **2,312.09 tok/s** | **114.93 tok/s** |
-| llama.cpp · INT4 KV | 1,800.22 tok/s | 113.01 tok/s |
-
-两边均配置 **2 × 256K**，每路实际输入 8,192 token、解码 128 步，无草稿，取三轮中位数。[测试方法与复跑命令](docs/LLAMA.md) · [默认 2 × 512K 部署性能](docs/PERFORMANCE.md)
-
-## 为什么选 MnemeVolta？
-
-- **保留原生权重**：按完整 GGUF 块切分 `UD-Q4_K_M` 主矩阵，不做二次量化。
-- **两路独立的长上下文**：默认每槽预分配 524,288 个位置。Seal4 压缩较早的 K/V，QSA 按查询选择要读取的历史位置。
-- **用好两张 V100**：基于 MLC、TVM 和 SM70 CUDA 算子做双卡张量并行，两个进程共享主机内存中的 PLE 查找表。
-
-## Seal4 和 INT4、INT8：空间与精度怎么选？
-
-**存储相同数量的历史 K/V，Seal4 比 INT8（`Q8_0`）节省 48.44% 空间，比 INT4（`Q4_0`）节省 2.60%。** MnemeVolta 借鉴 [Seppia](https://github.com/sfumato-ai/seppia/blob/2582038be933811be79ea593e87638ebe423ecee/docs/sealkv.md) 的分区设计，前 128 个位置和近期窗口保留 FP16。更早的历史每 16 个 token 封存一块：先提取各通道的共享均值，再用 4 位码联合表示每行与均值的差异。
-
-下表右三列是三组**合成数据**相对原始 FP16 的 L2 重建误差，越低越好，**不是模型回答错误率**。
-
-| KV 格式 | 位/值（含元数据） | 512K 每卡每槽 K/V | 近似正态 | 块内共享偏移 | 均匀分布 |
-|---|---:|---:|---:|---:|---:|
-| INT8 · `Q8_0` | 8.50 | 2,720 MiB | 0.53% | 0.53% | 0.38% |
-| INT4 · `Q4_0` | 4.50 | 1,440 MiB | 8.46% | 8.53% | 6.50% |
-| **Seal4** | **4.38** | **1,402.5 MiB** | 7.36% | 5.25% | 7.38% |
-
-相邻 token 共享通道偏移时，Seal4 的重建误差比 `Q4_0` 低 **38.4%**；换成均匀分布，`Q4_0` 反而更准。`Q8_0` 在三组中误差都最低，但存储成本接近 Seal4 的两倍。
-
-表中容量只算完整 K/V 块；加上 QSA 索引与 FP16 缓冲，Seal4 实际每卡每槽约 **1.69 GiB**。[查看精度测试与复测命令](docs/SEAL4.md#重建精度对照)
+另一次[同机 llama.cpp 对照](docs/LLAMA.md)将两边都设为 **2 × 256K**，每路输入 8K。MnemeVolta 的双流合计预填充吞吐高 28.4%，解码吞吐高 1.7%。这组结果衡量两路合计吞吐，不是单路速度或整次请求的加速比。
 
 ## 快速开始
 
-需要原生 Linux x86-64、两张可独占的 V100（SM70）、CUDA 12.x 和 NCCL。建议 64 GiB 内存、本地 SSD 及至少 100 GiB 可用空间。已验证的硬件是 **2 × V100-SXM2 16 GB**。
+需要原生 Linux x86-64、两张可独占的 V100、支持 SM70 的 CUDA 12.x 和 NCCL。建议 64 GiB 主存、本地 SSD 和至少 100 GiB 可用空间。项目只支持指定的 Qwen4 文本模型，不是通用 GGUF 加载器。
 
-### 1. 获取源码
+**1. 构建。** 仓库不含权重或预编译库。克隆后按[构建指南](docs/BUILD.md)准备依赖、打包模型并编译运行库与计算图。旧版升级也需要重编译 C++ 运行库，不能只更新 Python 文件。
 
 ```bash
 git clone https://github.com/LightCode-AI/MnemeVolta.git
 cd MnemeVolta
 ```
 
-按[构建指南](docs/BUILD.md)安装依赖、准备固定版本的 MLC/TVM、下载两份 GGUF 和分词器，并完成打包与编图。仓库不附带模型或预编译库。要使用开机自启，请先按 [systemd 安装说明](docs/DEPLOY.md#systemd)选定安装目录。
-
-### 2. 启动服务
+**2. 启动。** 完成构建并确认两张卡空闲后，在仓库根目录执行：
 
 ```bash
 bash deploy/serve.sh
 ```
 
-在另一个终端进入同一目录，等待模型就绪并验证一次补全：
+**3. 验证并对话。** 另开终端进入同一目录，使用默认的本机无鉴权配置：
 
 ```bash
 python3 deploy/check.py --wait 840 --smoke
-```
-
-### 3. 发送请求
-
-将 OpenAI 兼容客户端的 **Base URL** 设为 `http://127.0.0.1:8092/v1`，模型选择 `Qwen4-35B-A3B`。服务只监听本机，以下示例使用默认的无鉴权配置：
-
-```bash
-# 非流式：读取 choices[0].message.content
-curl -q --noproxy '*' -fsS http://127.0.0.1:8092/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"介绍一下 KV 缓存。"}],"max_tokens":128}'
-
-# 流式：-N 关闭 curl 输出缓冲，逐段读取 delta.content，直到 [DONE]
 curl -q --noproxy '*' -NfsS http://127.0.0.1:8092/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"介绍一下 KV 缓存。"}],"stream":true}'
+  -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"用一句话解释张量并行。"}],"stream":true}'
 ```
 
-支持 `system`、`user`、`assistant` 多轮文本，使用 Qwen4 非思考模板，`temperature` 设为 `0` 或省略。另有 `GET /v1/models`、`POST /v1/completions`、原生 `POST /completion` 和 `GET /health`。不支持随机采样、工具调用或多模态输入。可用 `QV_API_KEY` 启用本地 Bearer 鉴权，不要直接暴露到公网。
+将 `stream` 改为 `false` 即可一次返回完整回答。使用兼容客户端时，Base URL 填 `http://127.0.0.1:8092/v1`，模型填 `Qwen4-35B-A3B`，`temperature` 设为 `0` 或省略。当前使用非思考模板与贪心解码，不支持工具调用、随机采样和多模态输入。[Python SDK 示例与接口限制](docs/DEPLOY.md#http-接口与限制)
 
-[官方 Python SDK 示例](docs/DEPLOY.md#openai-官方-python-sdk) · [已有安装升级与请求限制](docs/DEPLOY.md)
+## 上下文如何保存与复用
 
-## 兼容性
+**显存：两个独立的 512K 槽。** 模型的 40 层中，第 4、8、…、40 层使用 QSA 稀疏注意力，其余 30 层用 Gated DeltaNet 维护递归状态。QSA 决定每次查询读取哪些位置；Seal4 决定 K/V 怎么存。前 128 个位置和近期窗口保留 FP16，较早的历史按块压缩。
 
-本项目针对 Qwen4-35B-A3B 的指定量化版本，不是通用 GGUF 加载器。原仓库名为 `qwen4-volta`；现有用户只需更新 Git 远端，服务名、部署目录和 `QV_*` 环境变量不变。
+按完整历史块计算，Seal4 含元数据约 4.38 位/值，空间接近 INT4（`Q4_0`），比 INT8（`Q8_0`）少 48.44%。三组合成测试中，Seal4 的重建误差有两组低于 `Q4_0`，`Q8_0` 在三组中误差都最小。[查看格式、误差与测试边界](docs/SEAL4.md#重建精度对照)
 
-```bash
-git remote set-url origin https://github.com/LightCode-AI/MnemeVolta.git
-```
+**主机内存：默认合用 16 GiB 快照预算。** 服务按需分配，空间不足时先淘汰最久未使用的快照（LRU）。输入完全相同可恢复整段；追加内容时，复用已保存且按 512 token 对齐的最长匹配前缀。一次多轮测试中，客户端发送了完整的 8,337 个 token，模型只需预填充新增的 145 个。[配置与命中统计](docs/DEPLOY.md#上下文缓存)
 
-## 许可与致谢
+服务只监听本机。可用 `QV_API_KEY` 启用 Bearer 鉴权，但同一实例的调用者共享缓存。处理敏感输入时，可在启动前设置 `QV_CONTEXT_CACHE_MIB=0` 关闭复用，或使用隔离实例。不要把服务直接暴露到公网。[安全说明](SECURITY.md)
 
-项目名来自古希腊神话中代表记忆的缪斯 [Mneme](https://www.theoi.com/Ouranios/Mousai.html) 和 NVIDIA Volta 架构。感谢 MLC、TVM、llama.cpp 和 Seppia 社区。MnemeVolta 的 CUDA 编解码器依据 [SealKV 论文](https://arxiv.org/abs/2612.02036)独立实现。
+## 项目与许可
 
-源码按 [Apache-2.0](LICENSE) 发布，第三方声明见 [NOTICE](NOTICE) 和[算法归属](overlay/mlc-qwen4-exp/cpp/sealkv/codec_attribution.md)。模型及分词器适用各自许可。
+MnemeVolta 得名于记忆缪斯 Mneme 与 NVIDIA Volta。项目基于 MLC、TVM 和 CUDA，借鉴 [Seppia](https://github.com/sfumato-ai/seppia) 的缓存分区设计，依据 [SealKV 论文](https://arxiv.org/abs/2612.02036)独立实现编解码器。项目原名 `qwen4-volta`，保留原 systemd 服务名和 `QV_*` 环境变量。
+
+[Apache-2.0](LICENSE) · [第三方声明](NOTICE) · [算法归属](overlay/mlc-qwen4-exp/cpp/sealkv/codec_attribution.md) · [参与贡献](CONTRIBUTING.md)。模型和分词器遵循各自许可。

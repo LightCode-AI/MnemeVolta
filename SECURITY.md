@@ -17,6 +17,21 @@
   can be off. Restart after rotating the key and verify a request without a
   key to `GET /v1/models` returns 401 before sending credentials. Updating the
   repository alone does not refresh the prepared service scripts under `work/`.
+  Context snapshots require a matching rebuilt C++ runtime, not just new Python files.
+- The context cache is **shared by all callers of one service**, even with
+  authentication enabled. Neither the API key nor the `user` field partitions
+  it. The service keeps prompt token IDs, prefill state and the first prediction
+  in host memory, not entire generated replies. It writes no cache files and
+  starts with an empty cache after a restart. Protect process memory, swap and
+  crash dumps as you would the prompts themselves.
+- Unauthenticated `GET /health` exposes aggregate `context_cache` statistics,
+  not prompts or token IDs. Changes in the counters and differences in response
+  time can still reveal prior use of a prefix. For sensitive workloads or
+  mutually untrusted users, isolate service instances or set
+  `QV_CONTEXT_CACHE_MIB=0`, restart and verify `context_cache.budget_bytes` is
+  zero. Omitting the variable (including a missing systemd environment file)
+  restores the default 16 GiB budget. This on-demand budget covers snapshot
+  payloads and indexes, not GPU memory or total RSS. Leave host memory headroom.
 - The public installer never stops other workloads. Reserve both GPUs first.
   Rollback disables only the unmodified sample unit. Do not run installation
   scripts from an untrusted location or run the inference process as root.

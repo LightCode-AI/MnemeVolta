@@ -7,7 +7,7 @@
 - 从同一个仓库根目录执行。使用非 root 账号，确保能读取本次构建的模型、图和运行库，能执行 `.venv/bin/python`、访问 NVIDIA 设备及 `/dev/shm`，能创建或写入 `work/inference.lock`。不需要给模型写权限。
 - 预留同机两张空闲 V100，确认剩余显存与主机内存；不要在服务运行时同时跑基准。启动器会检查 `nvidia-smi` 报告的**所有计算进程**，不只检查 `CUDA_VISIBLE_DEVICES` 指定的两张卡。检测到占用就退出，不会停止其他服务。文件锁只约束同一工作区，不能替代 GPU 调度。
 - 不要在运行中替换图、库、分片或截断 PLE 硬链接的任何一端。改变代码、布局或编译选项时使用独立构建，停止旧实例后再切换。
-- **升级时注意**：[准备脚本](../tools/prepare.py) 只在初次检出时复制 overlay。启动器执行的是 `work/mlc-llm/scripts/` 中的服务，不是仓库中的源文件。只更新仓库不会升级已有实例；旧版可能忽略密钥。请用本版重新准备独立工作区，并验证下方的 401 检查。
+- **升级时注意**：[准备脚本](../tools/prepare.py) 只在初次检出时复制 overlay。启动器执行的是 `work/mlc-llm/scripts/` 中的服务。只更新仓库不会升级已有实例；旧版可能忽略密钥。上下文快照还改动了 C++ 运行库，**不能只复制 Python 脚本**。请在独立工作区按[构建指南](BUILD.md)重新准备源码、编译运行库和配套图，再核对下方的鉴权和缓存状态。即使禁用缓存，启动脚本也会检查 `mneme_cache.py` 是否可读。
 
 ## 可选鉴权
 
@@ -21,6 +21,20 @@ export QV_API_KEY
 ```
 
 值须为 1–512 个可见 ASCII 字符（`!` 至 `~`，不含空格）。**已设置但为空或非法会拒绝启动**；要关闭鉴权，必须 `unset QV_API_KEY` 并重启。不要把密钥放入命令行、URL、代码、共享配置或日志。启用后，只有 `GET /health` 免鉴权，其他接口（包括 `/completion` 和 `/v1/models`）都需要单个 `Authorization: Bearer <密钥>` 请求头。该服务不提供 TLS、用户隔离或限流，即使启用密钥也只应在受信任主机上运行，不要映射到公网。参阅[安全说明](../SECURITY.md)。
+
+## 上下文缓存
+
+启动服务时用环境变量 `QV_CONTEXT_CACHE_MIB` 设置主机内存预算。未设置时默认 `16384` MiB（16 GiB），`0` 禁用。取值为 `0` 至 `1048576` 的十进制整数，不要留空或附加单位。比如在终端 A 启动前执行 `export QV_CONTEXT_CACHE_MIB=4096` 限为 4 GiB，或 `export QV_CONTEXT_CACHE_MIB=0` 关闭；`unset QV_CONTEXT_CACHE_MIB` 恢复默认。改动后须重启服务。
+
+预算按**同一服务的快照有效载荷与索引合计**计算，按需分配，不是每槽或每张卡各 16 GiB。它不限制显存、进程 RSS 或整机内存。请给 PLE、推理工作区、临时拷贝和系统留出余量，必要时调低预算。空间不足时优先淘汰最久未使用的条目（LRU）。服务不把缓存写入文件，重启后清空。
+
+缓存保存完整输入预填充后的状态和首个预测 token，不保存整段生成结果。命中按分词后的 token ID 逐个严格比对，不按文本相似度判断：
+
+- 输入完全相同可直接复用，即使不足一块或长度不是整块；后续 token 仍需解码。
+- 追加内容时，只复用已保存、逐 token 匹配且按 512 token 对齐的最长前缀。服务最多为一次输入保存两个快照：最后一个完整块结束时的状态，以及整段输入结束时的状态。例如 513 token 输入可留下 512 和 513 两个快照；更长的请求只能复用其中的 512 个位置。并非每隔 512 个位置就保存一份。聊天请求按套用模板后的序列比较，每轮仍须发送完整历史。
+- 保存新条目前，服务按双卡快照的字节数和索引开销预估占用。放不下时按最近使用顺序淘汰，必要时连续淘汰多条；单条已超预算则跳过，不清空其他条目。命中时 `usage.prompt_tokens` 仍按完整请求计数，实际复用量见 `/health` 的 `context_cache.reused_tokens` 增量。[缓存实测和复测方法](PERFORMANCE.md#上下文缓存实测)
+
+**同一服务的所有调用者共享缓存**，`user` 和鉴权密钥都不隔离条目。响应时间与免鉴权的 `/health` 计数可能透露某段前缀是否被使用过。处理敏感输入或调用者之间不互信时，应禁用缓存或隔离服务实例。详见[安全说明](../SECURITY.md)。
 
 ## 前台运行
 
@@ -50,6 +64,8 @@ python3 deploy/check.py --smoke
 
 [检查程序](../deploy/check.py) 不用代理、不跟随重定向。`--wait 840` 等待就绪最多约 840 秒，核对服务配置和实际槽分配。`--smoke` 会在检查就绪后请求原 `POST /completion`，仅此请求在变量存在时携带密钥；检查返回的 token 数为 1–16 且与 ID 数量相同。两项可合用：`python3 deploy/check.py --wait 840 --smoke`。看到 `Completion OK` 不代表已验证鉴权、聊天模板、并发、满深度或回答质量。
 
+**核对缓存**：在没有其他流量时，再运行一次 `python3 deploy/check.py --smoke`，随后执行 `curl -q --noproxy '*' -fsS "$base/health"`。检查程序打印的是请求前的状态。若首个请求已存入缓存，第二次相同请求后，`context_cache.hits` 和 `reused_tokens` 应增加。禁用时核对 `budget_bytes`、`used_bytes` 和 `entries` 均为 0。
+
 **停机**：停止发送请求，在终端 A 按 `Ctrl+C`，等待进程退出并检查 `nvidia-smi`，再交接 GPU。不要删除锁文件来绕过占用。用完后在两端 `unset QV_API_KEY`。
 
 ## HTTP 接口与限制
@@ -61,6 +77,15 @@ python3 deploy/check.py --smoke
 | `POST /v1/chat/completions` | 传 `model` 和非空 `messages`；应用 Qwen4 非思考模板。非流式读取 `choices[0].message.content`。 |
 | `POST /v1/completions` | 传 `model` 和单个非空 `prompt` 字符串；不套聊天模板，不支持数组、token ID 输入。读取 `choices[0].text`。 |
 | `POST /completion` | 原接口：`prompt` 为非空字符串，`max_tokens` 可选。不套模板、不流式，一次返回 `text`、`token_ids`、`slot`、`finish_reason`、`prompt_tokens`、`completion_tokens`。 |
+
+`GET /health` 的 `context_cache` 只报告服务级配置和汇总统计，不返回输入或 token ID：
+
+| 字段 | 含义 |
+|---|---|
+| `policy` | 淘汰策略 `"lru"`。 |
+| `budget_bytes`、`used_bytes`、`entries` | 预算（默认 17,179,869,184 字节）、当前计入预算的字节数和条目数。 |
+| `hits`、`misses`、`reused_tokens` | 累计命中次数、未命中次数和复用的输入 token 总数。 |
+| `evictions`、`skipped` | 累计淘汰条目数和跳过缓存的次数。 |
 
 POST 发送 UTF-8 JSON 对象，带 `Content-Length`，不支持分块上传；请求体上限 16 MiB。`max_tokens` 默认 128，须为 1–4096 的整数；仅 Chat 可用 `max_completion_tokens` 替代，两者不能并传。分词后必须满足 `prompt_tokens + 输出上限 - 1 <= 524288`（Chat 包括模板和历史）。两个槽轮转执行，不是两个模型副本；**512K 是每槽容量，不是单次输出上限**。
 
@@ -169,7 +194,10 @@ sudo -u qwenvolta -H env CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}" NCCL_HOME="${
 CUDA_VISIBLE_DEVICES=0,1
 CUDA_HOME=/usr/local/cuda
 QV_PORT=8092
+QV_CONTEXT_CACHE_MIB=16384
 ```
+
+如需禁用缓存，改为 `QV_CONTEXT_CACHE_MIB=0`，重启后核对 `/health` 的 `context_cache.budget_bytes` 为 0。环境文件缺失或省略该变量会恢复默认的 16 GiB 预算。
 
 非标准 NCCL 可追加 `NCCL_HOME` 的绝对路径。使用 `KEY=value`，不要写 `export` 或 shell 展开式。需要鉴权时，先确认环境文件为 root 所有、权限 `0600` 且无其他读权限，再由管理员安全写入 `QV_API_KEY`（宜用高熵十六进制值，避免引号和转义）。不要写进公开单元或仓库。**模板的 `EnvironmentFile=-...` 是可选的，文件缺失或漏写变量时服务将无鉴权启动**。若鉴权为硬性要求，须另行强制检查文件及变量存在，不能只依赖默认模板。变更密钥须重启服务，再核对 `authentication=on` 和无凭证 401；手工 `--smoke` 要在客户端另行设置相同密钥和端口。
 

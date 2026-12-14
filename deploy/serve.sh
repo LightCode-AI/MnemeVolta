@@ -6,7 +6,11 @@ if [[ -v QV_API_KEY ]]; then export -n QV_API_KEY; fi
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 source build/env.sh
 source deploy/profile.sh
-[[ $# == 0 ]] || { echo 'Configure QV_PORT and optional QV_API_KEY via environment only.' >&2; exit 2; }
+[[ $# == 0 ]] || { echo 'Configure QV_PORT, QV_CONTEXT_CACHE_MIB and optional QV_API_KEY via environment only.' >&2; exit 2; }
+if [[ -v QV_CONTEXT_CACHE_MIB && ! $QV_CONTEXT_CACHE_MIB =~ ^[0123456789]+$ ]]; then
+    echo 'QV_CONTEXT_CACHE_MIB must be a non-negative integer in MiB (0 disables caching).' >&2
+    exit 2
+fi
 scripts="$QV_MLC/scripts"
 server="$scripts/v100_qwen4_native_serve.py"
 # tools/prepare.py copies the overlay once. Never pass a key to a legacy
@@ -16,6 +20,10 @@ if [[ -v QV_API_KEY ]]; then
         echo 'Missing authentication support in the prepared overlay; see docs/DEPLOY.md.' >&2
         exit 2
     fi
+fi
+if [[ ! -f $scripts/mneme_cache.py || ! -r $scripts/mneme_cache.py ]]; then
+    echo 'Missing mneme_cache.py; prepare a fresh overlay and rebuild the runtime. See docs/DEPLOY.md.' >&2
+    exit 2
 fi
 exec 9>work/inference.lock
 flock -n 9 || { echo 'Another process owns this build.' >&2; exit 2; }

@@ -75,7 +75,50 @@ def run(port, mode, payload):
     return (output, finish, n, m), elapsed, first
 
 
+def cache_stats(port):
+    conn = HTTPConnection('127.0.0.1', port, timeout=15)
+    try:
+        conn.request('GET', '/health')
+        with conn.getresponse() as r:
+            check(r.status == 200, f'health: HTTP {r.status}')
+            stats = json.load(r).get('context_cache')
+    finally:
+        conn.close()
+    check(isinstance(stats, dict) and stats.get('policy') == 'lru',
+          'expected a server with context_cache statistics')
+    return stats
+
+
+def repeat_sse(port, tok, messages, limit, rounds):
+    """Separate one new snapshot from verified full hits. Requires exclusive use."""
+    n = len(encode_chat(tok, messages))
+    payload = dict(model='Qwen4-35B-A3B', messages=messages, temperature=0, max_tokens=limit,
+                   stream=True, stream_options={'include_usage': True})
+    before = cache_stats(port)
+    check(before['budget_bytes'] > 0, 'start the server with a nonzero cache budget')
+    samples = []
+    ref = None
+    for i in range(rounds + 1):
+        got, elapsed, first = run(port, 'sse', payload)
+        after = cache_stats(port)
+        reused = after['reused_tokens'] - before['reused_tokens']
+        check((after['hits'] - before['hits'], after['misses'] - before['misses'], reused) ==
+              ((1, 0, n) if i else (0, 1, 0)),
+              'expected a miss followed by exact hits; use a fresh, idle server with enough RAM')
+        if not i:
+            ref = got
+        check(got == ref and got[2] == n, 'response, finish or usage differs')
+        samples.append(dict(seconds=elapsed, first_content_s=first, cached_tokens=reused))
+        before = after
+    return dict(match=True, prompt_tokens=n, completion_tokens=ref[3], finish=ref[1],
+                first_write=samples[0], hits=samples[1:],
+                median_hit_s=median(x['seconds'] for x in samples[1:]),
+                median_hit_first_content_s=median(x['first_content_s'] for x in samples[1:]))
+
+
 def compare(port, tok, messages, limit, rounds, expected_depth=None):
+    check(cache_stats(port)['budget_bytes'] == 0,
+          'set QV_CONTEXT_CACHE_MIB=0 before server startup or use --cache-replay')
     prompt = render_chat(messages)
     ids = encode_chat(tok, messages)
     check(ids == tok.encode(prompt, add_special_tokens=False).ids,
@@ -112,7 +155,9 @@ if __name__ == '__main__':
     p.add_argument('--port', type=int, default=int(os.environ.get('QV_PORT') or 8092))
     p.add_argument('--rounds', type=int, choices=range(1, 31), default=6)
     p.add_argument('--limit', type=int, default=129)
+    p.add_argument('--cache-replay', action='store_true', help='one SSE miss then --rounds full hits')
     a = p.parse_args()
     tokenizer = Tokenizer.from_file(str(a.tokenizer))
     messages = [{'role': 'user', 'content': a.text.read_text(encoding='utf-8')}]
-    print(json.dumps(compare(a.port, tokenizer, messages, a.limit, a.rounds), indent=2))
+    benchmark = repeat_sse if a.cache_replay else compare
+    print(json.dumps(benchmark(a.port, tokenizer, messages, a.limit, a.rounds), indent=2))

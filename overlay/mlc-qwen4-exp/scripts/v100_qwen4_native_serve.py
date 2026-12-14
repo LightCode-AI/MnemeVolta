@@ -13,6 +13,7 @@ from threading import Thread
 import os
 
 from mneme_api import make_handler, schedule, validate_key
+from mneme_cache import ContextCache, RankBackend, cache_budget
 
 
 def run_engine(args, pending, ready):
@@ -83,12 +84,21 @@ def run_engine(args, pending, ready):
                               MLC_BENCH_QUANTIZATION="gguf_q4_k_m", MLC_BENCH_CAPACITY=str(args.capacity))
                 switches = ''.join(f'{key}={config[key]}\n' for key in sorted(config))
                 details["switches_sha256"] = hashlib.sha256(switches.encode()).hexdigest()
+        cache = args.context_cache
+        if cache.budget:
+            if target.host_ple:
+                raise ValueError('host PLE decode requires QV_CONTEXT_CACHE_MIB=0')
+            cache.backend = RankBackend(target)
         ready.set_result({"model": "Qwen4-35B-A3B", "quantization": "Q4_K_M (native GGUF blocks)",
                           "tp": 2, "slots": 2, "context_per_slot": args.capacity, "kv": "seal4",
                           "runtime_greedy": args.runtime_greedy, "prefill_chunk": args.chunk, **details,
                           "scheduler": "round-robin slot interleave", "draft": False})
 
-        schedule(target, tok, eos, pending, args.runtime_greedy)
+        try:
+            schedule(target, tok, eos, pending, args.runtime_greedy, cache=cache if cache.budget else None)
+            cache.clear()
+        finally:
+            cache.backend = None
         if args.runtime_greedy:
             target.release()
         if mailbox is not None:
@@ -120,9 +130,12 @@ def main():
     # Validate before creating the worker; never pass the key to TP subprocesses.
     try:
         api_key = validate_key(os.environ.pop('QV_API_KEY', None))
+        args.cache_bytes = cache_budget(os.environ.get('QV_CONTEXT_CACHE_MIB'))
     except ValueError as exc:
         p.error(str(exc))
     args.runtime_greedy = args.fast_8k or args.fast_512k
+    if not args.fast_512k:
+        args.cache_bytes = 0
     args.capacity = 8320 if args.fast_8k else 524288
     if args.chunk is None:
         args.chunk = 8192 if args.fast_8k else 512 if args.fast_512k else 128
@@ -136,6 +149,7 @@ def main():
     config = json.loads((args.model / "mlc-chat-config.json").read_text())
     if config.get("quantization") != "gguf_q4_k_m" or config.get("tensor_parallel_shards") != 2:
         p.error("requires the offline native Q4_K_M rank cache and TP2")
+    args.context_cache = ContextCache(None, args.cache_bytes)
     pending = Queue(2)
     ready = Future()
     worker = Thread(target=run_engine, args=(args, pending, ready), name="Qwen4-TP2")
@@ -143,7 +157,7 @@ def main():
         ready.add_done_callback(lambda result: print(
             "QWEN4_SERVER_READY" if result.exception() is None else "QWEN4_SERVER_FAILED", flush=True))
 
-    Handler = make_handler(pending, ready, worker, api_key)
+    Handler = make_handler(pending, ready, worker, api_key, args.context_cache.stats)
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         # handle_request has a bounded accept wait, so the main thread can respond to signals.
         server.timeout = 0.5
