@@ -2,7 +2,7 @@ MLC LLM
 
 Copyright (c) 2023-2025 by MLC LLM Contributors
 
-Qwen4 Volta — modified integration for SM70, TP2, GGUF and Seal4.
+MnemeVolta (formerly Qwen4 Volta) — modified integration for SM70, TP2, GGUF and Seal4.
 
 The MLC-LLM source overlay in overlay/mlc-qwen4-exp is derived from MLC-LLM
 commit 1e76221ceab3271d029c352d478d16e69db9b079 and retains Apache-2.0

@@ -1,4 +1,6 @@
-# Qwen4 Volta 性能记录
+# MnemeVolta 性能记录
+
+本页记录 MnemeVolta 默认双槽 512K 配置，预填充为单流。首页的 [MnemeVolta 与 llama.cpp 对照](LLAMA.md)是独立的双流测试：两边都预分配 2 × 256K，使用同一台双 V100 主机、同源权重和相同的输入 token。
 
 本页是对公开性能字段的汇总，不包含任何提示、生成文本、token ID 序列、模型/权重文件位置、服务名、用户/主机标识或网络地址。对应的机器可读数据与离线校验器在 [`benchmarks/results.json`](../benchmarks/results.json) 和 [`benchmarks/validate_public_data.py`](../benchmarks/validate_public_data.py)。数据仅是固定测试集上的观察结果，不构成任意输入的性能或质量保证。
 

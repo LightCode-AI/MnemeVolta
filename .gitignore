@@ -1,6 +1,8 @@
 .venv/
 work/
 *.gguf
+*.ids
+*.jsonl
 *.safetensors
 *.pt
 *.pth
