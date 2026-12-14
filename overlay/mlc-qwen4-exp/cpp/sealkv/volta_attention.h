@@ -17,17 +17,21 @@ inline constexpr int kQueryHeads = 8;
 inline constexpr int kSink = 128;
 inline constexpr int kBlock = 16;
 inline constexpr int kSealCold = 240;
+inline constexpr int kImageGrid = 16;
+inline constexpr int kImagePatches = kImageGrid * kImageGrid;
 
 // Buffers are device-resident and enqueued on the TVM caller's stream.
+// first_patch is a physical row or -1 for text. For the fixed 512x512 image,
+// rotary_dim=64; only phase lookup changes, never row or QSA group indices.
 void prepare_qkv(const __half* q, const __half* k, const __half* v, __half* q_rot,
                  __half* k_sink, __half* v_sink, __half* k_tail, __half* v_tail,
                  int start, int rows, int tail_capacity, int rotary_dim, float theta,
-                 cudaStream_t stream, const float* rope = nullptr);
+                 cudaStream_t stream, const float* rope = nullptr, int first_patch = -1);
 
 void prepare_index(const __half* q, const __half* k, const __half* k_weight,
                    __half* q_rot, __half* raw, __half* pool, int start, int rows,
                    int raw_capacity, int rotary_dim, float theta, float eps,
-                   cudaStream_t stream, const float* rope = nullptr);
+                   cudaStream_t stream, const float* rope = nullptr, int first_patch = -1);
 
 // [context, rotary_dim / 2, 2], interleaved {sin, cos} from device FP64 phases.
 cudaError_t make_rope_table(float* table, int context, int rotary_dim, float theta,

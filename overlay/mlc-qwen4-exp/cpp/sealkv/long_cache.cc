@@ -5,6 +5,7 @@
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/runtime/device_api.h>
+#include <tvm/runtime/disco/builtin.h>
 #include <tvm/runtime/disco/disco_worker.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/runtime/tensor.h>
@@ -44,6 +45,8 @@ constexpr DLDataType kInt8{kDLInt, 8, 1};
 constexpr int kQSAQueryTile = 8;
 constexpr int kGQAQueryTile = 16;
 constexpr int kMaxBulkAppend = 8192;
+constexpr int kImageHidden = 2048;
+constexpr int64_t kImageBytes = kImagePatches * kImageHidden * sizeof(__half);
 
 template <typename T>
 T* ptr(const Tensor& t) {
@@ -68,7 +71,15 @@ struct Layer {
 struct Slot {
   int length = 0;
   int rewind_floor = 0;
+  Tensor image;
+  int first_patch = -1;
+  int written = 0;
+  bool image_aborted = false;
   std::vector<Layer> layers;
+
+  bool OverlapsImage(int rows) const {
+    return first_patch >= 0 && length < first_patch + kImagePatches && length + rows > first_patch;
+  }
 };
 
 // One private copy per TP rank. No GPU pointers, temporary workspaces or
@@ -200,7 +211,7 @@ class LongCacheObj : public Object {
   void BeginPair(DLDevice worker) {
     TVM_FFI_ICHECK(worker.device_type == device_.device_type && worker.device_id == device_.device_id);
     TVM_FFI_ICHECK(!reset_mask_ && active_slot_ == -1 && !waiting_accept_ && slots_.size() == 2);
-    for (const Slot& slot : slots_) TVM_FFI_ICHECK(slot.length < context_);
+    for (const Slot& slot : slots_) TVM_FFI_ICHECK(!slot.image_aborted && slot.length < context_);
     DeviceAPI::Get(device_)->SetDevice(device_);
     for (Slot& slot : slots_) {
       if (slot.layers.empty()) Allocate(slot);
@@ -221,13 +232,17 @@ class LongCacheObj : public Object {
     ClearActive();
   }
 
-  void Begin(int slot, int rows, bool provisional) {
+  void Begin(int slot, int rows, bool provisional, bool with_embedding = false) {
     TVM_FFI_ICHECK(!reset_mask_);
     CheckSlot(slot);
     TVM_FFI_ICHECK(active_slot_ == -1 && !waiting_accept_)
         << "finish or explicitly resolve the previous append before starting another";
     Slot& st = slots_[slot];
-    TVM_FFI_ICHECK(rows > 0 && rows <= max_append_ && st.length + rows <= context_);
+    TVM_FFI_ICHECK(!st.image_aborted && rows > 0 && rows <= max_append_ && st.length + rows <= context_);
+    // The raw begin/VM path receives embeddings outside this cache. It must
+    // never commit placeholder embeddings in place of the projected image.
+    TVM_FFI_ICHECK(with_embedding || !st.OverlapsImage(rows))
+        << "use forward_greedy for an append containing image rows";
     TVM_FFI_ICHECK(!provisional || rows <= 8) << "speculative append exceeds verify width";
     DeviceAPI::Get(device_)->SetDevice(device_);
     if (st.layers.empty()) Allocate(st);
@@ -262,6 +277,15 @@ class LongCacheObj : public Object {
     // Neither length is committed. Require reset of BOTH sequences, including
     // the controller's usual RNN remove/add, before any further append.
     if (paired_) reset_mask_ = 3;
+    for (int b = 0; b < (paired_ ? 2 : 1); ++b) {
+      Slot& s = slots_[active_slot_ + b];
+      if (s.first_patch >= 0) {
+        s.image = Tensor();
+        s.first_patch = -1;
+        s.written = 0;
+        s.image_aborted = true;  // Do not resume or export partially mutated image state.
+      }
+    }
     ClearActive();
   }
 
@@ -271,8 +295,58 @@ class LongCacheObj : public Object {
     Slot& s = slots_[slot];
     s.length = 0;
     s.rewind_floor = 0;
+    s.image = Tensor();
+    s.first_patch = -1;
+    s.written = 0;
+    s.image_aborted = false;
     reset_mask_ &= ~(1 << slot);
     for (Layer& layer : s.layers) layer.sealed_until = kSink;
+  }
+
+  void Image(int slot, int first_patch, const Tensor& image) {
+    CheckSlot(slot);
+    Slot& s = slots_[slot];
+    TVM_FFI_ICHECK(!reset_mask_ && active_slot_ == -1 && !waiting_accept_ && !s.image_aborted &&
+                   s.length == 0 && s.first_patch == -1 && !s.image.defined());
+    TVM_FFI_ICHECK(rotary_dim_ == 64 && first_patch >= 0 && first_patch <= context_ - kImagePatches);
+    CheckTensor(image);
+    TVM_FFI_ICHECK(image->ndim == 2 && image->shape[0] == kImagePatches &&
+                   image->shape[1] == kImageHidden);
+    auto* worker = tvm::runtime::DiscoWorker::ThreadLocal();
+    TVM_FFI_ICHECK(worker && worker->num_workers == 2 && worker->num_groups == 1);
+    DeviceAPI::Get(device_)->SetDevice(device_);
+    // The controller may reuse its input buffer immediately for the other
+    // slot. Keep a private copy on BOTH ranks, including the sender.
+    Tensor owned = Tensor::Empty({kImagePatches, kImageHidden}, kFloat16, device_);
+    tvm::runtime::BroadcastFromWorker0(image, /*in_group=*/true, owned);
+    s.image = std::move(owned);
+    s.first_patch = first_patch;
+  }
+
+  int Written(int slot) const {
+    CheckSlot(slot);
+    return slots_[slot].written;
+  }
+
+  // Replace only embedding rows. Raw IDs still feed PLE and the model graph.
+  void OverlayImage(const Tensor& embedding) {
+    const int batch = paired_ ? 2 : 1;
+    for (int b = 0; b < batch; ++b) {
+      Slot& s = slots_[active_slot_ + b];
+      if (!s.OverlapsImage(n_rows_)) continue;
+      CheckTensor(embedding);
+      TVM_FFI_ICHECK(embedding->ndim == 2 && embedding->shape[0] == batch * n_rows_ &&
+                     embedding->shape[1] == kImageHidden);
+      const int lo = std::max(s.length, s.first_patch);
+      const int hi = std::min(s.length + n_rows_, s.first_patch + kImagePatches);
+      TVM_FFI_ICHECK(lo == s.first_patch + s.written);
+      const int dst = b * n_rows_ + lo - s.length;
+      CheckCUDA(cudaMemcpyAsync(ptr<__half>(embedding) + dst * kImageHidden,
+                                ptr<__half>(s.image) + (lo - s.first_patch) * kImageHidden,
+                                (hi - lo) * kImageHidden * sizeof(__half),
+                                cudaMemcpyDeviceToDevice, Stream()));
+      s.written += hi - lo;  // Worker-serial; Abort invalidates the entire image on failure.
+    }
   }
 
   void Release() {
@@ -303,6 +377,8 @@ class LongCacheObj : public Object {
     using tvm::ffi::Shape;
     CheckSlot(slot);
     Slot& s = slots_[slot];
+    // Prefix keys contain text IDs, not the projected image or M-RoPE origin.
+    if (s.first_patch >= 0 || s.image_aborted) return -1;
     TVM_FFI_ICHECK(!reset_mask_ && active_slot_ == -1 && !waiting_accept_ && !s.layers.empty());
     TVM_FFI_ICHECK(length > 0 && length <= context_ && handle >= 0 && layers_ == 10 &&
                    bits_k_ == 4 && bits_v_ == 4 && !mirror_ && slots_.size() == 2);
@@ -425,7 +501,7 @@ class LongCacheObj : public Object {
   // A configured but unallocated slot reports zero.
   int64_t ResidentBytes(int slot) const {
     CheckSlot(slot);
-    int64_t bytes = 0;
+    int64_t bytes = slots_[slot].image.defined() ? kImageBytes : 0;
     for (const auto& l : slots_[slot].layers) {
       for (const auto* t : {&l.ksink, &l.vsink, &l.ktail, &l.vtail, &l.index_raw, &l.pool,
                             &l.packed_k, &l.packed_v, &l.scale_k, &l.scale_v, &l.mean_k,
@@ -443,8 +519,11 @@ class LongCacheObj : public Object {
 
   void Rollback(int slot, int count) {
     CheckSlot(slot);
-    TVM_FFI_ICHECK(!reset_mask_ && active_slot_ == -1 && count >= 0 && count <= Available(slot));
-    slots_[slot].length -= count;
+    TVM_FFI_ICHECK(!reset_mask_ && !slots_[slot].image_aborted && active_slot_ == -1 &&
+                   count >= 0 && count <= Available(slot));
+    Slot& s = slots_[slot];
+    s.length -= count;
+    if (s.first_patch >= 0) s.written = std::min(s.written, std::max(0, s.length - s.first_patch));
   }
 
   void Run(int layer, const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& index_q,
@@ -471,7 +550,7 @@ class LongCacheObj : public Object {
       for (int i = 0; i < rows; i += tile_append_) {
         // Only a bulk append can seal rows written by an earlier tile.
         const int offset = b * rows + i;
-        RunTile(slot.layers[layer], slot.length + i, std::min(rows - i, tile_append_),
+        RunTile(slot.layers[layer], slot.first_patch, slot.length + i, std::min(rows - i, tile_append_),
                 ptr<__half>(q) + offset * kQueryHeads * kHeadDim, ptr<__half>(k) + offset * kHeadDim,
                 ptr<__half>(v) + offset * kHeadDim, ptr<__half>(index_q) + offset * kIndexHeads * kIndexDim,
                 ptr<__half>(index_k) + offset * kIndexDim, ptr<__half>(index_weight),
@@ -483,7 +562,8 @@ class LongCacheObj : public Object {
   }
 
  private:
-  void RunTile(Layer& st, int start, int rows, const __half* q, const __half* k, const __half* v,
+  void RunTile(Layer& st, int first_patch, int start, int rows,
+               const __half* q, const __half* k, const __half* v,
                const __half* index_q, const __half* index_k, const __half* index_weight,
                __half* out, cudaStream_t stream, int* unpacked) {
     if (bits_k_) SealOld(st, start, rows, stream);
@@ -501,10 +581,11 @@ class LongCacheObj : public Object {
                             ? ptr<float>(rope_table_) : nullptr;
     prepare_qkv(q, k, v, ptr<__half>(q_rot_),
                 ptr<__half>(st.ksink), ptr<__half>(st.vsink), ptr<__half>(st.ktail),
-                ptr<__half>(st.vtail), start, rows, tail_capacity_, rotary_dim_, theta_, stream, rope);
+                ptr<__half>(st.vtail), start, rows, tail_capacity_, rotary_dim_, theta_, stream, rope,
+                first_patch);
     prepare_index(index_q, index_k, index_weight,
                   ptr<__half>(q_index_rot_), ptr<__half>(st.index_raw), ptr<__half>(st.pool),
-                  start, rows, tile_append_ + 16, rotary_dim_, theta_, eps_, stream, rope);
+                  start, rows, tile_append_ + 16, rotary_dim_, theta_, eps_, stream, rope, first_patch);
     // Every row attends a fixed stride: the top groups plus the incomplete tail, -1 padded.
     const int visible_groups = (start + rows) / kIndexGroup;
     const bool sparse = visible_groups > groups_;
@@ -728,31 +809,38 @@ Tensor ForwardGreedyImpl(const LongCache& cache, const ObjectRef& rnn, const tvm
   static Function begin = Function::GetGlobalRequired("vm.builtin.kv_state_begin_forward");
   static Function end = Function::GetGlobalRequired("vm.builtin.kv_state_end_forward");
   const int64_t count = ids->shape[0];
-  cache.mutable_object()->Begin(slot, count, false);
-  use_history(rnn, false);
-  begin(rnn, Shape{slot}, Shape{count});
-  Tensor embedding = embed(ids, params).cast<Tensor>();
-  auto shaped = embedding.CreateView(Shape{1, count, hidden_size}, embedding->dtype);
-  auto raw = ids.CreateView(Shape{1, count}, kInt32);
-  auto values = (prefill ? forward(shaped, raw, last_position, cache, rnn, params)
-                         : ple ? forward(shaped, raw, *ple, cache, rnn, params)
-                               : rank_top1 ? forward(shaped, raw, cache, rnn, Shape{active_vocab}, params)
-                               : forward(shaped, raw, cache, rnn, params))
-                    .cast<tvm::ffi::Array<tvm::ffi::Any>>();
-  end(rnn);
-  cache.mutable_object()->End();
-  Tensor logits = values[0].cast<Tensor>();
-  if (rank_top1) {
-    TVM_FFI_ICHECK(logits.IsContiguous() && SameType(logits->dtype, kInt32) &&
-                   logits->ndim == 1 && logits->shape[0] == 1);
-    return logits;
+  auto* state = cache.mutable_object();
+  state->Begin(slot, count, false, /*with_embedding=*/true);
+  try {
+    use_history(rnn, false);
+    begin(rnn, Shape{slot}, Shape{count});
+    Tensor embedding = embed(ids, params).cast<Tensor>();
+    state->OverlayImage(embedding);
+    auto shaped = embedding.CreateView(Shape{1, count, hidden_size}, embedding->dtype);
+    auto raw = ids.CreateView(Shape{1, count}, kInt32);
+    auto values = (prefill ? forward(shaped, raw, last_position, cache, rnn, params)
+                           : ple ? forward(shaped, raw, *ple, cache, rnn, params)
+                                 : rank_top1 ? forward(shaped, raw, cache, rnn, Shape{active_vocab}, params)
+                                 : forward(shaped, raw, cache, rnn, params))
+                      .cast<tvm::ffi::Array<tvm::ffi::Any>>();
+    end(rnn);
+    Tensor logits = values[0].cast<Tensor>();
+    if (rank_top1) {
+      TVM_FFI_ICHECK(logits.IsContiguous() && SameType(logits->dtype, kInt32) &&
+                     logits->ndim == 1 && logits->shape[0] == 1);
+    } else {
+      TVM_FFI_ICHECK(logits.IsContiguous() && SameType(logits->dtype, kFloat32) && logits->ndim == 3 &&
+                     logits->shape[0] == 1 && logits->shape[1] == 1 && logits->shape[2] >= active_vocab);
+      auto stream = static_cast<cudaStream_t>(DeviceAPI::Get(device)->GetCurrentStream(device));
+      CheckCUDA(gguf_native::greedy_reduce(ptr<float>(logits), active_vocab, ptr<int32_t>(workspace),
+                                           ptr<int32_t>(answer), stream, guarded_next));
+    }
+    state->End();
+    return rank_top1 ? logits : answer;
+  } catch (...) {
+    state->Abort();
+    throw;
   }
-  TVM_FFI_ICHECK(logits.IsContiguous() && SameType(logits->dtype, kFloat32) && logits->ndim == 3 &&
-                 logits->shape[0] == 1 && logits->shape[1] == 1 && logits->shape[2] >= active_vocab);
-  auto stream = static_cast<cudaStream_t>(DeviceAPI::Get(device)->GetCurrentStream(device));
-  CheckCUDA(gguf_native::greedy_reduce(ptr<float>(logits), active_vocab, ptr<int32_t>(workspace),
-                                       ptr<int32_t>(answer), stream, guarded_next));
-  return answer;
 }
 
 // One Disco call, one embed and one decoder invocation per pair. The compiled
@@ -784,6 +872,7 @@ Tensor ForwardPair(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
     Tensor embedding = embed(ids, params).cast<Tensor>();
     TVM_FFI_ICHECK(local(embedding, kFloat16) && embedding->ndim == 2 &&
                    embedding->shape[0] == 2 && embedding->shape[1] == hidden_size);
+    state->OverlayImage(embedding);
     auto shaped = embedding.CreateView(Shape{2, 1, hidden_size}, kFloat16);
     auto raw = ids.CreateView(Shape{2, 1}, kInt32);
     auto values = decode(shaped, raw, cache, rnn, params).cast<tvm::ffi::Array<tvm::ffi::Any>>();
@@ -872,6 +961,10 @@ Tensor ForwardRankGreedy(LongCache cache, ObjectRef rnn, tvm::ffi::Function embe
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   tvm::ffi::reflection::GlobalDef()
+      .def("mlc.qwen4_long_cache.image", [](LongCache self, int slot, int first_patch, Tensor image) {
+        self.mutable_object()->Image(slot, first_patch, image);
+      })
+      .def("mlc.qwen4_long_cache.written", [](LongCache self, int slot) { return self->Written(slot); })
       .def("mlc.qwen4_long_cache.host_prefix",
            [](LongCache self, ObjectRef rnn, int slot, int length, int64_t handle, bool load) {
              return self.mutable_object()->Prefix(rnn, slot, length, handle, load);

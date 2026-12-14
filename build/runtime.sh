@@ -46,6 +46,8 @@ fi
 cmake -S "$QV_MLC" -B "$MLC_LIBRARY_PATH" "${common[@]}" \
     "-DTVM_SOURCE_DIR=$QV_TVM" -DMLC_QWEN4_VOLTA_QSA=ON
 cmake --build "$MLC_LIBRARY_PATH" --parallel "$jobs" --target mlc_llm_module mlc_llm
+"$CUDA_HOME/bin/nvcc" -O3 -std=c++17 -arch=sm_70 -Xcompiler=-fPIC --shared \
+    "$QV_MLC/cpp/vision/vision.cu" -lcublas -o "$MLC_LIBRARY_PATH/libmneme_vision.so"
 "$QV_PYTHON" - <<'PY'
 from pathlib import Path
 import os
@@ -65,7 +67,8 @@ for name in ('tvm.codegen.llvm.GetDefaultTargetTriple', 'mlc.qwen4.tp2_exchange.
              'mlc.gguf_native.capture.router_weights', 'mlc.gguf_native.capture.tp2_write',
              'mlc.gguf_native.capture.gdn_tail', 'mlc.gguf_native.capture.moe_tail',
              'mlc.gguf_native.planes.prepare', 'mlc.gguf_native.planes.close',
-             'mlc.qwen4_long_cache.host_prefix', 'mlc.qwen4_long_cache.begin'):
+             'mlc.qwen4_long_cache.host_prefix', 'mlc.qwen4_long_cache.begin',
+             'mlc.qwen4_long_cache.image', 'mlc.qwen4_long_cache.written'):
     tvm.get_global_func(name)
 print('TVM', tvm.__version__, 'MLC', mlc_llm.base._LIB_PATH)
 PY

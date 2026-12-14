@@ -38,60 +38,75 @@ __global__ void rope_table_kernel(float2* table, int context, int rotary_dim, fl
   if (i < context * half) table[i] = rope_coefficients(i % half, rotary_dim, i / half, theta);
 }
 
-template <bool Cached>
+template <bool Cached, bool Vision>
 __device__ float rotate(const __half* src, int dim, int rotary_dim, int pos, float theta,
-                        const float2* rope) {
+                        const float2* rope, int first_patch) {
   float x = __half2float(src[dim]);
   if (dim >= rotary_dim) return x;
   const int half = rotary_dim / 2;
   const int coordinate = dim % half;
+  // Both halves of each rotary pair use the same interleaved T/H/W axis.
+  // Mapped positions never exceed the physical row, so a bounded text table
+  // is still sufficient for any tile that could use it before remapping.
+  if constexpr (Vision) {
+    const int k = pos - first_patch;
+    if (k >= kImagePatches) {
+      pos -= kImagePatches - kImageGrid;
+    } else if (k >= 0) {
+      const int axis = (dim % 32) % 3;
+      pos = first_patch + (axis == 0 ? 0 : axis == 1 ? k / kImageGrid : k % kImageGrid);
+    }
+  }
   const float2 sc = Cached ? rope[pos * half + coordinate]
                            : rope_coefficients(coordinate, rotary_dim, pos, theta);
   float y = __half2float(src[(dim + half) % rotary_dim]);
   return x * sc.y + (dim < half ? -y : y) * sc.x;
 }
 
-template <bool Cached>
+template <bool Cached, bool Vision>
 __global__ void qkv_kernel(const __half* q, const __half* k, const __half* v,
                            __half* q_rot, __half* k_sink, __half* v_sink,
                            __half* k_tail, __half* v_tail, int start,
-                           int tail_capacity, int rotary_dim, float theta, const float2* rope) {
+                           int tail_capacity, int rotary_dim, float theta, const float2* rope,
+                           int first_patch) {
   int d = threadIdx.x;
   int row = blockIdx.x;
   int head = blockIdx.y;
   int pos = start + row;
   if (head < kQueryHeads) {
     const std::size_t i = (row * kQueryHeads + head) * kHeadDim;
-    q_rot[i + d] = __float2half_rn(rotate<Cached>(q + i, d, rotary_dim, pos, theta, rope));
+    q_rot[i + d] = __float2half_rn(
+        rotate<Cached, Vision>(q + i, d, rotary_dim, pos, theta, rope, first_patch));
   } else {
     std::size_t src = row * kHeadDim;
     std::size_t dst = (pos < kSink ? pos : pos % tail_capacity) * kHeadDim;
     (pos < kSink ? k_sink : k_tail)[dst + d] =
-        __float2half_rn(rotate<Cached>(k + src, d, rotary_dim, pos, theta, rope));
+        __float2half_rn(rotate<Cached, Vision>(k + src, d, rotary_dim, pos, theta, rope, first_patch));
     (pos < kSink ? v_sink : v_tail)[dst + d] = v[src + d];
   }
 }
 
-template <bool Cached>
+template <bool Cached, bool Vision>
 __global__ void index_write_kernel(const __half* q, const __half* k, __half* q_rot,
                                    __half* raw, int start, int raw_capacity,
-                                   int rotary_dim, float theta, const float2* rope) {
+                                   int rotary_dim, float theta, const float2* rope, int first_patch) {
   int d = threadIdx.x;
   int row = blockIdx.x;
   int head = blockIdx.y;
   int pos = start + row;
   if (head < kIndexHeads) {
     const std::size_t i = (row * kIndexHeads + head) * kIndexDim;
-    q_rot[i + d] = __float2half_rn(rotate<Cached>(q + i, d, rotary_dim, pos, theta, rope));
+    q_rot[i + d] = __float2half_rn(
+        rotate<Cached, Vision>(q + i, d, rotary_dim, pos, theta, rope, first_patch));
   } else {
     raw[(pos % raw_capacity) * kIndexDim + d] = k[row * kIndexDim + d];
   }
 }
 
-template <bool Cached>
+template <bool Cached, bool Vision>
 __global__ void index_pool_kernel(const __half* raw, const __half* weight, __half* pool,
                                   int first_group, int raw_capacity, int rotary_dim,
-                                  float theta, float eps, const float2* rope) {
+                                  float theta, float eps, const float2* rope, int first_patch) {
   __shared__ __half rounded[kIndexDim];
   __shared__ float warp_sums[4];
   __shared__ float rms;
@@ -111,7 +126,8 @@ __global__ void index_pool_kernel(const __half* raw, const __half* weight, __hal
   __syncthreads();
   rounded[d] = __float2half_rn(avg * rms * __half2float(weight[d]));
   __syncthreads();
-  pool[g * kIndexDim + d] = __float2half_rn(rotate<Cached>(rounded, d, rotary_dim, pos, theta, rope));
+  pool[g * kIndexDim + d] = __float2half_rn(
+      rotate<Cached, Vision>(rounded, d, rotary_dim, pos, theta, rope, first_patch));
 }
 
 __global__ void positions_kernel(int32_t* positions, const int32_t* groups,
@@ -363,26 +379,30 @@ __global__ void merge_attention(const float* partial, int splits, __half* out) {
 void prepare_qkv(const __half* q, const __half* k, const __half* v, __half* q_rot,
                  __half* k_sink, __half* v_sink, __half* k_tail, __half* v_tail,
                  int start, int rows, int tail_capacity, int rotary_dim, float theta,
-                 cudaStream_t stream, const float* rope) {
-  auto kernel = rope ? qkv_kernel<true> : qkv_kernel<false>;
+                 cudaStream_t stream, const float* rope, int first_patch) {
+  auto kernel = first_patch < 0 ? (rope ? qkv_kernel<true, false> : qkv_kernel<false, false>)
+                                : (rope ? qkv_kernel<true, true> : qkv_kernel<false, true>);
   kernel<<<dim3(rows, kQueryHeads + 1), kHeadDim, 0, stream>>>(
       q, k, v, q_rot, k_sink, v_sink, k_tail, v_tail, start, tail_capacity, rotary_dim, theta,
-      reinterpret_cast<const float2*>(rope));
+      reinterpret_cast<const float2*>(rope), first_patch);
 }
 
 void prepare_index(const __half* q, const __half* k, const __half* k_weight, __half* q_rot,
                    __half* raw, __half* pool, int start, int rows, int raw_capacity,
-                   int rotary_dim, float theta, float eps, cudaStream_t stream, const float* rope) {
+                   int rotary_dim, float theta, float eps, cudaStream_t stream, const float* rope,
+                   int first_patch) {
   const auto* sc = reinterpret_cast<const float2*>(rope);
-  auto write = rope ? index_write_kernel<true> : index_write_kernel<false>;
+  auto write = first_patch < 0 ? (rope ? index_write_kernel<true, false> : index_write_kernel<false, false>)
+                               : (rope ? index_write_kernel<true, true> : index_write_kernel<false, true>);
   write<<<dim3(rows, kIndexHeads + 1), kIndexDim, 0, stream>>>(
-      q, k, q_rot, raw, start, raw_capacity, rotary_dim, theta, sc);
+      q, k, q_rot, raw, start, raw_capacity, rotary_dim, theta, sc, first_patch);
   int first = start / kIndexGroup;
   int count = (start + rows) / kIndexGroup - first;
   if (count != 0) {
-    auto merge = rope ? index_pool_kernel<true> : index_pool_kernel<false>;
+    auto merge = first_patch < 0 ? (rope ? index_pool_kernel<true, false> : index_pool_kernel<false, false>)
+                                 : (rope ? index_pool_kernel<true, true> : index_pool_kernel<false, true>);
     merge<<<count, kIndexDim, 0, stream>>>(
-        raw, k_weight, pool, first, raw_capacity, rotary_dim, theta, eps, sc);
+        raw, k_weight, pool, first, raw_capacity, rotary_dim, theta, eps, sc, first_patch);
   }
 }
 

@@ -175,6 +175,13 @@ class LongTarget:
         self.session.copy_to_worker_0(tvm.runtime.tensor(values, device=tvm.cpu()), ref)
         return ref
 
+    def bind_image(self, slot, first_patch, image):
+        """Bind one 16x16 grid to an empty slot. The worker broadcasts it to both ranks."""
+        if (slot.length or slot.verify_rows or not 0 < first_patch < self.context - 256
+                or image.shape != (256, self.h) or image.dtype != np.float16):
+            raise ValueError('invalid image binding')
+        self.call('mlc.qwen4_long_cache.image')(self.cache, slot.index, first_patch, self.put(image))
+
     def mask(self, logit):
         if self.active_vocab != self.vocab:
             logit[..., self.active_vocab:] = -np.inf

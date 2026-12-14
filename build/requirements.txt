@@ -3,6 +3,7 @@ apache-tvm-ffi==0.1.10
 cmake>=3.26,<4
 ninja
 numpy>=1.26,<2
+Pillow>=12.2,<13
 ml_dtypes>=0.5.1
 gguf>=0.17
 cloudpickle

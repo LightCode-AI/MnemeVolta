@@ -6,13 +6,24 @@ if [[ -v QV_API_KEY ]]; then export -n QV_API_KEY; fi
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 source build/env.sh
 source deploy/profile.sh
-[[ $# == 0 ]] || { echo 'Configure QV_PORT, QV_CONTEXT_CACHE_MIB and optional QV_API_KEY via environment only.' >&2; exit 2; }
+[[ $# == 0 ]] || { echo 'Configure QV_PORT, QV_CONTEXT_CACHE_MIB, QV_VISION and optional QV_API_KEY via environment only.' >&2; exit 2; }
 if [[ -v QV_CONTEXT_CACHE_MIB && ! $QV_CONTEXT_CACHE_MIB =~ ^[0123456789]+$ ]]; then
     echo 'QV_CONTEXT_CACHE_MIB must be a non-negative integer in MiB (0 disables caching).' >&2
     exit 2
 fi
 scripts="$QV_MLC/scripts"
 server="$scripts/v100_qwen4_native_serve.py"
+extra=()
+case ${QV_VISION-0} in
+    0) ;;
+    1)
+        projector="$QV_WORK/input/gguf/mmproj-F16.gguf"
+        for file in "$scripts"/mneme_{image,vision}.py "$projector" "$MLC_LIBRARY_PATH/libmneme_vision.so"; do
+            [[ -s $file ]] || { echo "Missing vision input: $file; see docs/BUILD.md." >&2; exit 2; }
+        done
+        extra=(--vision "$projector") ;;
+    *) echo 'QV_VISION must be 0 or 1.' >&2; exit 2 ;;
+esac
 # tools/prepare.py copies the overlay once. Never pass a key to a legacy
 # server that would silently ignore it and allow unauthenticated requests.
 if [[ -v QV_API_KEY ]]; then
@@ -33,4 +44,4 @@ apps=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)
 [[ -z $apps ]] || { echo 'GPU workload detected; no processes were stopped.' >&2; exit 2; }
 if [[ -v QV_API_KEY ]]; then export QV_API_KEY; fi
 exec "$QV_PYTHON" -Bu "$server" \
-    --model "$QV_MODEL" --lib "$QV_GRAPH" --fast-512k --port "${QV_PORT:-8092}"
+    --model "$QV_MODEL" --lib "$QV_GRAPH" --fast-512k --port "${QV_PORT:-8092}" "${extra[@]}"

@@ -88,6 +88,11 @@ class TestDeploy(unittest.TestCase):
                 self.assertNotIn(token, self.output.getvalue())
             self.assertFalse(self.server.seen)
 
+    def test_image_requires_advertised_vision(self):
+        with self.assertRaisesRegex(SystemExit, 'F16 vision'):
+            self.invoke(None, '--image')
+        self.assertEqual(self.server.seen, [('GET', '/health', None, None)])
+
     def test_http_errors_do_not_follow_redirects_or_echo_reason(self):
         token = '~' * 16
         for status in (302, 401):

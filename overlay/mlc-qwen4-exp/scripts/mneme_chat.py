@@ -1,7 +1,7 @@
-"""Text-only Qwen4 chat (reasoning_effort='off') and ByteLevel streaming.
+"""Qwen4 chat (reasoning_effort='off') and ByteLevel streaming.
 
 Protocol: https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/encoding_qwen4.py
-Use encode_chat for inference: joining the text before BPE can merge tokens
+Encode each segment separately: joining text before BPE can merge tokens
 across the role newline or adjacent text parts. No remote code is needed.
 """
 
@@ -14,22 +14,32 @@ import re
 # reject control spellings in data, including ones assembled across part boundaries.
 _RESERVED = re.compile(r'<\|[A-Za-z0-9_]+\|>|</?(?:think|tool_call|tool_response)>|<tts_[a-z_]+>')
 _ASSISTANT = '<|im_start|>assistant\n<think></think>'
+_IMAGE = [248053] + [248056] * 256 + [248054]
 
 
-def _text_parts(content):
+def _content_parts(role, content):
     if isinstance(content, str):
         parts = [content]
     elif isinstance(content, list) and content:
         parts = []
         for part in content:
-            if not (isinstance(part, dict) and part.get('type') == 'text'
-                    and isinstance(part.get('text'), str)):
-                raise ValueError('only text content parts with a string text field are supported')
-            parts.append(part['text'])
+            if not isinstance(part, dict):
+                raise ValueError('content parts must be objects')
+            if part.get('type') == 'text' and isinstance(part.get('text'), str):
+                parts.append(part['text'])
+            elif part.get('type') == 'image_url' and role == 'user':
+                image = part.get('image_url')
+                if (part.keys() - {'type', 'image_url'} or not isinstance(image, dict) or
+                        image.keys() - {'url', 'detail'} or not isinstance(image.get('url'), str) or
+                        image.get('detail', 'auto') != 'auto'):
+                    raise ValueError('image_url requires a string url and optional detail=auto')
+                parts.append(image)
+            else:
+                raise ValueError('expected a text part or a user image_url')
     else:
-        raise ValueError('message content must be a string or a non-empty list of text parts')
+        raise ValueError('message content must be a string or a non-empty list of parts')
 
-    text = ''.join(parts)
+    text = ''.join(p for p in parts if isinstance(p, str))
     if _RESERVED.search(text):
         raise ValueError('message content contains a reserved Qwen4 token')
     if re.search(r'[\ud800-\udfff]', text):
@@ -49,8 +59,8 @@ def _segments(messages):
             raise ValueError('message role must be system, user or assistant')
         if any(message.get(k) for k in ('tool_calls', 'function_call', 'reasoning',
                                         'reasoning_content', 'audio', 'refusal')):
-            raise ValueError('only plain text messages without tools or reasoning are supported')
-        parts = _text_parts(message.get('content'))
+            raise ValueError('tools, audio and reasoning are not supported')
+        parts = _content_parts(role, message.get('content'))
         if role == 'assistant':
             # Strip only the outside of the entire reply, preserving BPE boundaries.
             for i in range(len(parts)):
@@ -69,18 +79,41 @@ def _segments(messages):
     yield _ASSISTANT
 
 
+class ChatPrompt:
+    """Validated BPE segments. Only the server may opt into a visual placeholder."""
+
+    def __init__(self, messages, *, allow_image=False):
+        self.segments = []
+        self.image_url = None
+        for segment in _segments(messages):
+            if isinstance(segment, dict):
+                if not allow_image:
+                    raise ValueError('image input is disabled')
+                if self.image_url is not None:
+                    raise ValueError('only one image is supported per conversation')
+                self.image_url = segment['url']
+                segment = None  # Not representable by a user-supplied string.
+            self.segments.append(segment)
+
+    def encode(self, tok):
+        ids, first_patch = [], None
+        for segment in self.segments:
+            if segment is None:
+                first_patch = len(ids) + 1  # zero-based, just after vision_start
+                ids.extend(_IMAGE)  # PLE still consumes the original placeholder IDs.
+            elif segment:
+                ids.extend(tok.encode(segment, add_special_tokens=False).ids)
+        return ids, first_patch
+
+
 def render_chat(messages) -> str:
-    """Return the non-thinking prompt text, including the generation prefix."""
-    return ''.join(_segments(messages))
+    """Return the text-only non-thinking prompt, including the generation prefix."""
+    return ''.join(ChatPrompt(messages).segments)
 
 
 def encode_chat(tok, messages) -> list[int]:
-    """Encode with the Qwen4 tokenizer-compat tokenizer, preserving data boundaries."""
-    ids = []
-    for segment in _segments(messages):
-        if segment:
-            ids.extend(tok.encode(segment, add_special_tokens=False).ids)
-    return ids
+    """Text-only compatibility wrapper, preserving data boundaries."""
+    return ChatPrompt(messages).encode(tok)[0]
 
 
 # Inverse GPT-2 ByteLevel alphabet. Non-printable bytes and soft hyphen

@@ -1,6 +1,6 @@
 # MnemeVolta：在双 V100 上从源码构建
 
-MnemeVolta 是非官方实验项目。本文只构建 **Qwen4-35B-A3B 文本模型、原生 UD-Q4_K_M、TP2、每槽 524,288 token**。预填充每次最多处理一个槽的 512 个 token。打包配置的 `max_batch_size` 仍为 1；双行解码通过另一个固定形状的 `batch_decode_pair` 入口实现，无需手改配置。编图成功不等于双槽已分配，更不是满深度或生成质量验收。
+MnemeVolta 是非官方实验项目。本文构建 **Qwen4-35B-A3B、原生 UD-Q4_K_M、TP2、每槽 524,288 token**，可选配 F16 视觉编码器。预填充每次最多处理一个槽的 512 个 token。打包配置的 `max_batch_size` 仍为 1；双行解码通过另一个固定形状的 `batch_decode_pair` 入口实现，无需手改配置。编图成功不等于双槽已分配，更不是满深度或生成质量验收。
 
 **先选目录，再建环境。** 只试跑可用普通用户的全新目录。如果打算用 [systemd 模板](DEPLOY.md#systemd)，先按该节准备 `/opt/qwen4-volta`，直接在那里构建；不要搬移已有 venv。以下命令在同一个干净的 Bash 会话中以非 root 用户执行，某一步失败就先停下。脚本不会安装服务或清理其他进程；请勿用符号链接把 `work/` 指向已有部署。
 
@@ -86,6 +86,19 @@ bash build/pack.sh
 
 检查点包含 `gguf-native-layout.json`、`mlc-chat-config.json`、`mlc-disk-tables.json`、`tokenizer.json`、PLE 及 `shard-0/`、`shard-1/`。每秩缓存预期 11,969,606,916 字节；embedding 和 LM head 均为每秩 124,160 行。编图必须使用这次正式打包的布局，不能使用预检布局。
 
+### 可选的 F16 视觉权重
+
+视觉库 `work/mlc-build/libmneme_vision.so` 由 `build/runtime.sh` 单独编译。只运行文本时不需要下载投影器。若要启用图片，请安装带 JPEG 和 zlib 的 Pillow（已列入构建依赖），再下载与语言模型同版本的视觉权重：
+
+```bash
+.venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-F16.gguf \
+  --revision 3260a77d6f04ad2a5b227b1915b6a1d148140fad --local-dir work/input/gguf
+printf '%s  %s\n' 3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6 \
+  work/input/gguf/mmproj-F16.gguf | sha256sum -c -
+```
+
+启动时 `QV_VISION=1` 会复核 899,283,200 字节文件的 SHA-256、检查特殊 token 并预热视觉路径。权重不写入语言模型分片。主机另需约 846 MiB 可锁页内存保存矩阵，读取、整理和图片解码还需额外临时空间。GPU 0 只保留双缓冲和工作区，不常驻完整视觉模型。
+
 ## 5. 在双卡上编图并核验
 
 ```bash
@@ -96,11 +109,13 @@ sha256sum -c work/graph/BUILD.sha256
 
 [graph.sh](../build/graph.sh) 检查两张可见卡都是 SM70，再以逻辑 `cuda:1` 推导编译目标。默认 `optimized` 导出单行和双行解码入口，检查 GDN、共享专家、路由、MoE 输出以及跨卡求和与残差写回的融合符号。贪心选词仍使用完整词表归约，不走分卡局部 top-1，也不加载草稿模型。关闭通用 IPC all-reduce、FlashInfer 和 CUTLASS；`cublas_gemm=0` 不禁用原生运行库里的 cuBLAS 路径。
 
-**升级必须重建**：模型分片格式不变，但跨卡交换区由 32 KiB 改为 64 KiB。新图目录同时包含 `qwen4-v100-native.so`、`kernels`、`runtime-abi` 和 `compile.log`。`runtime-abi` 应为 `paired-tp2-v2`；不要给旧图手工补写标记。请在独立目录重新准备 overlay、编译运行库和图，配套使用本版服务脚本。
+在独立构建目录可改用 `QV_OFFLINE_SM70=1 bash build/graph.sh`，指定 SM70 目标并隐藏编图进程可见的 GPU。此时跳过双卡探测，部署前仍须在目标机确认两张空闲 V100 和足够显存。
+
+**升级必须重建**：模型分片格式与 64 KiB 交换区不变，但运行库新增每槽图像绑定和 M-RoPE。新图目录同时包含 `qwen4-v100-native.so`、`kernels`、`runtime-abi` 和 `compile.log`。`runtime-abi` 应为 `paired-tp2-v3`；不要给旧图手工补写标记。请在独立目录重新准备 overlay、编译运行库和图，配套使用本版服务脚本。
 
 **回退构建**：如需逐槽轮转或 DFlash2 目标函数，在另一份独立工作区把上面的编图命令换成 `QV_KERNELS=baseline bash build/graph.sh`。默认优化图不导出草稿验证及中间层采集函数。两种构建都使用本版运行库、相同的原生 GGUF 打包布局、上下文缓存和 HTTP 接口。部署与基准脚本从 `work/graph/kernels` 读取模式；启动时指定不同的 `QV_KERNELS` 会报错。
 
-`BUILD.sha256` 的路径相对仓库根目录，覆盖图、内核模式、ABI 标记、四个主库、配置、tokenizer、布局与两秩缓存索引，**不覆盖所有参数二进制或 PLE**。它用于发现本地混用构建，不是上游签名或不同机器按字节复现的承诺。
+`BUILD.sha256` 的路径相对仓库根目录，覆盖图、内核模式、ABI 标记、四个主库、视觉库、配置、tokenizer、布局与两秩缓存索引，**不覆盖所有参数二进制或 PLE**。它用于发现本地混用构建，不是上游签名或不同机器按字节复现的承诺。
 
 在两卡空闲时，可单独验证 NCCL 求和与 PLE 查表，预期输出含 `"status": "pass"`、`"gpus": 2` 和 `"nccl_fp16_sum": 3`。它不运行完整推理，也不验证共享映射是否生效：
 
@@ -123,6 +138,9 @@ sha256sum -c work/graph/BUILD.sha256
 source build/env.sh
 src="$QV_MLC/cpp/gguf_native"
 tests="$QV_MLC/tests/cpp"
+nvcc -O3 -std=c++17 -arch=sm_70 -I"$QV_MLC/cpp/sealkv" "$tests/vision_rope_test.cu" \
+  "$QV_MLC/cpp/sealkv/volta_attention.cu" -o work/vision-rope-test
+flock -n work/inference.lock work/vision-rope-test
 nvcc -O3 -std=c++17 -arch=sm_70 -I"$src" "$tests/q8fast_test.cu" \
   "$src"/{q8fast,q8_direct_v2,gguf_decode_fast}.cu -o work/q8fast-test
 nvcc -O3 -std=c++17 -arch=sm_70 -I"$src" "$tests/tp2_overlap_test.cu" \

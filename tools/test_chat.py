@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'overlay/mlc-qwen4-exp/scripts'))
-from mneme_chat import IncrementalDecoder, encode_chat, render_chat
+from mneme_chat import ChatPrompt, IncrementalDecoder, encode_chat, render_chat
 
 
 def parts(*texts):
@@ -74,6 +74,41 @@ class ChatTests(unittest.TestCase):
         for messages in bad:
             with self.subTest(messages=messages), self.assertRaises(ValueError):
                 render_chat(messages)
+
+    def test_image_position_in_user_history_preserves_bpe(self):
+        image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AA==', 'detail': 'auto'}}
+        for i in range(4):
+            content = parts('\n', 'hel', 'lo')
+            content.insert(i, image)
+            messages = [{'role': 'system', 'content': 'role'}, {'role': 'user', 'content': content},
+                        {'role': 'assistant', 'content': ' reply '}, {'role': 'user', 'content': 'more'}]
+            prompt = ChatPrompt(messages, allow_image=True)
+            ids, first = prompt.encode(FakeTokenizer())
+            before = ['<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n',
+                      '<|im_start|>system\n', 'role', '<|im_end|>\n', '<|im_start|>user\n']
+            texts = ['\n', 'hel', 'lo']
+            assistant = '<|im_start|>assistant\n<think></think>'
+            after = ['<|im_end|>\n', assistant, 'reply', '<|im_end|>\n',
+                     '<|im_start|>user\n', 'more', '<|im_end|>\n', assistant]
+            self.assertEqual(first, len(before) + i + 1)
+            self.assertEqual(ids, before + texts[:i] + [248053] + [248056] * 256 +
+                             [248054] + texts[i:] + after)
+            self.assertEqual(prompt.image_url, image['image_url']['url'])
+            with self.assertRaises(ValueError):
+                encode_chat(FakeTokenizer(), messages)
+
+    def test_image_roles_count_structure_and_reserved_tokens(self):
+        image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AA=='}}
+        bad = [[{'role': role, 'content': [image]}] for role in ('assistant', 'system')]
+        bad.append([{'role': 'user', 'content': [image]}] * 2)
+        bad.extend([{'role': 'user', 'content': content}] for content in (
+            [image, image], parts('<|vision') + [image] + parts('_start|>'),
+            [image, *parts('<|image_pad|>')], [{**image, 'text': 'bad'}],
+            *[[{**image, 'image_url': value}] for value in
+              ('url', None, {}, {'url': 3}, {'url': 'x', 'detail': 'high'}, {'url': 'x', 'path': 'y'})]))
+        for messages in bad:
+            with self.subTest(messages=messages), self.assertRaises(ValueError):
+                ChatPrompt(messages, allow_image=True)
 
     def test_reserved_tokens_even_across_parts(self):
         for role in ('system', 'user', 'assistant'):

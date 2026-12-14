@@ -11,7 +11,7 @@ if [[ ! -r ${QV_WORK:?source build/env.sh first}/graph/kernels ]]; then
     echo 'Missing graph profile; rebuild the runtime and graph in a fresh workspace.' >&2
     return 2
 fi
-if [[ ! -r $QV_WORK/graph/runtime-abi || $(<"$QV_WORK/graph/runtime-abi") != paired-tp2-v2 ]]; then
+if [[ ! -r $QV_WORK/graph/runtime-abi || $(<"$QV_WORK/graph/runtime-abi") != paired-tp2-v3 ]]; then
     echo 'Mismatch: rebuild the runtime, graph and service together in a fresh workspace.' >&2
     return 2
 fi

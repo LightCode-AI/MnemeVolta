@@ -5,13 +5,15 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
+import importlib.util
 import json
 from pathlib import Path
 from queue import Queue
 import sys
-from threading import Event, Thread
+from threading import Event, Thread, current_thread
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "overlay/mlc-qwen4-exp/scripts"))
 import mneme_api
@@ -23,6 +25,14 @@ TEXT = "/v1/completions"
 MESSAGES = [{"role": "user", "content": "问候"}]
 EOS = 0
 TIMEOUT = 5  # Deadlock guard, not a performance assertion.
+RED = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAA"
+       "DElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+
+
+def image_body(url=RED):
+    content = [{"type": "text", "text": "前"}, {"type": "image_url", "image_url": {"url": url}},
+               {"type": "text", "text": "后"}]
+    return {"model": MODEL, "messages": [{"role": "user", "content": content}], "max_tokens": 8}
 
 
 class Tokenizer:
@@ -87,16 +97,71 @@ class Pending(Queue):
             self.admitted.put(item)
 
 
+class ImageSchedulerTests(unittest.TestCase):
+    def setUp(self):
+        self.target = Target()
+        self.target.active_vocab, self.target.chunk = 248077, 512
+        self.target.bind_image = Mock()
+        self.vision = Mock()
+        self.image = mneme_api.parse_request(CHAT, image_body(), MODEL)
+
+    def dispatch(self, *requests, **options):
+        pending = Queue()
+        for req in requests:
+            pending.put(req)
+        pending.put(None)
+        mneme_api.schedule(self.target, Tokenizer(), {EOS}, pending, **options)
+
+    def test_direct_image_requires_greedy_and_vision(self):
+        with patch.object(mneme_api, 'decode_image') as decode:
+            for options in ({}, {'runtime_greedy': False, 'vision': self.vision}):
+                self.dispatch(self.image, **options)
+                self.assertIsInstance(self.image.events.get_nowait(), ValueError)
+            decode.assert_not_called()
+        self.assertFalse(self.target.calls)
+
+    def test_cancel_during_encode_does_not_bind(self):
+        self.vision.encode.side_effect = lambda rgb: self.image.cancelled.set()
+        with patch.object(mneme_api, 'decode_image', return_value=b'rgb'):
+            self.dispatch(self.image, vision=self.vision)
+        self.vision.encode.assert_called_once_with(b'rgb')
+        self.target.bind_image.assert_not_called()
+        self.assertFalse(self.target.calls)
+        self.assertEqual(self.target.resets.get_nowait(), (0, '', 0))
+
+    def test_mixed_pair_cancel_resets_image_and_keeps_survivor(self):
+        def pair(ids):
+            self.image.cancelled.set()
+            return [self.target.greedy(slot, [token], 'decode')
+                    for slot, token in zip(self.target.slots, ids)]
+
+        self.target.optimized = True
+        self.target.greedy_pair = Mock(side_effect=pair)
+        other = mneme_api.Request('A', 3)
+        with patch.object(mneme_api, 'decode_image', return_value=b'rgb'):
+            self.dispatch(self.image, other, vision=self.vision)
+        self.target.greedy_pair.assert_called_once_with([ord('你'), ord('a')])
+        self.assertEqual(other.events.get_nowait()['text'], 'abc')
+        self.assertTrue(self.image.events.empty())
+        self.assertEqual(self.target.resets.get_nowait()[0], 0)
+        self.assertEqual(self.target.resets.get_nowait(), (1, 'A', 2))
+
+
 class HttpTests(unittest.TestCase):
-    def start(self, key=None, ready=True):
+    def start(self, key=None, ready=True, *, vision=None, cache=None):
         self.target, self.pending, self.ready = Target(), Pending(), Future()
         self.details = {"model": MODEL, "slots": 2, "tp": 2, "context_per_slot": self.target.context}
+        if vision is not None:
+            self.details.update(vision=True, runtime_greedy=True)
+            self.target.active_vocab = 248077
+            self.target.bind_image = Mock()
         if ready:
             self.ready.set_result(self.details)
 
         def run():
             try:
-                mneme_api.schedule(self.target, Tokenizer(), {EOS}, self.pending, runtime_greedy=True)
+                mneme_api.schedule(self.target, Tokenizer(), {EOS}, self.pending,
+                                   runtime_greedy=True, cache=cache, vision=vision)
             except BaseException as exc:
                 self.worker_error = exc
 
@@ -215,6 +280,99 @@ class HttpTests(unittest.TestCase):
         self.assertIn("问候", prompt)
         self.assertIn("<|im_start|>assistant", prompt)
         self.check_usage(result["usage"], prompt, 3)
+
+    def test_images_disabled_text_still_available(self):
+        self.start()
+        with patch.object(mneme_api, "decode_image") as decode:
+            self.fetch(CHAT, image_body(), 400)
+            self.fetch(TEXT, {"model": MODEL, "prompt": image_body()["messages"]}, 400)
+            decode.assert_not_called()
+        self.assertFalse(self.target.calls)
+        self.fetch(CHAT, {"model": MODEL, "messages": MESSAGES})
+
+    def test_invalid_image_never_runs_inference(self):
+        vision = Mock()
+        self.start(vision=vision)
+        for url in ("file:///not-an-image", "https://example.com/secret", "data:image/png;base64,aQ=="):
+            error = self.fetch(CHAT, {**image_body(url), "stream": True}, 400)
+            self.assertNotIn(url, json.dumps(error))
+        vision.encode.assert_not_called()
+        self.assertFalse(self.target.calls)
+        self.fetch(CHAT, {"model": MODEL, "messages": MESSAGES})
+
+    @unittest.skipUnless(importlib.util.find_spec('PIL'), 'optional Pillow not installed')
+    def test_image_rgb_binding_usage_stream_and_cache_isolation(self):
+        vision, cache = Mock(), Mock()
+        cache.restore.return_value = (0, None)
+        self.start(vision=vision, cache=cache)
+        for stream in (False, True):
+            body = image_body()
+            if stream:
+                body.update(stream=True, stream_options={"include_usage": True})
+                with self.request(CHAT, body) as response:
+                    chunks = list(self.events(response))
+                usage = chunks[-1]["usage"]
+                self.assertEqual(chunks[-2]["choices"][0]["finish_reason"], "stop")
+            else:
+                usage = self.fetch(CHAT, body)["usage"]
+            slot, prompt, _ = self.target.resets.get(timeout=TIMEOUT)
+            first = prompt.index("前") + 2
+            self.assertEqual(list(map(ord, prompt[first - 1:first + 257])),
+                             [248053] + [248056] * 256 + [248054])
+            self.assertEqual(prompt[first + 257], "后")
+            vision.encode.assert_called_with(b'\xff\x00\x00' * (512 * 512))
+            self.target.bind_image.assert_called_with(self.target.slots[slot], first, vision.encode.return_value)
+            self.check_usage(usage, prompt, 3)
+        self.assertEqual(vision.encode.call_count, 2)
+        cache.restore.assert_not_called()
+        cache.save.assert_not_called()
+        self.fetch(CHAT, {**image_body(), "max_tokens": 200}, 400)  # includes the 258 image IDs
+        self.assertEqual(vision.encode.call_count, 2)
+        self.fetch(CHAT, {"model": MODEL, "messages": MESSAGES})
+        cache.restore.assert_called_once()
+        self.assertTrue(cache.save.called)
+
+    def test_image_decode_is_bounded_and_does_not_hold_text_slot(self):
+        started, release = Queue(), Event()
+
+        def decode(url):
+            started.put(current_thread())
+            if not release.wait(2 * TIMEOUT):
+                raise AssertionError("test did not release decoder")
+            return bytes(512 * 512 * 3)
+
+        vision = Mock()
+        vision.encode.side_effect = lambda rgb: current_thread()
+        self.start(vision=vision)
+        with patch.object(mneme_api, 'decode_image', decode), ThreadPoolExecutor(max_workers=2) as clients:
+            try:
+                jobs = [clients.submit(self.fetch, CHAT, image_body()) for _ in range(2)]
+                for _ in jobs:
+                    self.assertIsNot(started.get(timeout=TIMEOUT), self.worker)
+                self.fetch(CHAT, image_body(), 429)
+                self.fetch(CHAT, {"model": MODEL, "messages": MESSAGES})
+            finally:
+                release.set()
+            for job in jobs:
+                job.result(timeout=TIMEOUT)
+        self.assertEqual(self.target.bind_image.call_count, 2)
+        for call in self.target.bind_image.call_args_list:
+            self.assertIs(call.args[2], self.worker)
+
+    def test_image_failures_reset_and_keep_worker_alive(self):
+        vision = Mock()
+        self.start(vision=vision)
+        with patch.object(mneme_api, 'decode_image', return_value=bytes(512 * 512 * 3)):
+            vision.encode.side_effect = ValueError('private backend detail')
+            self.fetch(CHAT, image_body(), 400)
+            self.target.bind_image.assert_not_called()
+            vision.encode.side_effect = None
+            self.target.bind_image.side_effect = RuntimeError('private backend detail')
+            self.fetch(CHAT, image_body(), 503)
+            self.assertEqual(self.target.resets.qsize(), 2)
+            self.assertFalse(self.target.calls)
+            self.target.bind_image.side_effect = None
+            self.fetch(CHAT, image_body())
 
     def test_chat_stream_flushes_before_next_token_and_reports_usage(self):
         self.start()

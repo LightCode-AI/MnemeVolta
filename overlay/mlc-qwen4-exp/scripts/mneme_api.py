@@ -1,4 +1,4 @@
-"""Text-only OpenAI compatibility with chunked prefill and optional paired decode."""
+"""OpenAI compatibility with optional single-image chat, chunked prefill and paired decode."""
 
 from dataclasses import dataclass, field
 import hmac
@@ -7,11 +7,12 @@ import json
 from queue import Empty, Full, Queue
 import select
 import socket
-from threading import Event
+from threading import BoundedSemaphore, Event
 import time
 import uuid
 
-from mneme_chat import IncrementalDecoder, encode_chat
+from mneme_chat import ChatPrompt, IncrementalDecoder
+from mneme_image import decode_image
 
 
 CHAT = '/v1/chat/completions'
@@ -41,6 +42,23 @@ class Request:
     decoder: object = field(default=None, repr=False)
     anchor: int = None
     overflow: bool = False
+    rgb: bytes = field(default=None, repr=False)
+    first_patch: int = None
+
+    def prepare_chat(self, allow_image, decoders=None):
+        prompt = ChatPrompt(self.prompt, allow_image=allow_image)
+        if prompt.image_url is not None:
+            # HTTP threads do CPU work before admission, never on a TP worker.
+            # Direct scheduler callers are already serialized.
+            if decoders is not None and not decoders.acquire(blocking=False):
+                raise Full
+            try:
+                self.rgb = decode_image(prompt.image_url)
+            finally:
+                if decoders is not None:
+                    decoders.release()
+            prompt.image_url = None  # Do not retain the large data URL while queued.
+        self.prompt = prompt
 
     def publish(self, event):
         # An unresponsive socket must not hold either GPU or the other slot.
@@ -64,7 +82,7 @@ def parse_request(path, body, model):
                    'top_p', 'frequency_penalty', 'presence_penalty'}
         allowed.update({'messages', 'max_completion_tokens', 'reasoning_effort'} if chat else {'prompt'})
         if body.keys() - allowed:
-            raise ValueError('unsupported field; only text and greedy decoding are supported')
+            raise ValueError('unsupported field; only greedy decoding is supported')
         if 'user' in body and not isinstance(body['user'], str):
             raise ValueError('user must be a string')
         if 'max_tokens' in body and 'max_completion_tokens' in body:
@@ -98,7 +116,7 @@ def parse_request(path, body, model):
     return Request(prompt, limit, chat, stream, options.get('include_usage', False))
 
 
-def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None):
+def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=None):
     """Only this thread touches the two slots. Advance one chunk or token per turn."""
     active = [None] * len(target.slots)
     stopping = False
@@ -128,18 +146,43 @@ def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None):
                         continue
                     active[i] = req
                     try:
-                        req.ids = (encode_chat(tok, req.prompt) if req.chat else
-                                   tok.encode(req.prompt, add_special_tokens=False).ids)
+                        if req.chat:
+                            enabled = runtime_greedy and vision is not None
+                            if not isinstance(req.prompt, ChatPrompt):
+                                req.prepare_chat(enabled)
+                            req.ids, req.first_patch = req.prompt.encode(tok)
+                            if req.first_patch is not None and (not enabled or req.rgb is None):
+                                raise ValueError('image input is disabled')
+                        else:
+                            req.ids = tok.encode(req.prompt, add_special_tokens=False).ids
                         if (not req.ids or len(req.ids) + req.limit - 1 > target.context or
                                 any(t < 0 or t >= target.active_vocab for t in req.ids)):
                             raise ValueError('invalid context length')
                     except (ValueError, TypeError, OverflowError):
-                        req.publish(ValueError('invalid text, conversation or context length'))
+                        req.publish(ValueError('invalid conversation, image or context length'))
                         active[i] = None
                         continue
                     if req.stream:
                         req.decoder = IncrementalDecoder(tok)
-                    if cache is not None and not req.cancelled.is_set():
+                    # Token-only keys cannot identify an image. Bypass both
+                    # prefix restore and every checkpoint, even for text chunks.
+                    if req.first_patch is not None and not req.cancelled.is_set():
+                        try:
+                            features = vision.encode(req.rgb)
+                            if not req.cancelled.is_set():
+                                target.bind_image(slot, req.first_patch, features)
+                            del features
+                        except Exception as exc:
+                            target.reset(slot)
+                            if isinstance(exc, (ValueError, TypeError, OverflowError)):
+                                req.publish(ValueError('invalid image input'))
+                            else:
+                                req.publish(RuntimeError('image backend unavailable'))
+                            active[i] = None
+                            continue
+                        finally:
+                            req.rgb = None
+                    elif cache is not None and not req.cancelled.is_set():
                         req.offset, req.anchor = cache.restore(slot, req.ids)
                 if req.cancelled.is_set():
                     target.reset(slot)
@@ -165,7 +208,8 @@ def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None):
                         remaining = len(req.ids) - req.offset
                         # Keep at most two checkpoints per prompt: its last full
                         # chunk for extensions, plus its exact final state.
-                        if cache is not None and remaining < target.chunk and not req.cancelled.is_set():
+                        if (cache is not None and req.first_patch is None and
+                                remaining < target.chunk and not req.cancelled.is_set()):
                             cache.save(slot, req.ids, req.offset, token)
                         if remaining:
                             continue
@@ -226,6 +270,7 @@ def encode(data):
 def make_handler(pending, ready, worker, api_key=None, cache_stats=None):
     key = validate_key(api_key)
     created = int(time.time())
+    decoders = BoundedSemaphore(2)
 
     class Handler(BaseHTTPRequestHandler):
         # One response per connection. HTTP/1.0 close framing works for SSE too.
@@ -355,8 +400,12 @@ def make_handler(pending, ready, worker, api_key=None, cache_stats=None):
                 raw = self.rfile.read(size)
                 if len(raw) != size:
                     return self.error(400, 'incomplete request')
-                model = ready.result()['model']
+                info = ready.result()
+                model = info['model']
                 req = parse_request(self.path, json.loads(raw.decode('utf-8')), model)
+                del raw
+                if req.chat:
+                    req.prepare_chat(info.get('vision', False) and info.get('runtime_greedy', False), decoders)
                 pending.put_nowait(req)
                 first = self.next_event(req)
                 if self.path == NATIVE:

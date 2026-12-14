@@ -1,10 +1,10 @@
 # MnemeVolta：本机部署、验收与停用
 
-这是非官方实验服务，只在 `127.0.0.1` 提供文本补全和 OpenAI 兼容的文本对话。**首次试跑先按[构建指南](BUILD.md)克隆并编译，再在两个终端分别启动和检查。** 需要开机自启时，先读 [systemd](#systemd) 的目录与账号要求，避免重复构建。
+这是非官方实验服务，只在 `127.0.0.1` 提供文本补全和 OpenAI 兼容的对话，可选[单图输入](#单图输入)。**首次试跑先按[构建指南](BUILD.md)克隆并编译，再在两个终端分别启动和检查。** 需要开机自启时，先读 [systemd](#systemd) 的目录与账号要求，避免重复构建。
 
 ## 启动前检查
 
-- 默认 `optimized` 支持双行解码，跨卡交换区为 64 KiB。升级时必须在独立目录重建，`work/graph/runtime-abi` 应为 `paired-tp2-v2`。不要混用旧图、运行库和脚本，也不要手工补写标记。[构建与回退](BUILD.md#5-在双卡上编图并核验)
+- 默认 `optimized` 支持双行解码，跨卡交换区为 64 KiB。升级时必须在独立目录重建，`work/graph/runtime-abi` 应为 `paired-tp2-v3`。不要混用旧图、运行库和脚本，也不要手工补写标记。[构建与回退](BUILD.md#5-在双卡上编图并核验)
 - 从同一个仓库根目录执行。使用非 root 账号，确保能读取本次构建的模型、图和运行库，能执行 `.venv/bin/python`、访问 NVIDIA 设备及 `/dev/shm`，能创建或写入 `work/inference.lock`。不需要给模型写权限。
 - 预留同机两张空闲 V100，确认剩余显存与主机内存；不要在服务运行时同时跑基准。启动器会检查 `nvidia-smi` 报告的**所有计算进程**，不只检查 `CUDA_VISIBLE_DEVICES` 指定的两张卡。检测到占用就退出，不会停止其他服务。文件锁只约束同一工作区，不能替代 GPU 调度。
 - 不要在运行中替换图、库、分片或截断 PLE 硬链接的任何一端。改变代码、布局或编译选项时使用独立构建，停止旧实例后再切换。
@@ -29,7 +29,7 @@ export QV_API_KEY
 
 预算按**同一服务的快照有效载荷与索引合计**计算，按需分配，不是每槽或每张卡各 16 GiB。它不限制显存、进程 RSS 或整机内存。请给 PLE、推理工作区、临时拷贝和系统留出余量，必要时调低预算。空间不足时优先淘汰最久未使用的条目（LRU）。服务不把缓存写入文件，重启后清空。
 
-缓存保存完整输入预填充后的状态和首个预测 token，不保存整段生成结果。命中按分词后的 token ID 逐个严格比对，不按文本相似度判断：
+缓存仅用于纯文本。**带图请求不读取或写入快照**，避免同一占位序列引用不同图像时串用上下文。文本缓存保存完整输入预填充后的状态和首个预测 token，不保存整段生成结果。命中按分词后的 token ID 逐个严格比对，不按文本相似度判断：
 
 - 输入完全相同可直接复用，即使不足一块或长度不是整块；后续 token 仍需解码。
 - 追加内容时，只复用已保存、逐 token 匹配且按 512 token 对齐的最长前缀。服务最多为一次输入保存两个快照：最后一个完整块结束时的状态，以及整段输入结束时的状态。例如 513 token 输入可留下 512 和 513 两个快照；更长的请求只能复用其中的 512 个位置。并非每隔 512 个位置就保存一份。聊天请求按套用模板后的序列比较，每轮仍须发送完整历史。
@@ -100,12 +100,25 @@ python3 deploy/check.py --smoke
 
 POST 发送 UTF-8 JSON 对象，带 `Content-Length`，不支持分块上传；请求体上限 16 MiB。`max_tokens` 默认 128，须为 1–4096 的整数；仅 Chat 可用 `max_completion_tokens` 替代，两者不能并传。分词后必须满足 `prompt_tokens + 输出上限 - 1 <= 524288`（Chat 包括模板和历史）。两个槽共享一个模型实例；**512K 是每槽容量，不是单次输出上限**。
 
-两个 `/v1/` 生成接口仅兼容 OpenAI 的文本子集：
+两个 `/v1/` 生成接口支持以下 OpenAI 兼容子集：
 
-- `model` 必须是 `Qwen4-35B-A3B`。Chat 每次发送完整多轮历史，角色仅 `system`、`user`、`assistant`；`content` 为字符串或非空文本片段数组，如 `[{"type":"text","text":"你好"}]`。不要手拼模板或在内容中嵌入保留控制标记。`reasoning_effort` 仅 Chat 可用，省略或为 `"off"`。
-- 只做贪心解码。以下字段可省略，若传入则必须是 `n=1`、`temperature=0`、`top_p=1`、`frequency_penalty=0`、`presence_penalty=0`。顶层 `user` 可为字符串，但不用于会话或鉴权。不要传 `tools`、`logprobs`、`stop` 等不支持的参数（即使为 `null`）；无图片、音频或 Responses API。
+- `model` 必须是 `Qwen4-35B-A3B`。Chat 每次发送完整多轮历史，角色仅 `system`、`user`、`assistant`；`content` 为字符串或非空片段数组，如 `[{"type":"text","text":"你好"}]`。开启视觉后 `user` 可传单个 `image_url` 片段。不要手拼模板或在内容中嵌入保留控制标记。`reasoning_effort` 仅 Chat 可用，省略或为 `"off"`。
+- 只做贪心解码。以下字段可省略，若传入则必须是 `n=1`、`temperature=0`、`top_p=1`、`frequency_penalty=0`、`presence_penalty=0`。顶层 `user` 可为字符串，但不用于会话或鉴权。不要传 `tools`、`logprobs`、`stop` 等不支持的参数（即使为 `null`）；无视频、音频或 Responses API。
 - 默认整包返回，含 `usage`。`stream:true` 开启 SSE，Chat 按序拼接 `choices[0].delta.content`（首块可能只有角色），文本补全拼接 `choices[0].text`。`finish_reason` 为 `stop`（EOS）或 `length`（达到上限）。仅流式可传 `stream_options:{"include_usage":true}`，在 `data: [DONE]` 前追加一个 `choices:[]` 的用量块。用量按 token 而非块计，包含预填充产生的首个 token 及实际生成的 EOS。
 - 400 表示请求无效，401 表示鉴权失败，404 表示路径或模型不匹配，429 表示队列已满，503 表示后端未就绪或不可用。长输入要为预填充留足超时；流开始后 HTTP 状态已发送，若出现 `error` 事件或未收到 `[DONE]` 就断开，不要把结果当成完整回答。不再需要时主动关闭流。
+
+### 单图输入
+
+先按[构建指南](BUILD.md#可选的-f16-视觉权重)准备 F16 投影器。前台启动时用 `QV_VISION=1 bash deploy/serve.sh`；使用 systemd 时将 `QV_VISION=1` 加入服务环境文件并在维护窗口重启。默认值 `0` 只启用文本。显式启用后缺少库、权重不匹配或预热失败会阻止就绪，不会静默退回文本模式。`/health` 的 `vision` 应为 `true`，`image_input` 报告精度、边长、视觉位置数和 GPU 0 显式工作区大小。
+
+```bash
+# 在客户端终端执行。发送内存生成的 PNG，不上传本地数据。
+python3 deploy/check.py --wait 840 --smoke --image
+```
+
+- 仅 `POST /v1/chat/completions` 接收图片。将 `{"type":"image_url","image_url":{"url":"data:image/png;base64,…"}}` 放在 `user.content` 数组中，文字用 `type=text`。片段按顺序编码。允许 `detail` 省略或为 `auto`。完整请求（含历史）限一张静态图；多轮追问仍须带上该图。见[客户端示例](../README.md#单图对话)。
+- 只接受 `data:image/png;base64,` 或 `data:image/jpeg;base64,` 加标准、无换行 Base64。服务不拉取 URL，不接受路径。文件解码后最多 8 MiB、单边最多 8,192 像素、总像素最多 16,777,216。JSON 请求体限制仍为 16 MiB。格式不符、多图、禁用时传图返回 400；同时解码文件的 HTTP 线程达到两个或推理队列已满时返回 429。
+- 按 EXIF 方向校正，等比缩放、居中补白到 512 × 512；透明区域使用白底。每张图计入 256 个视觉位置，另计两枚边界标记、文字和聊天模板。`stream:true`、`stream_options`、贪心解码及用量规则同文本。图片每次重新编码，处理过程中可能延迟另一槽的下一步。不要把 512K 容量理解为图片分辨率或实测输入深度。
 
 ### curl
 

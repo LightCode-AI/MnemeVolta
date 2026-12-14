@@ -21,7 +21,7 @@ def run_engine(args, pending, ready):
     from v100_distributed_ple_runtime import RawProcessSession
     from v100_qwen4_long import LongTarget
 
-    target = None
+    target = vision = None
     session = RawProcessSession(2, entrypoint="mlc_llm.cli.worker")
     try:
         session.init_ccl("nccl", 0, 1)
@@ -48,12 +48,32 @@ def run_engine(args, pending, ready):
         # benchmark. Otherwise the first decode can consume slot 1's budget.
         if args.runtime_greedy:
             target.prepare_decode()
+            if args.vision is not None:
+                from mneme_image import check_pillow
+                from mneme_vision import Vision
+                check_pillow()
+                markers = ('<|vision_start|>', '<|vision_end|>', '<|image_pad|>')
+                if [tok.token_to_id(s) for s in markers] != [248053, 248054, 248056]:
+                    raise RuntimeError('incompatible Qwen4 image tokens')
+                vision = Vision(args.vision, Path(os.environ['MLC_LIBRARY_PATH']) / 'libmneme_vision.so')
+                # Exercise the encoder and BOTH slots before publishing readiness.
+                grid = vision.encode(bytes(512 * 512 * 3))
             anchors = []
             for slot in target.slots:
                 # Prime the graph and optional byte-preserving weight caches
                 # before readiness, never from a user's prompt.
-                anchor = target.greedy(slot, [1] * (args.chunk if args.fast_512k else 32), "prefill")
+                ids = [1] * (args.chunk if args.fast_512k else 32)
+                if vision is not None:
+                    ids[:258] = [248053] + [248056] * 256 + [248054]
+                    target.bind_image(slot, 1, grid)
+                anchor = target.greedy(slot, ids, "prefill")
+                if vision is not None:
+                    written = target.call('mlc.qwen4_long_cache.written')(target.cache, slot.index)
+                    if [int(written.debug_get_from_remote(r)) for r in (0, 1)] != [256, 256]:
+                        raise RuntimeError('incomplete image insertion')
                 anchors.append(target.greedy(slot, [anchor], 'decode'))
+            if vision is not None:
+                del grid
             if target.optimized:
                 target.greedy_pair(anchors)
             for slot in target.slots:
@@ -69,6 +89,10 @@ def run_engine(args, pending, ready):
             if sizes != [[1813176320, 1813176320]] * 2:
                 raise RuntimeError(f"unexpected dual Seal4 allocation: {sizes}")
             details = {"slot_bytes_by_rank": sizes, "profile": os.environ["MLC_NATIVE_SERVICE_PROFILE"]}
+            details['vision'] = vision is not None
+            if vision is not None:
+                details['image_input'] = {'precision': 'F16', 'side': 512, 'tokens': 256,
+                                          'max_images': 1, 'arena_bytes': vision.arena_bytes}
             details['kernels'] = 'optimized' if target.optimized else 'baseline'
             details['q8_plane_bytes_per_rank'] = target.plane_bytes
             if details["profile"] == "ram64-512k":
@@ -103,7 +127,8 @@ def run_engine(args, pending, ready):
                           "scheduler": "paired decode / chunk prefill" if target.optimized else "round-robin slot interleave", "draft": False})
 
         try:
-            schedule(target, tok, eos, pending, args.runtime_greedy, cache=cache if cache.budget else None)
+            schedule(target, tok, eos, pending, args.runtime_greedy,
+                     cache=cache if cache.budget else None, vision=vision)
             cache.clear()
         finally:
             cache.backend = None
@@ -125,13 +150,18 @@ def run_engine(args, pending, ready):
             ready.set_exception(exc)
         raise
     finally:
-        session.shutdown()
+        try:
+            if vision is not None:
+                vision.close()
+        finally:
+            session.shutdown()
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", required=True, type=Path)
     p.add_argument("--lib", required=True, type=Path)
+    p.add_argument("--vision", type=Path, help="enable single-image Chat using the pinned F16 projector")
     p.add_argument("--port", type=int, default=8092)
     p.add_argument("--chunk", type=int)
     graph = p.add_mutually_exclusive_group()
@@ -147,6 +177,8 @@ def main():
     except ValueError as exc:
         p.error(str(exc))
     args.runtime_greedy = args.fast_8k or args.fast_512k
+    if args.vision is not None and not args.fast_512k:
+        p.error('--vision requires --fast-512k')
     if not args.fast_512k:
         args.cache_bytes = 0
     args.capacity = 8320 if args.fast_8k else 524288

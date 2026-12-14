@@ -4,7 +4,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/env.sh"
 cd "$QV_ROOT"
 [[ $# == 0 ]] || { echo '用法：bash build/graph.sh' >&2; exit 2; }
 [[ ! -e work/graph && ! -L work/graph ]] || { echo '拒绝覆盖 work/graph' >&2; exit 2; }
-libs=(work/tvm-build/libtvm{,_runtime}.so work/mlc-build/libmlc_llm{,_module}.so)
+libs=(work/tvm-build/libtvm{,_runtime}.so work/mlc-build/libmlc_llm{,_module}.so work/mlc-build/libmneme_vision.so)
 metadata=(work/model/{mlc-chat-config.json,mlc-disk-tables.json,tokenizer.json,gguf-native-layout.json}
           work/model/shard-{0,1}/tensor-cache.json)
 for file in "$QV_PYTHON" "$CUDA_HOME/bin/nvcc" "${libs[@]}" "${metadata[@]}"; do
@@ -31,6 +31,12 @@ export QWEN4_NATIVE_ROUTED_SWIGLU=1 QWEN4_MHC_FUSED_SILU=1 QWEN4_MHC_FUSED_UP=1
 export QWEN4_SM70_GDN_SERIAL_PIPE=1 QWEN4_SM70_QKV_NORM=1 QWEN4_SM70_GDN_V_TILE=16
 export QWEN4_CAPTURE_FUSED=1 QWEN4_SM70_GDN_STEP=1
 opt='flashinfer=0;cublas_gemm=0;faster_transformer=0;cudagraph=1;cutlass=0;ipc_allreduce_strategy=NONE'
+device=cuda:1
+case ${QV_OFFLINE_SM70-0} in
+1)
+    export CUDA_VISIBLE_DEVICES=''
+    device='{"kind":"cuda","arch":"sm_70","thread_warp_size":32,"max_num_threads":1024,"max_threads_per_block":1024,"max_shared_memory_per_block":49152}' ;;
+0)
 "$QV_PYTHON" - <<'PY'
 import tvm
 for i in range(2):
@@ -39,10 +45,13 @@ for i in range(2):
         raise SystemExit(f'cuda:{i} 不可用或不是 SM70，请检查 CUDA_VISIBLE_DEVICES')
     print(i, card.device_name, card.compute_version)
 PY
+    ;;
+*) echo 'QV_OFFLINE_SM70 must be 0 or 1' >&2; exit 2 ;;
+esac
 stage=$(mktemp -d "$QV_WORK/.graph-XXXXXXXX")
 echo "编译日志：$stage/compile.log"
 cp "$QV_MODEL/mlc-chat-config.json" "$stage/"
-"$QV_PYTHON" -m mlc_llm compile "$stage/mlc-chat-config.json" --device cuda:1 --opt "$opt" \
+"$QV_PYTHON" -m mlc_llm compile "$stage/mlc-chat-config.json" --device "$device" --opt "$opt" \
     --output "$stage/${QV_GRAPH##*/}" 2>&1 | tee "$stage/compile.log"
 test -s "$stage/${QV_GRAPH##*/}"
 "$QV_PYTHON" - "$stage/${QV_GRAPH##*/}" "${QV_KERNELS-optimized}" <<'PY'
@@ -57,7 +66,7 @@ for symbol in (b'mlc.gguf_native.capture.tp2_write', b'mlc.gguf_native.capture.g
         raise SystemExit(f'Unexpected graph dispatch for {symbol!r}')
 PY
 printf '%s\n' "${QV_KERNELS-optimized}" > "$stage/kernels"
-printf '%s\n' 'paired-tp2-v2' > "$stage/runtime-abi"
+printf '%s\n' 'paired-tp2-v3' > "$stage/runtime-abi"
 mv -nT -- "$stage" work/graph
 [[ ! -d $stage ]] || { echo '目标目录已存在，未发布' >&2; exit 2; }
 sha256sum work/graph/qwen4-v100-native.so work/graph/kernels work/graph/runtime-abi "${libs[@]}" "${metadata[@]}" > work/graph/BUILD.sha256

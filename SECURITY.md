@@ -35,6 +35,10 @@
 - The public installer never stops other workloads. Reserve both GPUs first.
   Rollback disables only the unmodified sample unit. Do not run installation
   scripts from an untrusted location or run the inference process as root.
+- Optional image chat accepts only inline base64 PNG/JPEG data. Never add a
+  remote fetcher or filesystem reader to handle `image_url`. Keep Pillow and
+  its codecs patched. Images are decoded in memory and bypass the text prefix
+  cache, but process memory can still contain image data after the request.
 - The shared PLE mapping requires an immutable local file. Do not truncate,
   modify, or replace a checkpoint while the service is running.
 - The service requests a 512K context window on each of two slots. A normal
