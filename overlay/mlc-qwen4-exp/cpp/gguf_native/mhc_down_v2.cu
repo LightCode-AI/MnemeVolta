@@ -4,6 +4,8 @@
 #ifndef MLC_LLM_GGUF_NATIVE_MHC_DOWN_V2_CU_
 #define MLC_LLM_GGUF_NATIVE_MHC_DOWN_V2_CU_
 #include "mhc_down_v2.h"
+#include <cstdlib>
+#include <cstring>
 
 namespace mlc::llm::gguf_native {
 namespace mhc_v2 {
@@ -165,11 +167,128 @@ __global__ void Relay(const __half* __restrict__ x, const uint8_t* __restrict__ 
   }
 }
 
-}  // namespace mhc_v2
+// Boost experiments: 32 Q8_0 groups per tile, 8 tiles per row. A producer
+// fetches two consecutive columns per group; even the last group needs only
+// a 2-byte-aligned row. Hold multiple future tiles in registers, not shared
+// memory. This does not require weight reformatting, workspace or cp.async.
+struct Packet {
+  __half2 xy;
+  __half d;
+  int16_t q;
+};
 
-cudaError_t mhc_down_v2(const __half* x, const uint8_t* packed, const int32_t* rows,
-                        const int32_t* columns, int n, __half* act, __half* raw_inject,
-                        cudaStream_t stream, int variant) {
+template <int Producers, bool Dual>
+struct Batch {
+  static constexpr int kCount = 16 / Producers;
+  static_assert(16 % Producers == 0 && kCount % 2 == 0);
+  Packet p[kCount];
+
+  __device__ __forceinline__ void Fetch(const uint8_t* row, const __half2* x, int base) {
+    const unsigned t = threadIdx.x;
+    #pragma unroll
+    for (int j = 0; j < kCount; ++j) {
+      // Pair adjacent groups for Dual; ordinary group-major for the rest.
+      const unsigned g = base + (Dual ? (j / 2) * (4 * Producers) + (t >> 4) * 2 + (j & 1)
+                                      : j * (2 * Producers) + (t >> 4));
+      const auto* b = row + g * 34;
+      p[j].d = *reinterpret_cast<const __half*>(b);
+      p[j].q = reinterpret_cast<const int16_t*>(b + 2)[t & 15];
+      p[j].xy = x[g * 16 + (t & 15)];
+    }
+  }
+
+  __device__ __forceinline__ float4 Decode(int j) const {
+    const float d = __half2float(p[j].d);
+    const float2 a = __half22float2(p[j].xy);
+    return make_float4(d * int8_t(p[j].q), a.x, d * (p[j].q >> 8), a.y);
+  }
+
+  __device__ __forceinline__ void Publish(Tile<32, false>& tile) const {
+    const unsigned t = threadIdx.x;
+    if constexpr (Dual) {
+      // One LDS.128 for two successive FFMAs. Permute *addresses*, never
+      // lanes in the reduction tree. Within each 8-lane STS/LDS transaction
+      // the float4 indices have distinct low 3 bits in both directions.
+      #pragma unroll
+      for (int j = 0; j < kCount; j += 2) {
+        const float4 a = Decode(j), b = Decode(j + 1);
+        const unsigned i = j * Producers * 32 + (t >> 4) * 32 + (t & 8) * 2 + (t & 7);
+        tile.pairs[i] = make_float4(a.x, a.y, b.x, b.y);
+        tile.pairs[i ^ 12] = make_float4(a.z, a.w, b.z, b.w);
+      }
+    } else {
+      #pragma unroll
+      for (int j = 0; j < kCount; ++j) tile.pairs[j * Producers * 32 + t] = Decode(j);
+    }
+  }
+};
+
+template <bool Dual>
+__device__ __forceinline__ float ReadTile(const Tile<32, false>& tile, unsigned lane, float sum) {
+  if constexpr (Dual) {
+    const unsigned col = ((lane & 16) | ((lane >> 1) & 7)) ^ ((lane & 1) * 12);
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      const float4 a = tile.pairs[j * 32 + col];
+      sum = __fmaf_rn(a.x, a.y, sum);
+      sum = __fmaf_rn(a.z, a.w, sum);
+    }
+    return sum;
+  } else {
+    return Consume(tile, lane, sum);
+  }
+}
+
+// Lookahead=0 is a control without register prefetch. Unrolling the
+// eight steps makes the register queue statically addressable. The queue
+// drains before the last tile; no speculative reads past the packed row.
+template <int Producers, int Lookahead, bool Dual>
+__global__ void Prefetch(const __half* __restrict__ x, const uint8_t* __restrict__ packed,
+                         const int2* __restrict__ rows, __half* act, __half* inject) {
+  static_assert(Lookahead >= 0 && Lookahead < 8);
+  __shared__ Tile<32, false> tiles[2];
+  const int2 d = rows[blockIdx.x];
+  const auto* row = packed + (d.x >= 0 ? d.x : 0);
+  if (d.x < 0 || d.y != kQ8_0 || (reinterpret_cast<uintptr_t>(row) & 1)) {
+    if (threadIdx.x < 32) ColdRow(x, packed, d, act, inject);
+    return;
+  }
+  const bool loader = threadIdx.x < 32 * Producers;
+  const unsigned lane = threadIdx.x & 31;
+  const auto* pairs = reinterpret_cast<const __half2*>(x);
+  Batch<Producers, Dual> queue[8];
+  if (loader) {
+    #pragma unroll
+    for (int i = 0; i < Lookahead; ++i) queue[i].Fetch(row, pairs, 32 * i);
+  }
+  float sum = 0.f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    if (loader) {
+      if (i + Lookahead < 8) queue[i + Lookahead].Fetch(row, pairs, 32 * (i + Lookahead));
+      queue[i].Publish(tiles[i & 1]);
+    } else if (i) {
+      sum = ReadTile<Dual>(tiles[(i - 1) & 1], lane, sum);
+    }
+    __syncthreads();
+  }
+  if (!loader) Finish(ReadTile<Dual>(tiles[1], lane, sum), lane, act, inject);
+}
+
+constexpr int kBoostCount = 10;
+static int BoostChoice() {
+  static const int choice = [] {
+    const char* s = std::getenv("MV_BOOST_MHC");
+    if (s && s[0] >= '1' && s[0] <= '9' && !s[1]) return s[0] - '0';
+    if (s && !std::strcmp(s, "10")) return 10;
+    return 0;
+  }();
+  return choice;
+}
+
+static cudaError_t Dispatch(const __half* x, const uint8_t* packed, const int32_t* rows,
+                            const int32_t* columns, int n, __half* act, __half* raw_inject,
+                            cudaStream_t stream, int variant, int boost) {
   if (!x || !packed || !rows || !act || (n != 256 && n != 260) ||
       (n == 260 && !raw_inject) || variant < 1 || variant > kMhcDownV2Variants) {
     return cudaErrorInvalidValue;
@@ -181,24 +300,48 @@ cudaError_t mhc_down_v2(const __half* x, const uint8_t* packed, const int32_t* r
     staged_mhc<128, 8><<<n, 256, 0, stream>>>(x, packed, rows, 8192, act, raw_inject, nullptr);
   } else {
     const auto* desc = reinterpret_cast<const int2*>(rows);
-    using namespace mhc_v2;
     #define MHC_PIPE(G, P, C) Pipeline<G, P, C><<<n, 32*((P)+1), 0, stream>>>(x, packed, desc, act, raw_inject)
     #define MHC_RELAY(W) Relay<W><<<n, 32*(W), 0, stream>>>(x, packed, desc, act, raw_inject)
+    #define MHC_PREF(P, A, D) Prefetch<P, A, D><<<n, 32*((P)+1), 0, stream>>>(x, packed, desc, act, raw_inject)
     switch (variant) {
       case 1: MHC_PIPE(64, 4, true); break;
       case 2: MHC_PIPE(64, 8, true); break;
       case 3: MHC_PIPE(64, 4, false); break;
       case 4: MHC_PIPE(64, 8, false); break;
       case 5: MHC_PIPE(32, 4, false); break;
-      case 6: MHC_PIPE(32, 8, false); break;
+      case 6:
+        switch (boost) {
+          case 1: MHC_PREF(8, 0, false); break;
+          case 2: MHC_PREF(8, 1, false); break;
+          case 3: MHC_PREF(8, 3, false); break;
+          case 4: MHC_PREF(8, 7, false); break;
+          case 5: MHC_PREF(4, 1, false); break;
+          case 6: MHC_PREF(4, 3, false); break;
+          case 7: MHC_PREF(8, 0, true); break;
+          case 8: MHC_PREF(8, 1, true); break;
+          case 9: MHC_PREF(8, 3, true); break;
+          case 10: MHC_PREF(4, 2, true); break;
+          default: MHC_PIPE(32, 8, false); break;
+        }
+        break;
       case 7: MHC_RELAY(8); break;
       case 8: MHC_RELAY(16); break;
       case 9: MHC_RELAY(4); break;
     }
+    #undef MHC_PREF
     #undef MHC_RELAY
     #undef MHC_PIPE
   }
   return cudaGetLastError();
+}
+
+}  // namespace mhc_v2
+
+cudaError_t mhc_down_v2(const __half* x, const uint8_t* packed, const int32_t* rows,
+                        const int32_t* columns, int n, __half* act, __half* raw_inject,
+                        cudaStream_t stream, int variant) {
+  return mhc_v2::Dispatch(x, packed, rows, columns, n, act, raw_inject, stream, variant,
+                          variant == 6 ? mhc_v2::BoostChoice() : 0);
 }
 
 }  // namespace mlc::llm::gguf_native

@@ -645,6 +645,8 @@ def create_causal_conv1d_func_inplace(
     """
     ks_m1 = kernel_size - 1
     n_blocks = (conv_dim + threads - 1) // threads
+    if ks_m1 > 8:
+        raise ValueError("only kernels with history up to eight positions are supported")
 
     @T.prim_func
     def conv1d_inplace(
@@ -669,66 +671,71 @@ def create_causal_conv1d_func_inplace(
 
         for b_idx in T.thread_binding(batch_size, thread="blockIdx.y"):
             for d_outer in T.thread_binding(n_blocks, thread="blockIdx.x"):
-                for d_inner in T.thread_binding(threads, thread="threadIdx.x"):
-                    with T.sblock("conv1d_thread"):
-                        acc = T.sblock_alloc_buffer((1,), dtype, scope="local")
-                        staged = T.sblock_alloc_buffer((ks_m1,), dtype, scope="local")
+                for tile in T.thread_binding((seq_len + 7) // 8, thread="blockIdx.z"):
+                    for d_inner in T.thread_binding(threads, thread="threadIdx.x"):
+                        with T.sblock("conv1d_thread"):
+                            acc = T.sblock_alloc_buffer((1,), dtype, scope="local")
+                            staged = T.sblock_alloc_buffer((ks_m1,), dtype, scope="local")
 
-                        d_idx: T.int64 = T.cast(d_outer, "int64") * T.int64(
-                            threads
-                        ) + T.cast(d_inner, "int64")
-                        if d_idx < T.int64(conv_dim):
-                            seq_id: T.int64 = T.cast(seq_slot_buf[b_idx], "int64")
-                            hist_in: T.int64 = T.cast(hist_slot_buf[b_idx], "int64")
-                            # Ring advance — must match create_set_func. See docstring.
-                            hist_out: T.int64 = (hist_in + T.int64(1)) % max_history
+                            d_idx: T.int64 = T.cast(d_outer, "int64") * T.int64(
+                                threads
+                            ) + T.cast(d_inner, "int64")
+                            if d_idx < T.int64(conv_dim):
+                                seq_id: T.int64 = T.cast(seq_slot_buf[b_idx], "int64")
+                                hist_in: T.int64 = T.cast(hist_slot_buf[b_idx], "int64")
+                                # Ring advance — must match create_set_func. See docstring.
+                                hist_out: T.int64 = (hist_in + T.int64(1)) % max_history
 
-                            # --- 1. conv outputs (reads only) ---------------------
-                            # out[si] = sum_kk cat[si + kk] * w[kk], where cat is the
-                            # concatenation [old_state ++ qkv] of length ks-1 + seq_len.
-                            for si in range(seq_len):
-                                acc[0] = T.cast(0, dtype)
-                                for kk in range(kernel_size):
-                                    acc[0] = acc[0] + T.if_then_else(
-                                        si + kk < T.int64(ks_m1),
-                                        storage_buf[
-                                            seq_id,
-                                            hist_in,
-                                            T.min(si + kk, T.int64(ks_m1 - 1)),
-                                            d_idx,
-                                        ],
-                                        qkv_buf[
-                                            b_idx,
-                                            T.max(si + kk - T.int64(ks_m1), T.int64(0)),
-                                            d_idx,
-                                        ],
-                                    ) * weight_buf[d_idx, 0, kk]
-                                out_buf[b_idx, si, d_idx] = acc[0]
+                                # --- 1. conv outputs (reads only) ---------------------
+                                # out[si] = sum_kk cat[si + kk] * w[kk], where cat is the
+                                # concatenation [old_state ++ qkv] of length ks-1 + seq_len.
+                                for si in range(T.cast(tile, "int64") * 8,
+                                                T.min(seq_len, (T.cast(tile, "int64") + 1) * 8)):
+                                    acc[0] = T.cast(0, dtype)
+                                    for kk in range(kernel_size):
+                                        acc[0] = acc[0] + T.if_then_else(
+                                            si + kk < T.int64(ks_m1),
+                                            storage_buf[
+                                                seq_id,
+                                                hist_in,
+                                                T.min(si + kk, T.int64(ks_m1 - 1)),
+                                                d_idx,
+                                            ],
+                                            qkv_buf[
+                                                b_idx,
+                                                T.max(si + kk - T.int64(ks_m1), T.int64(0)),
+                                                d_idx,
+                                            ],
+                                        ) * weight_buf[d_idx, 0, kk]
+                                    out_buf[b_idx, si, d_idx] = acc[0]
 
-                            # --- 2. stage the new state (reads only) --------------
-                            # The new state is the last ks-1 entries of cat, i.e.
-                            # cat[seq_len + j]. Staged in registers so that step 3's
-                            # writes cannot clobber a value step 2 still needs when
-                            # hist_out == hist_in (max_history == 1).
-                            for j in range(ks_m1):
-                                staged[j] = T.if_then_else(
-                                    seq_len + j < T.int64(ks_m1),
-                                    storage_buf[
-                                        seq_id,
-                                        hist_in,
-                                        T.min(seq_len + j, T.int64(ks_m1 - 1)),
-                                        d_idx,
-                                    ],
-                                    qkv_buf[
-                                        b_idx,
-                                        T.max(seq_len + j - T.int64(ks_m1), T.int64(0)),
-                                        d_idx,
-                                    ],
-                                )
+                                # Tile 0 owns all reads of old state (kernel size <= 9)
+                                # as well as its update. Other tiles only read immutable qkv.
+                                if tile == 0:
+                                    # --- 2. stage the new state (reads only) --------------
+                                    # The new state is the last ks-1 entries of cat, i.e.
+                                    # cat[seq_len + j]. Staged in registers so that step 3's
+                                    # writes cannot clobber a value step 2 still needs when
+                                    # hist_out == hist_in (max_history == 1).
+                                    for j in range(ks_m1):
+                                        staged[j] = T.if_then_else(
+                                            seq_len + j < T.int64(ks_m1),
+                                            storage_buf[
+                                                seq_id,
+                                                hist_in,
+                                                T.min(seq_len + j, T.int64(ks_m1 - 1)),
+                                                d_idx,
+                                            ],
+                                            qkv_buf[
+                                                b_idx,
+                                                T.max(seq_len + j - T.int64(ks_m1), T.int64(0)),
+                                                d_idx,
+                                            ],
+                                        )
 
-                            # --- 3. flush (writes only) ---------------------------
-                            for j in range(ks_m1):
-                                storage_buf[seq_id, hist_out, j, d_idx] = staged[j]
+                                    # --- 3. flush (writes only) ---------------------------
+                                    for j in range(ks_m1):
+                                        storage_buf[seq_id, hist_out, j, d_idx] = staged[j]
 
     return conv1d_inplace
 

@@ -58,7 +58,7 @@ def validate_private_content(data: dict) -> None:
 
     allowed = {
         "schema_version", "measurement_scope", "legacy_deployment", "runs", "http_check", "quality_evaluation",
-        "paired_decode",
+        "paired_decode", "volta_boost",
     }
     exact_keys(data, allowed, "root")
     require(data["schema_version"] == 2, "expected results schema 2")
@@ -232,6 +232,47 @@ def validate_paired(data: dict) -> None:
             "paired HTTP exchange count mismatch")
 
 
+def validate_volta_boost(data: dict) -> None:
+    run = data["volta_boost"]
+    fixed = {
+        "same_machine": True, "candidate_build": "isolated_sm70_graph_incremental_link",
+        "long_build": "final", "slots": 2, "capacity_per_slot_tokens": 524288,
+        "slots_fully_allocated_before_timing": True, "vision_encoder_loaded": "F16",
+        "timing_scope": "text_only_engine", "throughput_scope": "aggregate_active_streams",
+        "dual_prefill": "interleaved", "prefill_chunk_tokens": 512, "decode_steps_per_stream": 128,
+        "prefix_reuse": False, "draft_model": False, "full_depth_tested": False,
+        "reference": "fixed_greedy_chains",
+    }
+    exact_keys(run, set(fixed) | {"matched_chains", "matched_predictions", "cases"}, "volta_boost")
+    for key, value in fixed.items():
+        require(type(run[key]) is type(value) and run[key] == value, f"volta_boost: unexpected {key}")
+
+    expected = {(name, schedule) for name in ("baseline", "final", "long") for schedule in ("single", "paired")}
+    chains = 0
+    for case in run["cases"]:
+        exact_keys(case, {"run", "input_per_stream", "schedule", "trials", "matched_chains",
+                          "prefill_s", "decode_s", "median_prefill_tok_s", "median_decode_tok_s"}, "volta_boost case")
+        key = (case["run"], case["schedule"])
+        require(key in expected, "unexpected or duplicate volta_boost case")
+        expected.remove(key)
+        depth, trials = (32768, 1) if case["run"] == "long" else (8192, 3)
+        streams = 1 if case["schedule"] == "single" else 2
+        require(case["input_per_stream"] == depth and type(case["trials"]) is int and case["trials"] == trials,
+                f"{key}: unexpected depth or trial count")
+        require(type(case["matched_chains"]) is int and case["matched_chains"] == trials * streams,
+                f"{key}: chain count mismatch")
+        chains += trials * streams
+        for phase, count in (("prefill", depth), ("decode", run["decode_steps_per_stream"])):
+            elapsed = case[phase + "_s"]
+            require(isinstance(elapsed, list) and len(elapsed) == trials and
+                    all(0 < finite_number(s, phase) < 1000 for s in elapsed), f"{key}: invalid {phase} times")
+            measured = statistics.median(streams * count / s for s in elapsed)
+            require(round(measured, 2) == case[f"median_{phase}_tok_s"], f"{key}: stale {phase} median")
+    require(not expected, "missing volta_boost case")
+    require(run["matched_chains"] == chains and run["matched_predictions"] == chains * (1 + run["decode_steps_per_stream"]),
+            "volta_boost: expected one prefill prediction and 128 decode steps per chain")
+
+
 def main() -> int:
     try:
         data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
@@ -241,6 +282,7 @@ def main() -> int:
         validate_runs(data["runs"])
         validate_http(data)
         validate_paired(data)
+        validate_volta_boost(data)
         quality = data["quality_evaluation"]
         require(set(quality) == {"new_64_gib_profile_build_evaluated", "note"}, "quality-evaluation fields mismatch")
         require(quality["new_64_gib_profile_build_evaluated"] is False, "do not imply a new-build quality evaluation")
@@ -270,7 +312,7 @@ def main() -> int:
     except (OSError, json.JSONDecodeError, KeyError, TypeError, ValidationError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
-    print("PASS: sanitized historical data, paired wall times, throughput, chain counts and HTTP evidence validated")
+    print("PASS: sanitized historical data, paired and volta_boost timing, throughput, chain counts and HTTP evidence validated")
     return 0
 
 

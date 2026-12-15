@@ -111,7 +111,7 @@ sha256sum -c work/graph/BUILD.sha256
 
 在独立构建目录可改用 `QV_OFFLINE_SM70=1 bash build/graph.sh`，指定 SM70 目标并隐藏编图进程可见的 GPU。此时跳过双卡探测，部署前仍须在目标机确认两张空闲 V100 和足够显存。
 
-**升级必须重建**：模型分片格式与 64 KiB 交换区不变，但运行库新增每槽图像绑定和 M-RoPE。新图目录同时包含 `qwen4-v100-native.so`、`kernels`、`runtime-abi` 和 `compile.log`。`runtime-abi` 应为 `paired-tp2-v3`；不要给旧图手工补写标记。请在独立目录重新准备 overlay、编译运行库和图，配套使用本版服务脚本。
+**升级必须重建**：模型分片格式与 64 KiB 交换区保持不变。优化图新增并行路由与专家下投影，服务通过新的单步入口取回 token。请在独立目录重新准备 overlay、编译运行库和图，配套使用本版服务脚本。新图目录包含 `qwen4-v100-native.so`、`kernels`、`runtime-abi` 和 `compile.log`。`runtime-abi` 由脚本生成，值为 `paired-tp2-boost1`，请勿手工修改。
 
 **回退构建**：如需逐槽轮转或 DFlash2 目标函数，在另一份独立工作区把上面的编图命令换成 `QV_KERNELS=baseline bash build/graph.sh`。默认优化图不导出草稿验证及中间层采集函数。两种构建都使用本版运行库、相同的原生 GGUF 打包布局、上下文缓存和 HTTP 接口。部署与基准脚本从 `work/graph/kernels` 读取模式；启动时指定不同的 `QV_KERNELS` 会报错。
 

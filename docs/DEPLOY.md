@@ -4,7 +4,7 @@
 
 ## 启动前检查
 
-- 默认 `optimized` 支持双行解码，跨卡交换区为 64 KiB。升级时必须在独立目录重建，`work/graph/runtime-abi` 应为 `paired-tp2-v3`。不要混用旧图、运行库和脚本，也不要手工补写标记。[构建与回退](BUILD.md#5-在双卡上编图并核验)
+- 默认 `optimized` 支持双行解码，跨卡交换区为 64 KiB。升级时必须在独立目录重建，`work/graph/runtime-abi` 应为 `paired-tp2-boost1`。不要混用旧图、运行库和脚本，也不要手工补写标记。[构建与回退](BUILD.md#5-在双卡上编图并核验)
 - 从同一个仓库根目录执行。使用非 root 账号，确保能读取本次构建的模型、图和运行库，能执行 `.venv/bin/python`、访问 NVIDIA 设备及 `/dev/shm`，能创建或写入 `work/inference.lock`。不需要给模型写权限。
 - 预留同机两张空闲 V100，确认剩余显存与主机内存；不要在服务运行时同时跑基准。启动器会检查 `nvidia-smi` 报告的**所有计算进程**，不只检查 `CUDA_VISIBLE_DEVICES` 指定的两张卡。检测到占用就退出，不会停止其他服务。文件锁只约束同一工作区，不能替代 GPU 调度。
 - 不要在运行中替换图、库、分片或截断 PLE 硬链接的任何一端。改变代码、布局或编译选项时使用独立构建，停止旧实例后再切换。
@@ -82,6 +82,8 @@ python3 deploy/check.py --smoke
 ### 核对优化内核
 
 `GET /health` 应显示 `kernels=optimized` 和 `scheduler=paired decode / chunk prefill`。服务按槽轮流预填充，只有两个请求都已取得首个预测并需要继续生成时才合批解码。一方结束或取消后，另一方直接走单流路径。`baseline` 显示 `scheduler=round-robin slot interleave`，不使用双行解码。
+
+默认配置的 NCCL 使用 Simple 协议和 6 个通道，回退配置使用 LL 协议和 4 个通道。图文模式下两张 16 GB 卡的余量很小，请独占双卡。[性能与显存记录](PERFORMANCE.md#双槽-512k-引擎性能)
 
 `optimized` 先分配两槽，再借用尚未填充的 Q8 工作区重排显卡上的词表输出矩阵，随后对 70 个投影矩阵分离量化码和尺度。`q8_plane_bytes_per_rank` 应为 `581427200`（约 554.49 MiB/卡）。不重新量化，不改磁盘分片。输入词嵌入使用主机映射，Seal4 的选组与注意力复用临时区。
 

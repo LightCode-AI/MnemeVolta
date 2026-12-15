@@ -237,5 +237,61 @@
   "quality_evaluation": {
     "new_64_gib_profile_build_evaluated": false,
     "note": "Token-chain differences are reported; no new-build general quality score is claimed."
+  },
+  "volta_boost": {
+    "same_machine": true,
+    "candidate_build": "isolated_sm70_graph_incremental_link",
+    "long_build": "final",
+    "slots": 2,
+    "capacity_per_slot_tokens": 524288,
+    "slots_fully_allocated_before_timing": true,
+    "vision_encoder_loaded": "F16",
+    "timing_scope": "text_only_engine",
+    "throughput_scope": "aggregate_active_streams",
+    "dual_prefill": "interleaved",
+    "prefill_chunk_tokens": 512,
+    "decode_steps_per_stream": 128,
+    "prefix_reuse": false,
+    "draft_model": false,
+    "full_depth_tested": false,
+    "reference": "fixed_greedy_chains",
+    "matched_chains": 21,
+    "matched_predictions": 2709,
+    "cases": [
+      {
+        "run": "baseline", "input_per_stream": 8192, "schedule": "single", "trials": 3, "matched_chains": 3,
+        "prefill_s": [3.0958151570230257, 3.0808455790102016, 3.0765947260078974],
+        "decode_s": [0.9415295519866049, 0.9436570539837703, 0.9470233400061261],
+        "median_prefill_tok_s": 2659.01, "median_decode_tok_s": 135.64
+      },
+      {
+        "run": "baseline", "input_per_stream": 8192, "schedule": "paired", "trials": 3, "matched_chains": 6,
+        "prefill_s": [6.19010890100617, 6.140120291005587, 6.115077603026293],
+        "decode_s": [1.2794417100085411, 1.2795405380020384, 1.2861488909984473],
+        "median_prefill_tok_s": 2668.35, "median_decode_tok_s": 200.07
+      },
+      {
+        "run": "final", "input_per_stream": 8192, "schedule": "single", "trials": 3, "matched_chains": 3,
+        "prefill_s": [2.983693612011848, 2.936745315004373, 2.9434447110106703],
+        "decode_s": [0.9138013019983191, 0.9080070799973328, 0.9117765249975491],
+        "median_prefill_tok_s": 2783.13, "median_decode_tok_s": 140.39
+      },
+      {
+        "run": "final", "input_per_stream": 8192, "schedule": "paired", "trials": 3, "matched_chains": 6,
+        "prefill_s": [5.878535691997968, 5.892993749992456, 5.989733960013837],
+        "decode_s": [1.2712710489868186, 1.2793548749759793, 1.273113656003261],
+        "median_prefill_tok_s": 2780.25, "median_decode_tok_s": 201.08
+      },
+      {
+        "run": "long", "input_per_stream": 32768, "schedule": "single", "trials": 1, "matched_chains": 1,
+        "prefill_s": [13.249392586003523], "decode_s": [0.9081797279941384],
+        "median_prefill_tok_s": 2473.17, "median_decode_tok_s": 140.94
+      },
+      {
+        "run": "long", "input_per_stream": 32768, "schedule": "paired", "trials": 1, "matched_chains": 2,
+        "prefill_s": [26.272499376005726], "decode_s": [1.2817228109925054],
+        "median_prefill_tok_s": 2494.47, "median_decode_tok_s": 199.73
+      }
+    ]
   }
 }

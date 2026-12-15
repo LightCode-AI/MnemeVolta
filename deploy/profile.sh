@@ -3,6 +3,7 @@
 for key in ${!MLC_NATIVE_@} ${!MLC_SEAL_@} ${!MLC_VOLTA_@} ${!MLC_QSA_@} ${!MLC_TP2_@}; do
     unset "$key"
 done
+unset MV_BOOST_PP MV_BOOST_MHC MV_BOOST_ATTN MV_BOOST_IO MV_BOOST_TG MV_GATE_FMA
 unset MLC_NEXT_PP MLC_NEXT_TG MLC_NEXT_EXPAND MV_WRITE_FMA MV_MOE_FMA MV_PAIR_MHC
 unset MV_SINGLE_2048 MV_SINGLE_6176 MV_SINGLE_HEAD MV_PAIR_2048 MV_PAIR_6176 MV_PAIR_HEAD
 unset MLC_HOST_PLE_DECODE MLC_GDN_PIPE_COLUMNS MLC_DISK_TABLE_TRACE
@@ -11,7 +12,7 @@ if [[ ! -r ${QV_WORK:?source build/env.sh first}/graph/kernels ]]; then
     echo 'Missing graph profile; rebuild the runtime and graph in a fresh workspace.' >&2
     return 2
 fi
-if [[ ! -r $QV_WORK/graph/runtime-abi || $(<"$QV_WORK/graph/runtime-abi") != paired-tp2-v3 ]]; then
+if [[ ! -r $QV_WORK/graph/runtime-abi || $(<"$QV_WORK/graph/runtime-abi") != paired-tp2-boost1 ]]; then
     echo 'Mismatch: rebuild the runtime, graph and service together in a fresh workspace.' >&2
     return 2
 fi
@@ -26,6 +27,7 @@ case $compiled_kernels in
         export MLC_SEAL_COMPACT_WORKSPACE=1 MLC_TP2_EXCHANGE_SCHEDULE=overlap
         export MLC_NATIVE_Q8_PLANES=1 MLC_NATIVE_LOCAL_TOP1=0
         export MLC_NEXT_PP=1 MLC_NEXT_TG=4 MLC_NEXT_EXPAND=1
+        export MV_BOOST_PP=33 MV_BOOST_MHC=2 MV_BOOST_ATTN=1 MV_BOOST_IO=1 MV_BOOST_TG=8 MV_GATE_FMA=1
         export MV_WRITE_FMA=1 MV_MOE_FMA=1 MV_PAIR_MHC=3
         export MV_SINGLE_2048=8 MV_SINGLE_6176=0 MV_SINGLE_HEAD=8
         export MV_PAIR_2048=7 MV_PAIR_6176=7 MV_PAIR_HEAD=7 ;;
@@ -45,6 +47,9 @@ export MLC_NATIVE_WARP_ROUTER=merge MLC_NATIVE_WIDE_DOT=exact MLC_NATIVE_WMMA_PR
 export MLC_QSA_COMPACT_SORT=1 MLC_QSA_SHORT_SORT=1 MLC_QSA_SPLIT_TOP=1
 export MLC_SEAL_BULK_SPLIT=1 MLC_SEAL_PAIR_GATHER=1 MLC_SEAL_REUSE_GATHER=1 MLC_SEAL_SPLIT_ENCODE=1
 export MLC_VOLTA_BULK_FAST=h8w4 MLC_VOLTA_GATHER_SCAN=1 MLC_VOLTA_ROPE_TABLE=1 MLC_VOLTA_SCAN_FAST=1
-export NCCL_PROTO=LL
-if [[ $MLC_NATIVE_Q8_PLANES == 1 ]]; then export NCCL_PROTO=Simple; fi
-export NCCL_MIN_NCHANNELS=4 NCCL_MAX_NCHANNELS=4 NCCL_P2P_DISABLE=1 NCCL_SOCKET_IFNAME=lo
+export NCCL_P2P_DISABLE=1 NCCL_SOCKET_IFNAME=lo
+if [[ $MLC_NATIVE_Q8_PLANES == 1 ]]; then
+    export NCCL_PROTO=Simple NCCL_MIN_NCHANNELS=6 NCCL_MAX_NCHANNELS=6
+else
+    export NCCL_PROTO=LL NCCL_MIN_NCHANNELS=4 NCCL_MAX_NCHANNELS=4
+fi

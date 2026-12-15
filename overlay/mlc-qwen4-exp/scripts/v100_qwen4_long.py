@@ -231,6 +231,23 @@ class LongTarget:
                 or (not prefill and count != 1) or slot.length + count > self.context
                 or slot.verify_rows):
             raise ValueError("invalid committed greedy step")
+        # Pass a single token directly through Disco. Keep the tensor path for
+        # prefill, experimental PLE/top-1 modes and paired decoding.
+        if (not prefill and not self.host_ple and not self.rank_top1 and
+                os.environ.get('MV_BOOST_IO') == '1' and 0 <= ids[0] < self.active_vocab):
+            if not hasattr(self, '_greedy_staging') or 1 not in self._greedy_staging:
+                self._greedy_input(ids)
+            staging, pos = self._greedy_staging[1]
+            answer = self.call('mlc.qwen4_long_cache.decode_token')(
+                self.cache, self.rnn, self._greedy_embed, self._greedy_fns['decode'], self.params,
+                staging, pos, self._greedy_work, self._greedy_answer, slot.index, self.h,
+                self.active_vocab, int(ids[0]),
+            )
+            token = int(answer.debug_get_from_remote(0))
+            if not 0 <= token < self.active_vocab:
+                raise ValueError(f'nonfinite decode logits in slot {slot.index}')
+            slot.length += 1
+            return token
         staging, pos = self._greedy_input(ids)
         if self.host_ple and not prefill:
             rows = np.asarray(ple_rows_for_decode(slot.ple_history, int(ids[0]), self.ple_layout), dtype=np.int32)

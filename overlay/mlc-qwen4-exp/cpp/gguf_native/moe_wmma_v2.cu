@@ -357,7 +357,21 @@ namespace {
 // four GGML rows. Decode all four headers together: one lane per K32 group
 // instead of each lane decoding the same four pairs of scales independently.
 // Only metadata is exchanged. Keep the FP32 expressions and V2's FP16 stores.
-template <bool Q5>
+// SM70: integer-to-float and float-to-half conversions compete for the
+// conversion pipe. PRMT inserts a byte into the low mantissa bits of 2^23,
+// whose ulp is 1. The explicit RN subtraction is exact and cannot fuse with
+// the scale. This is NOT a bias adjustment of the subsequent FFMA.
+template <bool Permute, int Zero>
+__device__ __forceinline__ float pp_byte(unsigned qs, int v) {
+  if constexpr (Permute) {
+    unsigned bits = __byte_perm(qs, 0x4b000000u, 0x7650u | v);
+    return __fsub_rn(__uint_as_float(bits), 8388608.f + Zero);
+  } else {
+    return static_cast<int>((qs >> (8 * v)) & (Zero ? 63 : 31)) - Zero;
+  }
+}
+
+template <bool Q5, bool Permute = false>
 __device__ __forceinline__ void next_k(const uint8_t* p, int off, int lane,
                                        __half (*b)[264]) {
   const int g = lane & 7;
@@ -380,7 +394,7 @@ __device__ __forceinline__ void next_k(const uint8_t* p, int off, int lane,
       const unsigned qs = ((lo >> (4 * j)) & 0x0f0f0f0fu) | (((hi >> j) & 0x01010101u) << 4);
       float w[4];
 #pragma unroll
-      for (int v = 0; v < 4; ++v) w[v] = d * static_cast<int>((qs >> (8 * v)) & 31) - dm;
+      for (int v = 0; v < 4; ++v) w[v] = d * pp_byte<Permute, 0>(qs, v) - dm;
       put(b[i] + j * 128 + lane * 4, w);
     }
   }
@@ -415,6 +429,7 @@ __device__ __forceinline__ void next_iq(const uint8_t* p, int off, int lane,
   }
 }
 
+template <bool Permute = false>
 __device__ __forceinline__ void next_q6(const uint8_t* p, int off, int lane,
                                         __half (*b)[264]) {
   const int half = lane / 16, col = (lane & 15) * 2;
@@ -434,20 +449,21 @@ __device__ __forceinline__ void next_q6(const uint8_t* p, int off, int lane,
         const unsigned qs = ((low >> (j / 2 * 4)) & 0x0f0f) | (((high >> (2 * j)) & 0x0303) << 4);
         float w[2];
 #pragma unroll
-        for (int v = 0; v < 2; ++v) w[v] = d * (static_cast<int>((qs >> (8 * v)) & 63) - 32);
+        for (int v = 0; v < 2; ++v) w[v] = d * pp_byte<Permute, 32>(qs, v);
         put(b[t + i] + b_index<256>(half * 128 + j * 32 + col), w);
       }
     }
   }
 }
 
+template <bool Permute = false>
 __device__ __forceinline__ void next_unpack(const uint8_t* p, int2 desc, int type, int format,
                                            int base, int lane, __half (*b)[264]) {
   switch (format) {
-    case kQ4_K: next_k<false>(p + (base / 256) * 144, desc.x, lane, b); break;
-    case kQ5_K: next_k<true>(p + (base / 256) * 176, desc.x, lane, b); break;
+    case kQ4_K: next_k<false, Permute>(p + (base / 256) * 144, desc.x, lane, b); break;
+    case kQ5_K: next_k<true, Permute>(p + (base / 256) * 176, desc.x, lane, b); break;
     case kIQ4_XS: next_iq(p + (base / 256) * 136, desc.x, lane, b); break;
-    case kQ6_K: next_q6(p + (base / 256) * 210, desc.x, lane, b); break;
+    case kQ6_K: next_q6<Permute>(p + (base / 256) * 210, desc.x, lane, b); break;
     default:
 #pragma unroll 1
       for (int i = 0; i < 4; ++i) {
@@ -460,16 +476,22 @@ __device__ __forceinline__ void next_unpack(const uint8_t* p, int2 desc, int typ
 // Down has just one K tile: keep it resident through *all* 32-row batches
 // of this expert. Its shared partials do not alias B. Gate retains V3's
 // coalesced A staging, reusing that space for partials after the last K tile.
-template <bool Down>
-__global__ __launch_bounds__(kThreads, Down ? 3 : 2) void project_next(
+// Policy 0: shipped path. Policy 1: PRMT conversion only. Policy 2:
+// direct loads with 3 CTAs/SM (gate), staged A + B (down). Policy 3:
+// stage 48 rows for gate, reuse each B fragment for rows 32..47; down
+// uses direct loads but also reuses B fragments on hot experts.
+template <bool Down, int Policy = 0>
+__global__ __launch_bounds__(kThreads, (Down ? Policy != 2 : Policy == 2) ? 3 : 2) void project_next(
     const __half* __restrict__ x, const int32_t* __restrict__ indptr,
     const uint8_t* __restrict__ packed, const int2* __restrict__ rows, __half* __restrict__ out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
   constexpr int M = 4096, N = Down ? 2048 : 512, K = Down ? 256 : 2048;
+  constexpr bool Direct = Down != (Policy == 2);
+  constexpr int TM = Policy == 3 ? 48 : 32;
   __shared__ __align__(32) __half b[32][264];
   union Scratch {
-    __half a[Down ? 1 : 32][264];
-    float partial[2][32][32];
+    __half a[Direct ? 1 : TM][264];
+    float partial[2][TM][32];
   };
   __shared__ __align__(32) Scratch smem;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
@@ -485,71 +507,89 @@ __global__ __launch_bounds__(kThreads, Down ? 3 : 2) void project_next(
   const bool uniform = __all_sync(kAll, type == first_type && !(addr & (align - 1)));
   const int format = uniform ? first_type : -1;
   if constexpr (Down) {
-    next_unpack(packed, desc, type, format, 0, lane, &b[warp * 4]);
-    __syncthreads();
+    next_unpack<(Policy != 0)>(packed, desc, type, format, 0, lane, &b[warp * 4]);
+    if constexpr (Direct) __syncthreads();
   }
 #pragma unroll 1
-  for (int first = start; first < end; first += 32) {
-    const int count = min(32, end - first);
+  for (int first = start; first < end; first += TM) {
+    const int count = min(TM, end - first);
     wmma::fragment<wmma::accumulator, 8, 32, 16, float> sum;
+    [[maybe_unused]] wmma::fragment<wmma::accumulator, 8, 32, 16, float> second;
     wmma::fill_fragment(sum, 0.f);
+    if constexpr (TM > 32) wmma::fill_fragment(second, 0.f);
 #pragma unroll 1
     for (int base = 0; base < K; base += 256) {
-      if constexpr (!Down) {
+      if constexpr (!Direct) {
 #pragma unroll
-        for (int tr = warp; tr < 32; tr += kWarps) {
+        for (int tr = warp; tr < TM; tr += kWarps) {
           if (tr < ((count + 7) & ~7)) {
             const int row = min(M - 1, first + tr);
             *reinterpret_cast<uint4*>(&smem.a[tr][lane * 8]) =
                 *reinterpret_cast<const uint4*>(x + row * K + base + lane * 8);
           }
         }
-        next_unpack(packed, desc, type, format, base, lane, &b[warp * 4]);
-        __syncthreads();
       }
+      if constexpr (!Down)
+        next_unpack<(Policy != 0)>(packed, desc, type, format, base, lane, &b[warp * 4]);
+      if constexpr (!Down || !Direct) __syncthreads();
       if (wm < count) {
-        constexpr int unroll_k = Down ? 4 : 8;
+        constexpr int unroll_k = Policy >= 2 ? 2 : (Down ? 4 : 8);
 #pragma unroll unroll_k
         for (int j = 0; j < 128; j += 16) {
           const int ka = (j / 32) * 64 + wk * 32 + j % 32;
           wmma::fragment<wmma::matrix_b, 8, 32, 16, __half, wmma::col_major> bf;
           wmma::fragment<wmma::matrix_a, 8, 32, 16, __half, wmma::row_major> af;
           wmma::load_matrix_sync(bf, &b[0][wk * 128 + j], 264);
-          if constexpr (Down) {
-            wmma::load_matrix_sync(af, x + min(M - 8, first + wm) * K + ka, K);
+          if constexpr (Direct) {
+            wmma::load_matrix_sync(af, x + min(M - 8, first + wm) * K + base + ka, K);
           } else {
             wmma::load_matrix_sync(af, &smem.a[wm][ka], 264);
           }
           wmma::mma_sync(sum, af, bf, sum);
+          if constexpr (TM > 32) {
+            if (wm + 32 < count) {
+              if constexpr (Direct) {
+                wmma::load_matrix_sync(af, x + min(M - 8, first + wm + 32) * K + base + ka, K);
+              } else {
+                wmma::load_matrix_sync(af, &smem.a[wm + 32][ka], 264);
+              }
+              wmma::mma_sync(second, af, bf, second);
+            }
+          }
         }
       }
-      if constexpr (!Down) __syncthreads();
+      if constexpr (!Down || !Direct) __syncthreads();
     }
     if (wm < count) wmma::store_matrix_sync(&smem.partial[wk][wm][0], sum, 32, wmma::mem_row_major);
+    if constexpr (TM > 32) {
+      if (wm + 32 < count)
+        wmma::store_matrix_sync(&smem.partial[wk][wm + 32][0], second, 32, wmma::mem_row_major);
+    }
     __syncthreads();
     for (int j = tid * 2; j < count * 32; j += 2 * kThreads) {
       const int tr = j / 32, tc = j % 32;
-      const int src = tr + (Down ? max(0, first + (tr & ~7) + 8 - M) : 0);
+      const int src = tr + (Direct ? max(0, first + (tr & ~7) + 8 - M) : 0);
       const auto a = *reinterpret_cast<float2*>(&smem.partial[0][src][tc]);
       const auto d = *reinterpret_cast<float2*>(&smem.partial[1][src][tc]);
       *reinterpret_cast<__half2*>(out + (first + tr) * N + col + tc) =
           __floats2half2_rn(a.x + d.x, a.y + d.y);
     }
-    if (first + 32 < end) __syncthreads();  // protect shared partials on reuse
+    if (first + TM < end) __syncthreads();  // protect shared partials on reuse
   }
 #else
   asm volatile("trap;");
 #endif
 }
 
-template <bool Down>
+template <bool Down, int Policy = 0>
 cudaError_t launch_next(const __half* x, const int32_t* indptr, const uint8_t* packed,
                         const int32_t* rows, int m, int n, int k, __half* out, cudaStream_t stream) {
-  if (Down && (reinterpret_cast<uintptr_t>(x) & 31)) {
+  if ((Down || Policy == 2) && (reinterpret_cast<uintptr_t>(x) & 31)) {
+    if constexpr (!Down) return launch_next<false>(x, indptr, packed, rows, m, n, k, out, stream);
     return launch<32, 64, 128>(x, indptr, packed, rows, m, n, k, out, stream);
   }
   const dim3 grid(n / 32, kExperts);
-  project_next<Down><<<grid, kThreads, 0, stream>>>(
+  project_next<Down, Policy><<<grid, kThreads, 0, stream>>>(
       x, indptr, packed, reinterpret_cast<const int2*>(rows), out);
   return cudaGetLastError();
 }
@@ -572,6 +612,19 @@ cudaError_t moe_group_prefill_v2_mode(const __half* x, const int32_t* indptr, co
     // 1 = both, 2 = gate/up only, 3 = down only. All other values retain
     // the previous V3/V2 dispatch, including the non-selected projection.
     if (m == 4096) {
+      // A single digit sets both projections. Two digits are gate/down,
+      // respectively. Zero in either position preserves the original auto
+      // selection. Read on every call (for differential testing).
+      const char* pp = std::getenv("MV_BOOST_PP");
+      if (pp && *pp >= '0' && *pp <= '3' &&
+          (!pp[1] || (pp[1] >= '0' && pp[1] <= '3' && !pp[2]))) {
+        const int policy = pp[n != 512 && pp[1] ? 1 : 0] - '0';
+        auto run = n == 512 ? (policy == 1 ? launch_next<false, 1> :
+                               policy == 2 ? launch_next<false, 2> : launch_next<false, 3>)
+                            : (policy == 1 ? launch_next<true, 1> :
+                               policy == 2 ? launch_next<true, 2> : launch_next<true, 3>);
+        if (policy) return run(x, indptr, packed, rows, m, n, k, out, stream);
+      }
       static const int next = [] {
         const char* v = std::getenv("MLC_NEXT_PP");
         return v && v[0] >= '1' && v[0] <= '3' && !v[1] ? v[0] - '0' : 0;

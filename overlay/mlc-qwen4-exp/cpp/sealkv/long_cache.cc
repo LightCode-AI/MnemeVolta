@@ -903,6 +903,24 @@ Tensor ForwardGreedy(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
                            answer, slot, hidden_size, active_vocab, prefill, nullptr);
 }
 
+// Submit one scalar and synchronously return one scalar, with no tensor RPC or lookahead.
+int DecodeToken(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
+                tvm::ffi::Function decode, tvm::ffi::Array<tvm::ffi::Any> params,
+                Tensor ids, Tensor position, Tensor workspace, Tensor answer,
+                int slot, int hidden, int vocab, int token) {
+  auto device=tvm::runtime::DiscoWorker::ThreadLocal()->default_device;
+  TVM_FFI_ICHECK(token>=0 && token<vocab && ids->ndim==1 && ids->shape[0]==1 && SameType(ids->dtype,kInt32)
+      && ids->device.device_type==kDLCUDA && ids->device.device_id==device.device_id && ids.IsContiguous());
+  DeviceAPI::Get(device)->SetDevice(device);
+  auto stream=static_cast<cudaStream_t>(DeviceAPI::Get(device)->GetCurrentStream(device));
+  CheckCUDA(cudaMemcpyAsync(ptr<int32_t>(ids),&token,sizeof(int),cudaMemcpyHostToDevice,stream));
+  ForwardGreedyImpl(cache,rnn,embed,decode,params,ids,position,workspace,answer,slot,hidden,vocab,false,nullptr);
+  int next=-1;
+  CheckCUDA(cudaMemcpyAsync(&next,ptr<int32_t>(answer),sizeof(int),cudaMemcpyDeviceToHost,stream));
+  CheckCUDA(cudaStreamSynchronize(stream));
+  return next;
+}
+
 Tensor DecodeGreedyBlock(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
                          tvm::ffi::Function decode, tvm::ffi::Array<tvm::ffi::Any> params,
                          Tensor seed, Tensor spare_position, Tensor workspace, Tensor trajectory,
@@ -973,6 +991,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
         return self.mutable_object()->DropPrefix(handle);
       })
       .def("mlc.qwen4_long_cache.forward_greedy", ForwardGreedy)
+      .def("mlc.qwen4_long_cache.decode_token", DecodeToken)
       .def("mlc.qwen4_long_cache.forward_pair", ForwardPair)
       .def("mlc.qwen4_long_cache.forward_greedy_with_ple", ForwardGreedyWithPLE)
       .def("mlc.qwen4_long_cache.forward_rank_greedy", ForwardRankGreedy)

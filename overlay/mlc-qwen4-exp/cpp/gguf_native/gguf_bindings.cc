@@ -50,6 +50,10 @@
 #include <vector>
 
 namespace mlc::llm::gguf_native {
+cudaError_t launch_parallel_down(const __half*,const int*,const uint8_t*,const int*,const __half*,
+                                const uint8_t*,const int*,__half*,__half*,cudaStream_t);
+cudaError_t launch_parallel(const __half*,const __half*,const uint8_t*,const int32_t*,__half*,__half*,cudaStream_t);
+cudaError_t gate_pp(const __half*,const __half*,__half*,int,cudaStream_t);
 cudaError_t router_weights(const __half*,int,__half*,int32_t*,cudaStream_t);
 cudaError_t gdn_tail(const float*,const __half*,const __half*,__half*,int,cudaStream_t);
 cudaError_t moe_tail(const __half*,const __half*,const __half*,const __half*,const __half*,__half*,int,cudaStream_t,bool);
@@ -881,6 +885,39 @@ TVM_FFI_STATIC_INIT_BLOCK() {
         static const bool fma=!std::getenv("MV_MOE_FMA") || std::atoi(std::getenv("MV_MOE_FMA"))==1;
         Launch(moe_tail(Data<__half>(x),Data<__half>(w),Data<__half>(sh),Data<__half>(e),Data<__half>(scores),
                         Data<__half>(out),b,stream,fma));
+      })
+      .def("mlc.gguf_native.capture.parallel_gate", [](Tensor x, Tensor w, Tensor packed, Tensor rows, Tensor cols,
+                                                        Tensor logits, Tensor act){
+        for(auto* t:{&x,&w,&logits,&act}) Type(*t,kDLFloat,16);
+        CheckPacked(packed,rows,cols,512,2048);
+        TVM_FFI_ICHECK(!Columns(cols) && packed->shape[0]==512*2176 && w.Shape().Product()==256*2048 &&
+                       x.Shape().Product()==2048 && logits.Shape().Product()==256 && act.Shape().Product()==256);
+        auto st=GetStream(packed,{&x,&w,&rows,&cols,&logits,&act});
+        TVM_FFI_ICHECK(!((uintptr_t(Data<__half>(x))|uintptr_t(Data<__half>(w)))&15));
+        Launch(launch_parallel(Data<__half>(x),Data<__half>(w),Data<uint8_t>(packed),Data<int32_t>(rows),
+                               Data<__half>(logits),Data<__half>(act),st));
+      })
+      .def("vm.builtin.mlc_gguf_native_gate_prefill", [](Tensor x,Tensor w,Tensor y){
+        for(auto* t:{&x,&w,&y})Type(*t,kDLFloat,16);
+        int m=Extent(x,0);
+        TVM_FFI_ICHECK(x->ndim==2 && x->shape[1]==2048 && w.Shape().Product()==256*2048 && y.Shape().Product()==m*256);
+        TVM_FFI_ICHECK(!((uintptr_t(Data<__half>(x))|uintptr_t(Data<__half>(w))|uintptr_t(Data<__half>(y)))&31));
+        Launch(gate_pp(Data<__half>(x),Data<__half>(w),Data<__half>(y),m,GetStream(x,{&w,&y})));
+      })
+      .def("mlc.gguf_native.capture.parallel_down", [](Tensor x, Tensor ids, Tensor packed, Tensor rows, Tensor cols,
+                                                       Tensor sx, Tensor sw, Tensor sr, Tensor sc, Tensor y, Tensor sy){
+        Type(ids,kDLInt,32);
+        for(auto* t:{&x,&sx,&y,&sy}) Type(*t,kDLFloat,16);
+        CheckPacked(packed,rows,cols,256*2048,256);
+        CheckPacked(sw,sr,sc,2048,256);
+        TVM_FFI_ICHECK(!Columns(cols) && !Columns(sc) && sw.Shape().Product()==2048*272 &&
+                       x.Shape().Product()==8*256 && ids.Shape().Product()==8 && sx.Shape().Product()==256 &&
+                       y.Shape().Product()==8*2048 && sy.Shape().Product()==2048);
+        auto st=GetStream(packed,{&x,&ids,&rows,&cols,&sx,&sw,&sr,&sc,&y,&sy});
+        TVM_FFI_ICHECK(!((uintptr_t(Data<int32_t>(rows))|uintptr_t(Data<int32_t>(sr)))&7) &&
+                       !(uintptr_t(Data<__half>(x))&3));
+        Launch(launch_parallel_down(Data<__half>(x),Data<int>(ids),Data<uint8_t>(packed),Data<int>(rows),
+              Data<__half>(sx),Data<uint8_t>(sw),Data<int>(sr),Data<__half>(y),Data<__half>(sy),st));
       })
       .def("mlc.gguf_native.capture.shared_gate", SharedProjection<true>)
       .def("mlc.gguf_native.capture.shared_down", SharedProjection<false>)

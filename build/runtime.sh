@@ -68,6 +68,8 @@ for name in ('tvm.codegen.llvm.GetDefaultTargetTriple', 'mlc.qwen4.tp2_exchange.
              'mlc.gguf_native.capture.gdn_tail', 'mlc.gguf_native.capture.moe_tail',
              'mlc.gguf_native.planes.prepare', 'mlc.gguf_native.planes.close',
              'mlc.qwen4_long_cache.host_prefix', 'mlc.qwen4_long_cache.begin',
+             'mlc.gguf_native.capture.parallel_gate', 'mlc.gguf_native.capture.parallel_down',
+             'vm.builtin.mlc_gguf_native_gate_prefill', 'mlc.qwen4_long_cache.decode_token',
              'mlc.qwen4_long_cache.image', 'mlc.qwen4_long_cache.written'):
     tvm.get_global_func(name)
 print('TVM', tvm.__version__, 'MLC', mlc_llm.base._LIB_PATH)

@@ -597,6 +597,53 @@ __global__ void select_score_kernel(const __half* q_index, const __half* pool, i
   }
 }
 
+// Single-row QSA: one warp per 16 groups, so even a 2K-group row spans
+// the V100. Stage the four query heads once, not once per K step. As in
+// select_score_kernel, the other twelve WMMA rows are zero padding.
+__global__ void select_score_decode(const __half* q_index, const __half* pool,
+                                    int groups, float* keys, int32_t* vals) {
+  namespace w = nvcuda::wmma;
+  static_assert(kIndexHeads == 4 && kIndexDim == 128);
+  constexpr int kPitch = kIndexDim + 16;  // Avoid same-bank rows in shared memory.
+  __shared__ __align__(32) __half query[16 * kPitch];
+  __shared__ __align__(32) float dots[16 * 16];
+  const int lane = threadIdx.x;
+  const int base = blockIdx.x * 16;
+  // Overlap the last full tile instead of padding or reading past pool.
+  // Each column is independent; suppress overlapping stores below.
+  const int first = min(base, groups - 16);
+  const int row = lane / 16, col = (lane % 16) * 8;
+  #pragma unroll
+  for (int h = 0; h < 16; h += 2) {
+    uint4 pack = make_uint4(0, 0, 0, 0);
+    if (h < kIndexHeads) {
+      pack = *reinterpret_cast<const uint4*>(q_index + (h + row) * kIndexDim + col);
+    }
+    *reinterpret_cast<uint4*>(query + (h + row) * kPitch + col) = pack;
+  }
+  __syncwarp();
+  w::fragment<w::matrix_a, 16, 16, 16, __half, w::row_major> a;
+  w::fragment<w::matrix_b, 16, 16, 16, __half, w::col_major> b;
+  w::fragment<w::accumulator, 16, 16, 16, float> c;
+  w::fill_fragment(c, 0.0f);
+  #pragma unroll
+  for (int d = 0; d < kIndexDim; d += 16) {
+    w::load_matrix_sync(a, query + d, kPitch);
+    w::load_matrix_sync(b, pool + first * kIndexDim + d, kIndexDim);
+    w::mma_sync(c, a, b, c);
+  }
+  w::store_matrix_sync(dots, c, 16, w::mem_row_major);
+  __syncwarp();
+  const int group = first + lane;
+  if (lane < 16 && group >= base) {
+    float score = 0.0f;
+    #pragma unroll
+    for (int h = 0; h < kIndexHeads; ++h) score += fmaxf(0.0f, dots[h * 16 + lane]);
+    keys[group] = score * rsqrtf(static_cast<float>(kIndexDim));
+    vals[group] = group;
+  }
+}
+
 __global__ void select_offsets_kernel(int rows, int groups, int32_t* begin, int32_t* end) {
   const int r = blockIdx.x * blockDim.x + threadIdx.x;
   if (r < rows) {
@@ -721,9 +768,20 @@ cudaError_t select_positions(const __half* q_index, const __half* pool, int star
   char* temp = base + 4 * item_b + 2 * row_b;
   std::size_t temp_bytes = scratch_bytes - static_cast<std::size_t>(temp - base);
 
-  const dim3 score_grid((rows + 3) / 4, (groups + 63) / 64);
-  select_score_kernel<<<score_grid, 128, 0, stream>>>(q_index, pool, start, rows, groups,
-                                                    keys_in, vals_in);
+  static const bool boost_attn = [] {
+    const char* setting = std::getenv("MV_BOOST_ATTN");
+    return setting && std::strcmp(setting, "1") == 0;
+  }();
+  if (boost_attn && rows == 1 && groups >= 16 && groups == (start + 1) / kIndexGroup &&
+      (reinterpret_cast<std::uintptr_t>(q_index) & 15u) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(pool) & 31u) == 0) {
+    select_score_decode<<<(groups + 15) / 16, kWarp, 0, stream>>>(
+        q_index, pool, groups, keys_in, vals_in);
+  } else {
+    const dim3 score_grid((rows + 3) / 4, (groups + 63) / 64);
+    select_score_kernel<<<score_grid, 128, 0, stream>>>(q_index, pool, start, rows, groups,
+                                                      keys_in, vals_in);
+  }
   static const bool split_top = [] {
     const char* setting = std::getenv("MLC_QSA_SPLIT_TOP");
     return setting && std::strcmp(setting, "1") == 0;

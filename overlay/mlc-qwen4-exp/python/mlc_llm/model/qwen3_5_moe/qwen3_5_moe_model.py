@@ -154,7 +154,31 @@ class Qwen35MoESparseMoeBlock(nn.Module):
                 return op.concat([proj(row) for row in op.split(x_flat, 2, axis=0)], dim=0)
             return proj(x_flat)
 
-        gate_logits = project_gate(self.gate)
+        # The joint single-token kernels use the native TP2 expert layout.
+        # Paired decode and non-native builds keep their separate projections.
+        shared_early = shared_result = None
+        if (self._use_volta_router_topk and self._use_native_routed_swiglu
+                and hidden_size == 2048 and num_experts == 256 and experts_per_tok == 8
+                and self.moe_intermediate_size == 256 and self.shared_expert.intermediate_size == 256
+                and hasattr(self.moe_gate_up_proj, "routed_swiglu") and hasattr(self.moe_down_proj, "packed")
+                and hasattr(self.shared_expert.down_proj, "packed")
+                and hasattr(self.gate, "weight") and hasattr(self.shared_expert.gate_up_proj, "packed")
+                and os.environ.get("QWEN4_PUSH_COMBINE") == "1"):
+            if isinstance(num_tokens, int) and num_tokens == 1:
+                gate = self.shared_expert.gate_up_proj
+                args = [x_flat, self.gate.weight, gate.packed, gate.rows, gate.columns]
+                result = R.BlockBuilder.current().emit(
+                    R.call_dps_packed("mlc.gguf_native.capture.parallel_gate", [a._expr for a in args],
+                        out_sinfo=[R.TensorStructInfo((1, 256), "float16"),
+                                   R.TensorStructInfo((1, 256), "float16")]))
+                gate_logits, shared_early = (Tensor(_expr=R.TupleGetItem(result, i)) for i in (0, 1))
+            elif not isinstance(num_tokens, int):
+                gate_logits = op.extern("vm.builtin.mlc_gguf_native_gate_prefill",
+                    [x_flat, self.gate.weight], out=Tensor.placeholder((num_tokens, 256), "float16"))
+            else:
+                gate_logits = project_gate(self.gate)
+        else:
+            gate_logits = project_gate(self.gate)
         if self._use_volta_router_topk and num_experts == 256 and experts_per_tok == 8 and self.norm_topk_prob:
             # This TVM frontend's op.extern packs a sequence of output tensors
             # into one TupleStructInfo; use two explicit DPS TensorStructInfos.
@@ -196,7 +220,18 @@ class Qwen35MoESparseMoeBlock(nn.Module):
             if (self._use_native_routed_swiglu and num_experts == 256 and experts_per_tok == 8
                     and hasattr(self.moe_gate_up_proj, "routed_swiglu")):
                 activated = self.moe_gate_up_proj.routed_swiglu(x_flat, expert_indices)
-                moe_hidden_states = self.moe_down_proj(activated, expert_indices)
+                if shared_early is not None:
+                    routed = self.moe_down_proj
+                    down = self.shared_expert.down_proj
+                    args = [activated, expert_indices, routed.packed, routed.rows, routed.columns,
+                            shared_early, down.packed, down.rows, down.columns]
+                    results = R.BlockBuilder.current().emit(
+                        R.call_dps_packed("mlc.gguf_native.capture.parallel_down", [v._expr for v in args],
+                            out_sinfo=[R.TensorStructInfo((8, 2048), "float16"),
+                                       R.TensorStructInfo((1, 2048), "float16")]))
+                    moe_hidden_states, shared_result = (Tensor(_expr=R.TupleGetItem(results, i)) for i in (0, 1))
+                else:
+                    moe_hidden_states = self.moe_down_proj(activated, expert_indices)
             else:
                 moe_hidden_states = _expert_forward(x_flat, expert_indices)
         elif isinstance(num_tokens, int) and 1 < num_tokens <= self._verify_gemv_width:
@@ -240,7 +275,10 @@ class Qwen35MoESparseMoeBlock(nn.Module):
                 and isinstance(num_tokens, int) and (num_tokens == 1 or pair)
                 and hidden_size == 2048 and num_experts == 256 and experts_per_tok == 8
                 and hasattr(self.shared_expert.gate_up_proj, "packed") and hasattr(self.shared_expert_gate, "weight")):
-            shared = self.shared_expert(x if pair else x_flat).reshape(num_tokens, hidden_size)
+            if shared_result is not None:
+                shared = shared_result
+            else:
+                shared = self.shared_expert(x if pair else x_flat).reshape(num_tokens, hidden_size)
             out = op.extern("mlc.gguf_native.capture.moe_tail",
                             [x_flat, self.shared_expert_gate.weight, shared, moe_hidden_states, expert_weights],
                             out=Tensor.placeholder((num_tokens, hidden_size), "float16"))

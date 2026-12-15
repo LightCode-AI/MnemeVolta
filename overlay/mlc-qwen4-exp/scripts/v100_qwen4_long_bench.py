@@ -192,6 +192,7 @@ def main():
     report['paired_decode'] = args.paired_decode
     report['paired_kernel_options'] = {k: os.environ[k] for k in (
         'MLC_NEXT_PP', 'MLC_NEXT_TG', 'MLC_NEXT_EXPAND', 'MV_WRITE_FMA', 'MV_MOE_FMA',
+        'MV_BOOST_PP', 'MV_BOOST_MHC', 'MV_BOOST_ATTN', 'MV_BOOST_IO', 'MV_BOOST_TG', 'MV_GATE_FMA',
         'MV_PAIR_MHC', 'MV_SINGLE_2048', 'MV_SINGLE_6176', 'MV_SINGLE_HEAD',
         'MV_PAIR_2048', 'MV_PAIR_6176', 'MV_PAIR_HEAD') if k in os.environ}
     report["host_ple"] = host_ple
