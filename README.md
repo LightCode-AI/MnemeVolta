@@ -4,13 +4,17 @@
 
 <h1 align="center">MnemeVolta</h1>
 
-<p align="center"><strong>两张 16 GB V100，一份 Qwen4-35B-A3B，两路独立的 512K 上下文。</strong></p>
+<p align="center"><strong>让老显卡跑好新模型。</strong></p>
 
 <p align="center">
-  <a href="#性能对比">性能对比</a> · <a href="#快速开始">快速开始</a> · <a href="#单图对话">单图对话</a> · <a href="docs/BUILD.md">构建指南</a> · <a href="docs/DEPLOY.md">部署与 API</a>
+  <a href="#性能对比">性能对比</a> · <a href="#快速开始">快速开始</a> · <a href="#单图对话">单图对话</a> · <a href="docs/BUILD.md">构建指南</a> · <a href="docs/DEPLOY.md">部署与 API</a> · <a href="docs/ROADMAP.md#模型适配">模型路线图</a>
 </p>
 
-MnemeVolta 是面向 NVIDIA Volta（SM70）的本地推理引擎，提供 OpenAI 兼容的图文对话、文本补全和流式输出。单路请求直接解码，两路并发时共享一次前向计算，各自生成一个 token。
+MnemeVolta 是面向老一代 GPU 的本地推理引擎。我们希望你用手里的显卡和今天的小模型，就能完成几个月前还需要旗舰大模型的任务。
+
+我们从 NVIDIA Volta（SM70）起步。两张 16 GB 的 Tesla V100 就能运行 **Qwen4-35B-A3B**，同时处理两路请求，每路保留 512K 上下文。通过 OpenAI 兼容接口，你可以在本地阅读长文档、分析代码、看图问答。
+
+接下来，我们计划适配 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) 等稠密模型，并持续跟进新一代小模型。
 
 ## 性能对比
 
@@ -19,12 +23,13 @@ MnemeVolta 是面向 NVIDIA Volta（SM70）的本地推理引擎，提供 OpenAI
 - **并行与 KV**：MnemeVolta 使用双卡张量并行（TP2）和 [Seal4](docs/SEAL4.md)，llama.cpp 使用按层切分和 `Q4_0`
 - **负载**：每路从空缓存读入 8,192 个文本 token，再贪心解码 128 步
 
-同机分次测量，取三轮中位数，单位 **tok/s**。双流列为两路合计。
+同机分次测量，取三轮中位数，单位 **tok/s**。双流为两路合计，提升以 llama.cpp 为基准。
 
 | 引擎 | 预留上下文 | 单流 Prefill | 单流 Decode | 双流 Prefill | 双流 Decode |
 |---|---:|---:|---:|---:|---:|
 | **[MnemeVolta](docs/PERFORMANCE.md#双槽-512k-引擎性能)** | 2 × 512K | **2,783.13** | **140.39** | **2,780.25** | **201.08** |
 | [llama.cpp `c0bdc41`](docs/LLAMA.md) | 2 × 256K | 1,763.25 | 70.33 | 1,756.26 | 112.17 |
+| **吞吐提升** | — | **+57.84%** | **+99.62%** | **+58.31%** | **+79.26%** |
 
 [测试方法与 32K 结果](docs/PERFORMANCE.md#双槽-512k-引擎性能) · [带图测试](docs/PERFORMANCE.md#带图如何计时) · [同容量对照](docs/LLAMA.md)
 
@@ -104,7 +109,7 @@ print(reply.choices[0].message.content)
 
 </details>
 
-## 两张 V100 如何容纳两路 512K
+## 部署案例：双 V100 上的 Qwen4-35B-A3B
 
 - **权重**：两卡分摊一份模型，保留 GGUF 原生量化块。约 11.5 GB 的 n-gram 嵌入表（PLE）映射到主机内存，按需读取。
 - **上下文**：每路独立保存 524,288 个位置。前 128 个位置和近期窗口使用 FP16，较早的历史用 [Seal4](docs/SEAL4.md) 压缩。含稀疏注意力索引，每卡每路长缓存约 1.69 GiB。
