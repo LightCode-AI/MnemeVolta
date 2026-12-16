@@ -246,7 +246,65 @@ __global__ void staged(const __half* __restrict__ x, const uint8_t* __restrict__
   }
 }
 
+// One half-warp per row. Keep logical lanes 2*i and 2*i+1 independent
+// until the last reduction step. Share the scale and the two quant bytes.
+template<int B, bool Q8>
+__global__ void attention_rows(const __half2* __restrict__ x, const uint8_t* __restrict__ w,
+                               const int2* __restrict__ rows, int n, __half* __restrict__ out) {
+  const int r = (blockIdx.x * blockDim.x + threadIdx.x) / 16;
+  const int lane = threadIdx.x & 15;
+  const int2 desc = rows[r];
+  const bool ok = desc.x >= 0 && (Q8 ? desc.y == kQ8_0 && !(desc.x & 1)
+                                      : (desc.y == kF16 || desc.y == kBF16) && !(desc.x & 3));
+  if (!__all_sync(kAll, ok)) {
+    const int first = r & ~1;
+    for (int i = first; i < first + 2; ++i) {
+      for (int b = 0; b < B; ++b)
+        cold_row(reinterpret_cast<const __half*>(x) + b * 2048, w, rows[i], out + b*n + i);
+    }
+    return;
+  }
+  const uint8_t* row = w + desc.x;
+  float sums[B][2] = {};
+#pragma unroll 16
+  for (int j = 0; j < 64; ++j) {
+    float a, b;
+    if constexpr (Q8) {
+      const auto* block = reinterpret_cast<const uint16_t*>(row + 34*j);
+      const float scale = fp16(block[0]);
+      const unsigned q = block[1 + lane];
+      a = scale * s8(q);
+      b = scale * s8(q >> 8);
+    } else {
+      const unsigned pair = reinterpret_cast<const unsigned*>(row)[j*16 + lane];
+      a = desc.y == kF16 ? fp16(pair) : __uint_as_float(pair << 16);
+      b = desc.y == kF16 ? fp16(pair >> 16) : __uint_as_float(pair & 0xffff0000u);
+    }
+#pragma unroll
+    for (int t = 0; t < B; ++t) {
+      const float2 v = __half22float2(x[t*1024 + j*16 + lane]);
+      sums[t][0] = __fmaf_rn(a, v.x, sums[t][0]);
+      sums[t][1] = __fmaf_rn(b, v.y, sums[t][1]);
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < B; ++t) finish<16>(sums[t], out + t*n + r, lane);
+}
+
 }  // namespace
+
+cudaError_t dense_short(const __half* x, const uint8_t* packed, const int32_t* rows,
+                        int batch, int n, __half* out, cudaStream_t stream) {
+  if (!x || !packed || !rows || !out || (batch != 1 && batch != 2) ||
+      !((n == 4608 && batch == 2) || n == 640 || n == 8192 || n == 2048) ||
+      ((uintptr_t(x) | uintptr_t(packed) | uintptr_t(rows)) & 7)) return cudaErrorInvalidValue;
+  auto kernel = n == 4608 ? attention_rows<2,true>
+                          : batch == 1 ? attention_rows<1,false> : attention_rows<2,false>;
+  // All allowed row counts are multiples of four; no partial warp.
+  kernel<<<n/4,64,0,stream>>>(reinterpret_cast<const __half2*>(x), packed,
+                              reinterpret_cast<const int2*>(rows), n, out);
+  return cudaGetLastError();
+}
 
 cudaError_t q8_direct_v2(const __half* x, const uint8_t* packed, const int32_t* rows,
                          int n, int k, __half* out, cudaStream_t stream,

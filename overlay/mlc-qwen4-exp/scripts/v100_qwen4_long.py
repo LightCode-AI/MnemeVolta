@@ -75,6 +75,9 @@ class LongTarget:
         self.plane_bytes = 0
         self._prepared = False
         self.optimized = os.environ.get('MLC_NATIVE_Q8_PLANES') == '1'
+        bulk = os.environ.get('MLC_TP2_BULK') == '3'
+        self.exchange_bytes = 65536 + (8 * 1024**2 + 4096 if bulk else 0)
+        self.bulk_exchange = bulk
         self.host_ple = os.environ.get("MLC_HOST_PLE_DECODE") == "1"
         self.rank_top1 = os.environ.get("MLC_NATIVE_LOCAL_TOP1") == "1"
         if self.host_ple and self.rank_top1:
@@ -203,8 +206,8 @@ class LongTarget:
                           .debug_get_from_remote(0).numpy().reshape(-1))
         return self.mask(np.stack(values))
 
-    def _greedy_input(self, ids):
-        count = len(ids)
+    def _greedy_buffers(self, count):
+        # Scalar and tensor entry points must reuse the same graph input addresses.
         if not hasattr(self, "_greedy_staging"):
             self._greedy_staging = {}
             self._greedy_trajectory = {}
@@ -218,10 +221,22 @@ class LongTarget:
         if count not in self._greedy_staging:
             self._greedy_staging[count] = (self.session.empty((count,), "int32"),
                                            self.put(np.asarray([count - 1], dtype=np.int32)))
-        staging, pos = self._greedy_staging[count]
+        return self._greedy_staging[count]
+
+    def _greedy_input(self, ids):
+        staging, pos = self._greedy_buffers(len(ids))
         host = tvm.runtime.tensor(np.ascontiguousarray(ids, dtype=np.int32), device=tvm.cpu())
         self.session.copy_to_worker_0(host, staging)
         return staging, pos
+
+    def _check_bulk(self, count):
+        # A missing stripe in a non-final row need not affect the last
+        # prediction. Reject the entire request before it can seed a prefix.
+        if self.bulk_exchange and count == 512:
+            status = self.call('mlc.qwen4.tp2_exchange.status')()
+            epochs = [int(status.debug_get_from_remote(r)) for r in (0, 1)]
+            if epochs[0] <= 0 or epochs[0] != epochs[1]:
+                raise RuntimeError(f'failed TP2 prefill exchange: {epochs}')
 
     def greedy(self, slot, ids, mode):
         """Committed no-draft step with a device-side greedy reduction."""
@@ -232,12 +247,10 @@ class LongTarget:
                 or slot.verify_rows):
             raise ValueError("invalid committed greedy step")
         # Pass a single token directly through Disco. Keep the tensor path for
-        # prefill, experimental PLE/top-1 modes and paired decoding.
+        # prefill and experimental PLE/top-1 modes.
         if (not prefill and not self.host_ple and not self.rank_top1 and
                 os.environ.get('MV_BOOST_IO') == '1' and 0 <= ids[0] < self.active_vocab):
-            if not hasattr(self, '_greedy_staging') or 1 not in self._greedy_staging:
-                self._greedy_input(ids)
-            staging, pos = self._greedy_staging[1]
+            staging, pos = self._greedy_buffers(1)
             answer = self.call('mlc.qwen4_long_cache.decode_token')(
                 self.cache, self.rnn, self._greedy_embed, self._greedy_fns['decode'], self.params,
                 staging, pos, self._greedy_work, self._greedy_answer, slot.index, self.h,
@@ -270,6 +283,8 @@ class LongTarget:
                 self.active_vocab, prefill,
             )
         token = int(answer.debug_get_from_remote(0).numpy()[0])
+        if prefill:
+            self._check_bulk(count)
         if not 0 <= token < self.active_vocab:
             raise ValueError(f"nonfinite {mode} logits in slot {slot.index}")
         slot.length += count
@@ -281,16 +296,22 @@ class LongTarget:
                 any(not 0<=v<self.active_vocab for v in ids) or
                 any(slot.verify_rows or not 0<slot.length<self.context for slot in self.slots)):
             raise ValueError('invalid decode pair')
-        staging,_ = self._greedy_input(ids)
+        scalar = os.environ.get('MV_BOOST_IO') == '1'
+        staging, _ = self._greedy_buffers(2) if scalar else self._greedy_input(ids)
         if not hasattr(self, '_pair_vm'):
-            self._pair_vm = self.call('ffi.ModuleGetFunction')(self.mlc,'batch_decode_pair',False)
+            self._pair_vm = self.call('ffi.ModuleGetFunction')(self.mlc, 'batch_decode_pair', False)
             self._pair_work = self.session.empty((2,256),'int32')
             self._pair_out = self.session.empty((2,),'int32')
             self.pair_calls = 0
-        reply = self.call('mlc.qwen4_long_cache.forward_pair')(
-            self.cache,self.rnn,self._greedy_embed,self._pair_vm,self.params,staging,
-            self._pair_work,self._pair_out,self.h,self.active_vocab)
-        tokens = reply.debug_get_from_remote(0).numpy().tolist()
+        args = (self.cache, self.rnn, self._greedy_embed, self._pair_vm, self.params, staging,
+                self._pair_work, self._pair_out, self.h, self.active_vocab)
+        if scalar:
+            reply = self.call('mlc.qwen4_long_cache.decode_pair_tokens')(*args, int(ids[0]), int(ids[1]))
+            packed = int(reply.debug_get_from_remote(0))
+            tokens = [packed & 0xFFFFFFFF, packed >> 32]
+        else:
+            reply = self.call('mlc.qwen4_long_cache.forward_pair')(*args)
+            tokens = reply.debug_get_from_remote(0).numpy().tolist()
         if len(tokens)!=2 or any(not 0<=v<self.active_vocab for v in tokens):
             raise RuntimeError('invalid result from paired decode')
         self.pair_calls+=1
@@ -345,6 +366,8 @@ class LongTarget:
         result = self.vm(name)(*args, self.cache, self.rnn, self.params)
         self.call("vm.builtin.kv_state_end_forward")(self.rnn)
         self.call("mlc.qwen4_long_cache.end")(self.cache)
+        if mode == 'prefill':
+            self._check_bulk(count)
         if not provisional:
             slot.length += count
         else:

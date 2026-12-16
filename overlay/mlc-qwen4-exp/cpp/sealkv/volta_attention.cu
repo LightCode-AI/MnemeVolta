@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <mma.h>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
@@ -489,6 +490,20 @@ void attention_mirrored(const __half* queries, const int32_t* positions, int sta
     return mode && std::strcmp(mode, "h8w4") == 0;
   }();
   if (bulk && rows >= 16 && rows <= 65535) {
+    static const bool pair = [] {
+      const char* mode = std::getenv("MLC_VOLTA_BULK_PAIR");
+      return mode && std::strcmp(mode, "1") == 0;
+    }();
+    // Every V row spans 256 halves, and partial rows span 258 floats,
+    // so base alignment is sufficient even for wrapped tails and odd splits.
+    if (pair && (reinterpret_cast<std::uintptr_t>(workspace) & 7) == 0 &&
+        ((reinterpret_cast<std::uintptr_t>(v_sink) | reinterpret_cast<std::uintptr_t>(v_tail) |
+          reinterpret_cast<std::uintptr_t>(v_mirror)) & 3) == 0) {
+      launch_attention_bulk_fast<8, 4, 4, true>(queries, positions, start, k_sink, v_sink, k_tail,
+                                                v_tail, tail_capacity, k_mirror, v_mirror, rows,
+                                                stride, workspace, output, stream);
+      return;
+    }
     launch_attention_bulk_fast<8, 4, 4>(queries, positions, start, k_sink, v_sink, k_tail, v_tail,
                                          tail_capacity, k_mirror, v_mirror, rows, stride,
                                          workspace, output, stream);

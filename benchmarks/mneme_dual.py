@@ -83,7 +83,7 @@ def main():
         # ExchangeOpen validates this ABI prefix as well as mode, owner and size.
         with tempfile.NamedTemporaryFile(dir='/dev/shm', prefix='mlc-qwen4-') as box:
             os.fchmod(box.fileno(), 0o600)
-            os.ftruncate(box.fileno(), 65536)
+            os.ftruncate(box.fileno(), target.exchange_bytes)
             opened = target.call('mlc.qwen4.tp2_exchange.open')(box.name)
             require([opened.debug_get_from_remote(i) for i in range(2)] == [0, 1], 'bad mailbox')
             del opened

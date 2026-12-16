@@ -31,5 +31,10 @@ cudaError_t q8_direct_v2(const __half* x, const uint8_t* packed, const int32_t* 
                          int n, int k, __half* out, cudaStream_t stream,
                          Q8DirectMode mode, int threads = 128);
 
+// Fixed K=2048 attention projections, identity columns. The two input
+// sequences never share an accumulator or an output row.
+cudaError_t dense_short(const __half* x, const uint8_t* packed, const int32_t* rows,
+                        int batch, int n, __half* out, cudaStream_t stream);
+
 }  // namespace mlc::llm::gguf_native
 #endif  // MLC_LLM_GGUF_NATIVE_Q8_DIRECT_V2_H_

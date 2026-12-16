@@ -374,6 +374,14 @@ __global__ void gather(const int32_t* ids, const uint8_t* packed, const int32_t*
     const int32_t* desc = rows + static_cast<std::size_t>(r) * 2;
     if (desc[0] >= 0) {
       const uint8_t* row = packed + desc[0];
+      // Host-mapped Q5_K embedding: transfer each 176-byte block only
+      // once, rather than refetching each scale and code across PCIe.
+      if (!Permuted && k == 2048 && desc[1] == kQ5_K && !(uintptr_t(row) & 15)) {
+        __shared__ uint4 cache[88];  // 8 superblocks, 11 aligned vectors each
+        if (threadIdx.x < 88) cache[threadIdx.x] = reinterpret_cast<const uint4*>(row)[threadIdx.x];
+        __syncthreads();
+        return gather_row<kQ5_K, false>(reinterpret_cast<const uint8_t*>(cache), nullptr, k, out_row);
+      }
       switch (desc[1]) {
         case kF32: return gather_row<kF32, Permuted>(row, columns, k, out_row);
         case kF16: return gather_row<kF16, Permuted>(row, columns, k, out_row);

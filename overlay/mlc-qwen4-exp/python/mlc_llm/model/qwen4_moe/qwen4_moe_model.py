@@ -910,8 +910,13 @@ class Qwen4SparseMoeBlock(Qwen35MoESparseMoeBlock):
 
 
 def _reduce_layer_output(y: Tensor) -> Tensor:
-    # Only the two local 4 KiB partial sums of a singleton layer are eligible.
-    # Keep all prefill, verification, embedding and vocabulary collectives on NCCL.
+    # Only a symbolic prefill sequence may use the bulk TP2 path. Verification,
+    # embedding and vocabulary collectives remain on NCCL.
+    if (os.environ.get("QWEN4_TP2_BULK") == "1" and os.environ.get("QWEN4_VOLTA_LONG_CACHE") == "1"
+            and y.dtype == "float16" and len(y.shape) == 3 and y.shape[0] == 1
+            and not isinstance(y.shape[1], int) and y.shape[2] == 2048):
+        return op.extern("vm.builtin.mlc_qwen4_tp2_bulk", [y],
+                         out=Tensor.placeholder(tuple(y.shape), "float16"))
     if (os.environ.get("QWEN4_TP2_EXCHANGE") == "1"
             and os.environ.get("QWEN4_VOLTA_LONG_CACHE") == "1"
             and y.dtype == "float16" and all(isinstance(i, int) for i in y.shape)

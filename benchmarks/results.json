@@ -293,5 +293,138 @@
         "median_prefill_tok_s": 2494.47, "median_decode_tok_s": 199.73
       }
     ]
+  },
+  "volta_boost2": {
+    "same_machine": true,
+    "candidate_build": "isolated_sm70_graph_incremental_link",
+    "long_build": "final",
+    "slots": 2,
+    "capacity_per_slot_tokens": 524288,
+    "slots_fully_allocated_before_timing": true,
+    "vision_encoder_loaded": "F16",
+    "timing_scope": "text_only_engine",
+    "throughput_scope": "aggregate_active_streams",
+    "dual_prefill": "interleaved",
+    "prefill_chunk_tokens": 512,
+    "decode_steps_per_stream": 128,
+    "prefix_reuse": false,
+    "draft_model": false,
+    "full_depth_tested": false,
+    "reference": "fixed_greedy_chains",
+    "matched_chains": 21,
+    "matched_predictions": 2709,
+    "cases": [
+      {
+        "run": "baseline",
+        "input_per_stream": 8192,
+        "schedule": "single",
+        "trials": 3,
+        "matched_chains": 3,
+        "prefill_s": [
+          2.9457215260190424,
+          2.952858560020104,
+          2.9209019170084503
+        ],
+        "median_prefill_tok_s": 2780.98,
+        "decode_s": [
+          0.9004648260015529,
+          0.9019273479934782,
+          0.9065153980045579
+        ],
+        "median_decode_tok_s": 141.92
+      },
+      {
+        "run": "baseline",
+        "input_per_stream": 8192,
+        "schedule": "paired",
+        "trials": 3,
+        "matched_chains": 6,
+        "prefill_s": [
+          5.949985583982198,
+          5.882068644976243,
+          5.880781604006188
+        ],
+        "median_prefill_tok_s": 2785.41,
+        "decode_s": [
+          1.2675607799901627,
+          1.2611218490055762,
+          1.2620362979942001
+        ],
+        "median_decode_tok_s": 202.85
+      },
+      {
+        "run": "final",
+        "input_per_stream": 8192,
+        "schedule": "single",
+        "trials": 3,
+        "matched_chains": 3,
+        "prefill_s": [
+          2.6447571130120195,
+          2.6437264249834698,
+          2.6597665419976693
+        ],
+        "median_prefill_tok_s": 3097.45,
+        "decode_s": [
+          0.865307821019087,
+          0.8619152960018255,
+          0.8627590419782791
+        ],
+        "median_decode_tok_s": 148.36
+      },
+      {
+        "run": "final",
+        "input_per_stream": 8192,
+        "schedule": "paired",
+        "trials": 3,
+        "matched_chains": 6,
+        "prefill_s": [
+          5.319107463990804,
+          5.41366247300175,
+          5.300904959993204
+        ],
+        "median_prefill_tok_s": 3080.22,
+        "decode_s": [
+          1.0932069720001891,
+          1.0915721920027863,
+          1.0889806209888775
+        ],
+        "median_decode_tok_s": 234.52
+      },
+      {
+        "run": "long",
+        "input_per_stream": 32768,
+        "schedule": "single",
+        "trials": 1,
+        "matched_chains": 1,
+        "prefill_s": [
+          11.712669202010147
+        ],
+        "median_prefill_tok_s": 2797.65,
+        "decode_s": [
+          0.8740598179865628
+        ],
+        "median_decode_tok_s": 146.44
+      },
+      {
+        "run": "long",
+        "input_per_stream": 32768,
+        "schedule": "paired",
+        "trials": 1,
+        "matched_chains": 2,
+        "prefill_s": [
+          22.95305504600401
+        ],
+        "median_prefill_tok_s": 2855.22,
+        "decode_s": [
+          1.1121713209722657
+        ],
+        "median_decode_tok_s": 230.18
+      }
+    ],
+    "baseline_revision": "ed04114",
+    "kv_encoding": "seal4",
+    "tensor_parallel_workers": 2,
+    "weight_format": "UD-Q4_K_M",
+    "decode_sync": "each_step"
   }
 }

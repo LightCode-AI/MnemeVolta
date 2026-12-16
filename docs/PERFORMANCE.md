@@ -4,23 +4,25 @@
 
 ## 双槽 512K 引擎性能
 
-2026-12-15，2 × Tesla V100-SXM2 16 GB、64 GiB 主存。Qwen4-35B-A3B `UD-Q4_K_M`，TP2、Seal4、F16 视觉编码器已加载。以下是**纯文本引擎计时**，测量对象为本版优化内核的独立 SM70 计算图与增量链接运行库。发布前另用整合后的源码离线复编并核对入口，表中的数字来自实机测速构建。
+2026-12-16，2 × Tesla V100-SXM2 16 GB、64 GiB 主存。Qwen4-35B-A3B `UD-Q4_K_M`，TP2、Seal4、F16 视觉编码器已加载。以下是**纯文本引擎计时**，测量对象为本版优化内核的独立 SM70 计算图与增量链接运行库。两个 8K 版本在同一维护窗口分进程运行。下表采用选定配置的独立复测，未从不同配置中挑选各列最高值。
 
 | 每路输入 | 版本 | 轮次 | 单流 Prefill | 单流 Decode | 双流 Prefill | 双流 Decode |
 |---|---|---:|---:|---:|---:|---:|
-| 8K | 本版优化内核 | 3 | **2,783.13** | **140.39** | **2,780.25** | **201.08** |
-| 8K | [b40e699](https://github.com/LightCode-AI/MnemeVolta/commit/b40e699c4aca0bcf3212ebae15cc729c26cbc9fb) | 3 | 2,659.01 | 135.64 | 2,668.35 | 200.07 |
-| 32K | 本版优化内核 | 1 | 2,473.17 | 140.94 | 2,494.47 | 199.73 |
+| 8K | 本版优化内核 | 3 | **3,097.45** | **148.36** | **3,080.22** | **234.52** |
+| 8K | [ed04114](https://github.com/LightCode-AI/MnemeVolta/commit/ed041149ebac3fa940161dc5e8b8ddb151230346) | 3 | 2,780.98 | 141.92 | 2,785.41 | 202.85 |
+| 32K | 本版优化内核 | 1 | 2,797.65 | 146.44 | 2,855.22 | 230.18 |
 
 **计时方法。** 每槽在预热前分配 524,288 个位置。每轮重置序列，关闭前缀复用与草稿解码。单流用第一份输入，双流按 512 个 token 轮流处理两份不同输入。预填充计至每路首个预测可用，随后每路贪心解码 128 步，逐步同步取回。双流合批解码，两列均按两路 token 总数除以墙钟时间。单位 tok/s，各阶段独立取中位数。加载、分词、预热和 HTTP 时间另计。
 
-两个 8K 版本在同一窗口分进程运行。单流预填充和解码吞吐分别提升 4.67% 和 3.50%。逐轮合计两阶段时间再取中位数，单流由 4.025 秒降至 3.855 秒，双流由 7.420 秒降至 7.172 秒。双流解码差异为 0.50%，接近轮次波动。
+**同机对照。** 单流预填充和解码分别提升 11.38% 和 4.54%，双流合计分别提升 10.58% 和 15.61%。将每轮预填充与解码耗时相加再取中位数，单流由 3.846 秒降至 3.510 秒，双流由 7.143 秒降至 6.412 秒。
 
-**实现。** 预填充按时间位置并行处理 GDN 卷积，专家矩阵乘以 48 行为一组复用权重。单流解码并行计算路由和共享专家的 gate/up，再把共享专家与八个路由专家的下投影放入同一网格。mHC 预读下一块，QSA 按 16 组分配一个 warp，单步入口直接传递并取回一个 token。实测使用 NCCL Simple 和 6 个通道。
+**预填充。** 512 行满块的 FP16 层间求和通过锁页主存双缓冲传输，短块仍走 NCCL。GDN 把连续的状态行分给两个计算 warp，按原顺序传递 FP32 累加器。专家 gate/up 每组最多处理 64 行，下投影在同一线程块内复用已解包的 64 列权重。Seal4 编码复用相同的前驱状态，未改变量化格式。
+
+**解码。** 两路输入在一次调用中返回两个 token。路由与共享专家的 gate/up 并行计算，下投影共用一个网格；各槽保持独立的状态和输出。双行 mHC 复用输入转换，单步注意力让两个查询头共享 K/V 读取。实测其余集合通信使用 NCCL Simple 和 8 个通道。
 
 **正确性与显存。** 公开对照中的 21 条文本链共 2,709 个预测位置匹配固定参考，其中本版 12 条链、1,548 个位置。两条合成图像序列各对照 33 个位置，含合批及单流续写。每卡每槽长缓存 1,813,176,320 字节；每卡另有 581,427,200 字节 Q8 预排区。窗口内两卡最低空闲量为 92 / 134 MiB，采样间隔 150 毫秒。32K 为单轮观察，满槽性能和视觉质量需单独测量。
 
-[逐轮数据](../benchmarks/results.json)见 `volta_boost.cases`。`baseline` 是同窗口的 `b40e699`，与现在用于回退的 `QV_KERNELS=baseline` 是两种构建。`final` 和 `long` 分别为本版 8K 和 32K 数据。[本地数据校验](#本地数据校验) · [使用自己的输入](#运行自己的输入)
+[逐轮数据](../benchmarks/results.json)见 `volta_boost2.cases`。`baseline` 是同窗口的 `ed04114`，不是用于回退的 `QV_KERNELS=baseline`。`final` 和 `long` 分别为本版 8K 和 32K 数据。上次发布的 `b40e699` 对照保留在 `volta_boost.cases`。[本地数据校验](#本地数据校验) · [使用自己的输入](#运行自己的输入)
 
 ## 双槽 512K 图文服务验收
 
@@ -248,11 +250,11 @@
 python3 benchmarks/validate_public_data.py
 ```
 
-校验器使用 `volta_boost.cases` 的 `prefill_s`、`decode_s` 和早期 `paired_decode.cases` 的纳秒计时复算吞吐。每轮吞吐为 `活跃流数 × 每流 token 数 / 耗时秒数`。它也检查字段白名单、敏感信息、槽分配、链数量、HTTP 交换计数及历史数据。通过表示公开记录内部一致，不会重新执行模型或验证未公开的原始序列。
+校验器使用 `volta_boost2.cases` 和 `volta_boost.cases` 的 `prefill_s`、`decode_s` 及早期 `paired_decode.cases` 的纳秒计时复算吞吐。每轮吞吐为 `活跃流数 × 每流 token 数 / 耗时秒数`。它也检查字段白名单、敏感信息、槽分配、链数量、HTTP 交换计数及历史数据。通过表示公开记录内部一致，不会重新执行模型或验证未公开的原始序列。
 
 ## 运行自己的输入
 
-完成构建后，在无其他 GPU 进程的机器上用两份不同的 UTF-8 文本测试。先做 8K；核对三轮速度、首 token 和贪心序列后才改为 32768。两份输入都必须足够长；驱动会拒绝循环填充。该公开驱动只加载文本路径；上方 `volta_boost` 计时还保留了视觉工作区。历史输入未发布，结果不应与本页做逐 token 横向对比。
+完成构建后，在无其他 GPU 进程的机器上用两份不同的 UTF-8 文本测试。先做 8K；核对三轮速度、首 token 和贪心序列后才改为 32768。两份输入都必须足够长；驱动会拒绝循环填充和截取后相同的序列。`--vision` 在计时前加载并预热 F16 投影器，确认两个槽的图像行均已写入，再清空两槽用于纯文本测速。若省略该参数，显存条件与首页不同。历史输入未发布，结果不应与本页做逐 token 横向对比。
 
 ```bash
 set -euo pipefail
@@ -266,6 +268,7 @@ for mode in interleaved paired; do
   if [[ $mode == paired ]]; then flags+=(--paired-decode); fi
   flock -n work/inference.lock "$QV_PYTHON" -Bu "$QV_MLC/scripts/v100_qwen4_long_bench.py" \
     --model "$QV_MODEL" --model-lib "$QV_GRAPH" --expect-quantization gguf_q4_k_m \
+    --vision "$QV_WORK/input/gguf/mmproj-F16.gguf" \
     --ctx 524288 --chunk 512 --prefill-tokens "$depth" --decode-context "$depth" \
     --prompt-file work/input/a.txt --prompt-file work/input/b.txt \
     --decode-steps 128 --runs 3 --runtime-greedy --check-greedy-steps 128 \
@@ -274,4 +277,4 @@ for mode in interleaved paired; do
 done
 ```
 
-使用 `optimized` 构建。以上两次运行使用独立进程，不是上表的同进程交错测试。`--paired-decode` 只改变双流解码；单流和双流读入分别看 `single_prefill`、`dual_prefill` 的 `tokens_per_s`，两种解码看 `aggregate_tokens_per_s`。逐项取三轮中位数。检查 `greedy_parity`、两次运行各槽的 `greedy_chains`、`dual512_memory` 和合批的 `tp2_paired_calls`。对应开关见 [profile.sh](../deploy/profile.sh)。结果包含本机路径和 token 序列，**不要提交原始结果**。
+使用 `optimized` 构建。首页对应 `paired`，`interleaved` 是轮流单步解码的独立对照。`--paired-decode` 只改变双流解码；单流和双流读入分别看 `single_prefill`、`dual_prefill` 的 `tokens_per_s`，两种解码看 `aggregate_tokens_per_s`。逐项取三轮中位数。`--check-greedy-steps 128` 为两份输入分别生成单流完整词表参考，再核对每轮双流的两条预测链。检查 `greedy_parity`、各槽的 `greedy_chains`、`dual512_memory` 和合批的 `tp2_paired_calls`。对应开关见 [profile.sh](../deploy/profile.sh)。结果包含本机路径和 token 序列，**不要提交原始结果**。

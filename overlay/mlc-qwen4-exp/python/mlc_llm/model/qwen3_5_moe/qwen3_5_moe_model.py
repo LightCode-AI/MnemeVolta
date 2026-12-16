@@ -154,8 +154,8 @@ class Qwen35MoESparseMoeBlock(nn.Module):
                 return op.concat([proj(row) for row in op.split(x_flat, 2, axis=0)], dim=0)
             return proj(x_flat)
 
-        # The joint single-token kernels use the native TP2 expert layout.
-        # Paired decode and non-native builds keep their separate projections.
+        # Joint router and shared-expert kernels preserve separate batch rows.
+        # Non-native builds keep their existing projections.
         shared_early = shared_result = None
         if (self._use_volta_router_topk and self._use_native_routed_swiglu
                 and hidden_size == 2048 and num_experts == 256 and experts_per_tok == 8
@@ -164,13 +164,13 @@ class Qwen35MoESparseMoeBlock(nn.Module):
                 and hasattr(self.shared_expert.down_proj, "packed")
                 and hasattr(self.gate, "weight") and hasattr(self.shared_expert.gate_up_proj, "packed")
                 and os.environ.get("QWEN4_PUSH_COMBINE") == "1"):
-            if isinstance(num_tokens, int) and num_tokens == 1:
+            if isinstance(num_tokens, int) and (num_tokens == 1 or pair):
                 gate = self.shared_expert.gate_up_proj
                 args = [x_flat, self.gate.weight, gate.packed, gate.rows, gate.columns]
                 result = R.BlockBuilder.current().emit(
                     R.call_dps_packed("mlc.gguf_native.capture.parallel_gate", [a._expr for a in args],
-                        out_sinfo=[R.TensorStructInfo((1, 256), "float16"),
-                                   R.TensorStructInfo((1, 256), "float16")]))
+                        out_sinfo=[R.TensorStructInfo((num_tokens, 256), "float16"),
+                                   R.TensorStructInfo((num_tokens, 256), "float16")]))
                 gate_logits, shared_early = (Tensor(_expr=R.TupleGetItem(result, i)) for i in (0, 1))
             elif not isinstance(num_tokens, int):
                 gate_logits = op.extern("vm.builtin.mlc_gguf_native_gate_prefill",
@@ -227,8 +227,8 @@ class Qwen35MoESparseMoeBlock(nn.Module):
                             shared_early, down.packed, down.rows, down.columns]
                     results = R.BlockBuilder.current().emit(
                         R.call_dps_packed("mlc.gguf_native.capture.parallel_down", [v._expr for v in args],
-                            out_sinfo=[R.TensorStructInfo((8, 2048), "float16"),
-                                       R.TensorStructInfo((1, 2048), "float16")]))
+                            out_sinfo=[R.TensorStructInfo((num_tokens * 8, 2048), "float16"),
+                                       R.TensorStructInfo((num_tokens, 2048), "float16")]))
                     moe_hidden_states, shared_result = (Tensor(_expr=R.TupleGetItem(results, i)) for i in (0, 1))
                 else:
                     moe_hidden_states = self.moe_down_proj(activated, expert_indices)

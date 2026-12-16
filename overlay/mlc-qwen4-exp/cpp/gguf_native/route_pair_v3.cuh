@@ -84,10 +84,62 @@ __device__ __forceinline__ void pair_dot_v3(const uint8_t* p, const __half* x,
   }
 }
 
-template <int Threads, int Unroll, bool StageX, bool Split, bool ByteFloat>
+// Register pipeline for the native 144/176-byte K blocks. Fetch b+1 while
+// consuming b; the last iteration never loads past the end of the row.
+struct RouteBlock {
+  uint4 header;
+  unsigned high, low[4];
+};
+
+template <bool Q5>
+__device__ __forceinline__ RouteBlock route_block(const uint8_t* p, int lane) {
+  RouteBlock v;
+  v.header = *reinterpret_cast<const uint4*>(p);
+  v.high = Q5 ? quants<4>(p + 16 + 4 * lane) : 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    v.low[i] = quants<4>(p + (Q5 ? 48 : 16) + 32 * i + 4 * lane);
+  return v;
+}
+
+template <bool Q5>
+__device__ __forceinline__ void route_pipeline(const uint8_t* p, const float4* tile,
+                                               int lane, unsigned mask, float (&acc)[4]) {
+  constexpr int bytes = Q5 ? 176 : 144;
+  RouteBlock next = route_block<Q5>(p, lane);
+#pragma unroll 1
+  for (int b = 0; b < kHidden / 256; ++b) {
+    const RouteBlock cur = next;
+    if (b + 1 < kHidden / 256) next = route_block<Q5>(p + (b + 1) * bytes, lane);
+    const uint4 h = cur.header;
+    const int shift = (lane & 3) * 8;
+    const unsigned a = h.y >> shift, m = h.z >> shift, t = h.w >> shift;
+    const float scale = half_float(h.x) * ((lane & 4) ? ((a >> 2) & 48) | (t & 15) : a & 63);
+    const float minimum = half_float(h.x >> 16) *
+        ((lane & 4) ? ((m >> 2) & 48) | ((t >> 4) & 15) : m & 63);
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+      const unsigned qs = ((cur.low[g / 2] >> (4 * (g & 1))) & 0x0f0f0f0fu) |
+                          (((cur.high >> g) & 0x01010101u) << 4);
+      const float s = __shfl_sync(mask, scale, g, 8);
+      const float z = __shfl_sync(mask, minimum, g, 8);
+      const float4 v = tile[64 * b + 8 * g + lane];
+      const float x[] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const unsigned bits = __byte_perm(qs, 0x4b000000u, 0x7650 + j);
+        const float q = __fsub_rn(__uint_as_float(bits), 8388608.f);
+        acc[j] = __fmaf_rn(s * q - z, x[j], acc[j]);
+      }
+    }
+  }
+}
+
+template <int Threads, int Unroll, bool StageX, bool Split, bool ByteFloat, bool Pipeline = false>
 __global__ void paired_gate_up_v3(const __half* __restrict__ x, const int32_t* __restrict__ ids,
                                   const uint8_t* __restrict__ packed, const int2* __restrict__ rows,
                                   __half* __restrict__ out) {
+  static_assert(!Pipeline || (StageX && Split && ByteFloat));
   constexpr int features = Threads / 16;
   const int lane = threadIdx.x & 7, octet = threadIdx.x / 8;
   // Split assigns whole warps to each branch when the gate and up slabs
@@ -123,10 +175,12 @@ __global__ void paired_gate_up_v3(const __half* __restrict__ x, const int32_t* _
   if (desc.x < 0) {
     acc[0] = __int_as_float(0x7fc00000);
   } else if (desc.y == kQ4_K && !(addr & 15)) {
-    if constexpr (!StageX && !ByteFloat) dot_k<false, Unroll>(p, x, lane, mask, acc);
+    if constexpr (Pipeline) route_pipeline<false>(p, tile, lane, mask, acc);
+    else if constexpr (!StageX && !ByteFloat) dot_k<false, Unroll>(p, x, lane, mask, acc);
     else pair_dot_v3<kQ4_K, Unroll, StageX, ByteFloat>(p, x, tile, lane, mask, acc);
   } else if (desc.y == kQ5_K && !(addr & 15)) {
-    if constexpr (!StageX && !ByteFloat) dot_k<true, Unroll>(p, x, lane, mask, acc);
+    if constexpr (Pipeline) route_pipeline<true>(p, tile, lane, mask, acc);
+    else if constexpr (!StageX && !ByteFloat) dot_k<true, Unroll>(p, x, lane, mask, acc);
     else pair_dot_v3<kQ5_K, Unroll, StageX, ByteFloat>(p, x, tile, lane, mask, acc);
   } else if (lookup) {
     pair_dot_v3<kIQ4_XS, Unroll, StageX, false>(p, x, tile, lane, mask, acc);
@@ -169,7 +223,7 @@ __global__ void paired_gate_up_v3(const __half* __restrict__ x, const int32_t* _
 }
 
 template <int Threads = 128, int Unroll = 2, bool StageX = true, bool Split = false,
-          bool ByteFloat = false>
+          bool ByteFloat = false, bool Pipeline = false>
 cudaError_t launch_pair_v3(const __half* x, const int32_t* ids, const uint8_t* packed,
                            const int32_t* rows, const int32_t* columns, __half* out,
                            cudaStream_t stream) {
@@ -180,7 +234,7 @@ cudaError_t launch_pair_v3(const __half* x, const int32_t* ids, const uint8_t* p
     return moe_gate_up_swiglu(x, ids, packed, rows, columns, out, stream);
   }
   const dim3 grid(kFeatures * 16 / Threads, kRoutes);
-  paired_gate_up_v3<Threads, Unroll, StageX, Split, ByteFloat><<<grid, Threads, 0, stream>>>(
+  paired_gate_up_v3<Threads, Unroll, StageX, Split, ByteFloat, Pipeline><<<grid, Threads, 0, stream>>>(
       x, ids, packed, reinterpret_cast<const int2*>(rows), out);
   return cudaGetLastError();
 }

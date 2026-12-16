@@ -59,7 +59,7 @@ __device__ __forceinline__ float bulk_factors(const float* scores, int count, in
   return carry;
 }
 
-template <int Heads, int Warps, int Unroll>
+template <int Heads, int Warps, int Unroll, bool Pair = false>
 __global__ void attention_bulk_fast(const __half* __restrict__ q, const int32_t* positions,
                                     int start, const __half* k_sink, const __half* v_sink,
                                     const __half* k_tail, const __half* v_tail, int tail_capacity,
@@ -68,6 +68,7 @@ __global__ void attention_bulk_fast(const __half* __restrict__ q, const int32_t*
   static_assert(kTokensPerSplit == 128 && kHeadDim == 256 && kWarp == 32 && kQueryHeads == 8);
   static_assert((Heads == 4 || Heads == 8) && (Warps == 4 || Warps == 8));
   constexpr int threads = Warps * kWarp, cols = kHeadDim / threads;
+  static_assert(!Pair || (cols == 2 && kStride % 2 == 0));
   const int row = blockIdx.y, split = blockIdx.x, tid = threadIdx.x;
   const int warp = tid / kWarp, lane = tid % kWarp;
   const int head = row * kQueryHeads + blockIdx.z * Heads;
@@ -78,7 +79,9 @@ __global__ void attention_bulk_fast(const __half* __restrict__ q, const int32_t*
   __shared__ const __half* value[kTokensPerSplit];
   __shared__ int live[4];
   __shared__ float scores[Heads][kTokensPerSplit + 1];
-  __shared__ float2 factors[Heads][kTokensPerSplit];
+  // One extra float2 per head prevents all norm lanes hitting the same
+  // pair of banks at the same token in the paired kernel.
+  __shared__ float2 factors[Heads][kTokensPerSplit + (Pair ? 1 : 0)];
 
   // Compute pointers just once for all heads, using this query's seal
   // boundary. Compact negative entries stably (not just trailing padding)
@@ -134,11 +137,28 @@ __global__ void attention_bulk_fast(const __half* __restrict__ q, const int32_t*
   // Each V element is read and converted once. Unroll across tokens to
   // overlap pointer and global loads with independent per-head updates.
   float result[Heads][cols] = {};
+  float norm = 0.f;
 #pragma unroll Unroll
   for (int j = 0; j < count; ++j) {
     float x[cols];
+    if constexpr (Pair) {
+      // Adjacent columns share a single aligned 32-bit load. Convert to
+      // FP32 before arithmetic, just as in the two scalar stripes.
+      const float2 pair = __half22float2(reinterpret_cast<const __half2*>(value[j])[tid]);
+      x[0] = pair.x;
+      x[1] = pair.y;
+    } else {
 #pragma unroll
-    for (int c = 0; c < cols; ++c) x[c] = __half2float(value[j][tid + c * threads]);
+      for (int c = 0; c < cols; ++c) x[c] = __half2float(value[j][tid + c * threads]);
+    }
+    // Overlap the serial normalizer with V loads. Use one lane per head
+    // rather than running a second 128-step loop after all V updates.
+    if constexpr (Pair) {
+      if (tid < Heads) {
+        const float2 aw = factors[tid][j];
+        norm = aw.x * norm + aw.y;
+      }
+    }
 #pragma unroll
     for (int h = 0; h < Heads; ++h) {
       const float2 aw = factors[h][j];
@@ -148,21 +168,26 @@ __global__ void attention_bulk_fast(const __half* __restrict__ q, const int32_t*
   }
 #pragma unroll
   for (int h = 0; h < Heads; ++h) {
+    if constexpr (Pair) {
+      reinterpret_cast<float2*>(dst + h * step)[tid] = make_float2(result[h][0], result[h][1]);
+    } else {
 #pragma unroll
-    for (int c = 0; c < cols; ++c) dst[h * step + tid + c * threads] = result[h][c];
+      for (int c = 0; c < cols; ++c) dst[h * step + tid + c * threads] = result[h][c];
+    }
   }
   if (tid < Heads) {
-    float norm = 0.f;
+    if constexpr (!Pair) {
 #pragma unroll 8
-    for (int j = 0; j < count; ++j) {
-      const float2 aw = factors[tid][j];
-      norm = aw.x * norm + aw.y;
+      for (int j = 0; j < count; ++j) {
+        const float2 aw = factors[tid][j];
+        norm = aw.x * norm + aw.y;
+      }
     }
     dst[tid * step + kHeadDim + 1] = norm;
   }
 }
 
-template <int Heads = 8, int Warps = 8, int Unroll = 4>
+template <int Heads = 8, int Warps = 8, int Unroll = 4, bool Pair = false>
 inline void launch_attention_bulk_fast(const __half* queries, const int32_t* positions, int start,
                                        const __half* k_sink, const __half* v_sink,
                                        const __half* k_tail, const __half* v_tail,
@@ -170,7 +195,7 @@ inline void launch_attention_bulk_fast(const __half* queries, const int32_t* pos
                                        const __half* v_mirror, int rows, int stride,
                                        float* workspace, __half* output, cudaStream_t stream) {
   const int splits = (stride + kTokensPerSplit - 1) / kTokensPerSplit;
-  attention_bulk_fast<Heads, Warps, Unroll>
+  attention_bulk_fast<Heads, Warps, Unroll, Pair>
       <<<dim3(splits, rows, kQueryHeads / Heads), kWarp * Warps, 0, stream>>>(
           queries, positions, start, k_sink, v_sink, k_tail, v_tail, tail_capacity,
           k_mirror, v_mirror, stride, workspace);

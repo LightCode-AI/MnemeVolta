@@ -921,6 +921,31 @@ int DecodeToken(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
   return next;
 }
 
+// Same paired graph and commit as forward_pair; only the Disco payload changes.
+int64_t DecodePairTokens(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
+                         tvm::ffi::Function decode, tvm::ffi::Array<tvm::ffi::Any> params,
+                         Tensor ids, Tensor workspace, Tensor answer, int hidden_size,
+                         int active_vocab, int token0, int token1) {
+  const auto device = tvm::runtime::DiscoWorker::ThreadLocal()->default_device;
+  TVM_FFI_ICHECK(token0 >= 0 && token0 < active_vocab && token1 >= 0 && token1 < active_vocab);
+  TVM_FFI_ICHECK(ids->ndim == 1 && ids->shape[0] == 2 && SameType(ids->dtype, kInt32) &&
+                 ids->device.device_type == kDLCUDA && ids->device.device_id == device.device_id &&
+                 ids.IsContiguous());
+  DeviceAPI::Get(device)->SetDevice(device);
+  const auto stream = static_cast<cudaStream_t>(DeviceAPI::Get(device)->GetCurrentStream(device));
+  const int32_t input[2] = {token0, token1};
+  CheckCUDA(cudaMemcpyAsync(ptr<int32_t>(ids), input, sizeof(input), cudaMemcpyHostToDevice, stream));
+  ForwardPair(cache, rnn, embed, decode, params, ids, workspace, answer, hidden_size, active_vocab);
+  int32_t next[2] = {-1, -1};
+  CheckCUDA(cudaMemcpyAsync(next, ptr<int32_t>(answer), sizeof(next), cudaMemcpyDeviceToHost, stream));
+  CheckCUDA(cudaStreamSynchronize(stream));
+  // Slot 0 occupies the low word. Never shift a negative reduction sentinel.
+  for (int32_t token : next) {
+    if (token < 0 || token >= active_vocab) return -1;
+  }
+  return (int64_t{next[1]} << 32) | next[0];
+}
+
 Tensor DecodeGreedyBlock(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
                          tvm::ffi::Function decode, tvm::ffi::Array<tvm::ffi::Any> params,
                          Tensor seed, Tensor spare_position, Tensor workspace, Tensor trajectory,
@@ -993,6 +1018,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def("mlc.qwen4_long_cache.forward_greedy", ForwardGreedy)
       .def("mlc.qwen4_long_cache.decode_token", DecodeToken)
       .def("mlc.qwen4_long_cache.forward_pair", ForwardPair)
+      .def("mlc.qwen4_long_cache.decode_pair_tokens", DecodePairTokens)
       .def("mlc.qwen4_long_cache.forward_greedy_with_ple", ForwardGreedyWithPLE)
       .def("mlc.qwen4_long_cache.forward_rank_greedy", ForwardRankGreedy)
       .def("mlc.qwen4_long_cache.decode_greedy_block", DecodeGreedyBlock)

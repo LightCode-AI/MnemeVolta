@@ -120,15 +120,34 @@ __device__ __forceinline__ void combine(float2 dot, __half n0, __half n1,
 
 // Eight lanes per descriptor. Each float2 holds corresponding chains for
 // different tokens, not adjacent columns. Share each dequantized weight.
-__global__ void Up(const __half* __restrict__ act, const __half* __restrict__ normed,
-                   const uint8_t* __restrict__ packed, const int32_t* __restrict__ rows,
-                   const int32_t* __restrict__ columns, __half* __restrict__ out) {
+enum class Inputs { Direct, Early };
+
+template <Inputs Mode>
+__device__ __forceinline__ void up_core(const __half* act, const __half* normed,
+                                        const uint8_t* packed, const int32_t* rows,
+                                        const int32_t* columns, __half* out) {
   const int feature = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
   const int lane = threadIdx.x & 7;
   const int r = ((threadIdx.x >> 3) & 3) * 2048 + feature;
-  const int offset = rows[2*r], type = rows[2*r + 1];
-  const auto* row = packed + (offset >= 0 ? offset : 0);
+  int offset, type;
+  if constexpr (Mode == Inputs::Direct) {
+    offset = rows[2*r];
+    type = rows[2*r + 1];
+  } else {
+    const int2 desc = reinterpret_cast<const int2*>(rows)[r];
+    offset = desc.x;
+    type = desc.y;
+  }
   const __half n0 = normed[r], n1 = normed[8192+r];
+  uint2 early[2][8];
+  if constexpr (Mode == Inputs::Early) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      early[0][i] = reinterpret_cast<const uint2*>(act)[i*8 + lane];
+      early[1][i] = reinterpret_cast<const uint2*>(act)[i*8 + lane + 64];
+    }
+  }
+  const auto* row = packed + (offset >= 0 ? offset : 0);
   float2 a[4] = {};
   const bool fast = !columns && offset >= 0 && type == kQ8_0 &&
                     !(reinterpret_cast<uintptr_t>(row) & 3) && !(reinterpret_cast<uintptr_t>(act) & 7);
@@ -147,7 +166,8 @@ __global__ void Up(const __half* __restrict__ act, const __half* __restrict__ no
       for (int h = 0; h < 2; ++h) {
         const float d = __half2float(__ushort_as_half(h ? tail >> 16 : head));
         const unsigned q = h ? odd : (left >> 16) | (next << 16);
-        const uint2 u = x[(g+h)*8], v = x[(g+h)*8 + 64];
+        const uint2 u = Mode == Inputs::Early ? early[0][g+h] : x[(g+h)*8];
+        const uint2 v = Mode == Inputs::Early ? early[1][g+h] : x[(g+h)*8 + 64];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const float coeff = d * int8_t(q >> (j*8));
@@ -186,6 +206,18 @@ __global__ void Up(const __half* __restrict__ act, const __half* __restrict__ no
   }
 }
 
+__global__ void Up(const __half* __restrict__ act, const __half* __restrict__ normed,
+                   const uint8_t* __restrict__ packed, const int32_t* __restrict__ rows,
+                   const int32_t* __restrict__ columns, __half* __restrict__ out) {
+  up_core<Inputs::Direct>(act, normed, packed, rows, columns, out);
+}
+
+__global__ void UpPrefetch(const __half* __restrict__ act, const __half* __restrict__ normed,
+                           const uint8_t* __restrict__ packed, const int32_t* __restrict__ rows,
+                           __half* __restrict__ out) {
+  up_core<Inputs::Early>(act, normed, packed, rows, nullptr, out);
+}
+
 // Two 12 KiB stages: eight producer warps decode one Q8 tile while two
 // consumers (one per token) each advance their 32 original FP32 chains.
 // Shared memory holds a single copy of the decoded weights, no split-K.
@@ -218,16 +250,21 @@ __device__ __forceinline__ float consume(const Stage& s, int token, int lane, fl
   return sum;
 }
 
-__device__ __forceinline__ void finish(float sum, int token, int lane, __half* act, __half* raw) {
+__device__ __forceinline__ void finish_row(float sum, int token, int lane, int r,
+                                            __half* act, __half* raw) {
   #pragma unroll
   for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(kMask, sum, d);
   if (!lane) {
     const __half p = __float2half_rn(sum);
-    if (blockIdx.x < 256) {
+    if (r < 256) {
       const __half v = p * __float2half_rn(.25f);
-      act[256*token + blockIdx.x] = v * sigmoid(v);
-    } else raw[4*token + blockIdx.x - 256] = p;
+      act[256*token + r] = v * sigmoid(v);
+    } else raw[4*token + r - 256] = p;
   }
+}
+
+__device__ __forceinline__ void finish(float sum, int token, int lane, __half* act, __half* raw) {
+  finish_row(sum, token, lane, blockIdx.x, act, raw);
 }
 
 __global__ void Down(const __half* __restrict__ x, const uint8_t* __restrict__ packed,
@@ -266,13 +303,138 @@ __global__ void Down(const __half* __restrict__ x, const uint8_t* __restrict__ p
   if (token >= 0) finish(consume(stages[1], token, lane, sum), token, lane, act, raw);
 }
 
+// Eight producer warps share activation loads and conversions across two
+// complete rows. Each of the four consumers owns one (row, token) pair.
+constexpr int kPairRows = 2;
+constexpr int kProducers = 8;
+
+struct PairTile {
+  float2 w[kPairRows][512];
+  float2 x[2][512];
+};
+
+struct PairBatch {
+  static constexpr int kCount = 16 / kProducers;
+  struct Packet {
+    __half2 x[2];
+    __half d[kPairRows];
+    int16_t q[kPairRows];
+  } packets[kCount];
+
+  __device__ __forceinline__ void fetch(const uint8_t* const* row, const __half2* x, int base) {
+    const unsigned t = threadIdx.x;
+    #pragma unroll
+    for (int j = 0; j < kCount; ++j) {
+      const unsigned g = base + j * (2 * kProducers) + (t >> 4);
+      const int col = g * 16 + (t & 15);
+      packets[j].x[0] = x[col];
+      packets[j].x[1] = x[4096 + col];
+      #pragma unroll
+      for (int r = 0; r < kPairRows; ++r) {
+        const auto* src = row[r] + g * 34;
+        packets[j].d[r] = *reinterpret_cast<const __half*>(src);
+        packets[j].q[r] = reinterpret_cast<const int16_t*>(src + 2)[t & 15];
+      }
+    }
+  }
+
+  __device__ __forceinline__ float2 weights(int j, int r) const {
+    const float d = __half2float(packets[j].d[r]);
+    const int q = packets[j].q[r];
+    return make_float2(d * int8_t(q), d * (q >> 8));
+  }
+
+  __device__ __forceinline__ void publish(PairTile& tile) const {
+    const unsigned t = threadIdx.x;
+    #pragma unroll
+    for (int j = 0; j < kCount; ++j) {
+      const unsigned i = j * kProducers * 32 + t;
+      #pragma unroll
+      for (int r = 0; r < kPairRows; ++r) tile.w[r][i] = weights(j, r);
+      #pragma unroll
+      for (int k = 0; k < 2; ++k) tile.x[k][i] = __half22float2(packets[j].x[k]);
+    }
+  }
+};
+
+__device__ __forceinline__ float consume_pair(const PairTile& tile, int r, int token,
+                                              unsigned lane, float sum) {
+  const auto* w = reinterpret_cast<const float*>(tile.w[r]);
+  const auto* x = reinterpret_cast<const float*>(tile.x[token]);
+  #pragma unroll
+  for (int i = 0; i < 32; ++i) sum = __fmaf_rn(w[32*i + lane], x[32*i + lane], sum);
+  return sum;
+}
+
+// Keep the mixed-format decoder out of each unrolled producer path. If a
+// two-row CTA has an exceptional row, use one warp per row for the whole CTA.
+__device__ __noinline__ void cold_pair(const __half* x, const uint8_t* packed, int2 d,
+                                       int r, __half* act, __half* raw) {
+  const int lane = threadIdx.x & 31;
+  const auto* row = packed + (d.x >= 0 ? d.x : 0);
+  float2 sum = {};
+  #pragma unroll 1
+  for (int g = 0; g < 256; ++g) {
+    const int i = 32*g + lane;
+    const float w = d.x < 0 ? __int_as_float(0x7fc00000) : scalar(row, d.y, g, lane);
+    sum = step(sum, w, x[i], x[8192+i]);
+  }
+  finish_row(sum.x, 0, lane, r, act, raw);
+  finish_row(sum.y, 1, lane, r, act, raw);
+}
+
+__global__ void DownPrefetch(const __half* __restrict__ x, const uint8_t* __restrict__ packed,
+                             const int2* __restrict__ rows, __half* act, __half* raw) {
+  __shared__ PairTile tiles[2];
+  const int first = blockIdx.x * kPairRows, warp = threadIdx.x / 32;
+  const uint8_t* row[kPairRows];
+  bool fast = true;
+  #pragma unroll
+  for (int r = 0; r < kPairRows; ++r) {
+    const int2 d = rows[first+r];
+    row[r] = packed + (d.x >= 0 ? d.x : 0);
+    fast &= d.x >= 0 && d.y == kQ8_0 && !(reinterpret_cast<uintptr_t>(row[r]) & 1);
+  }
+  if (!fast) {
+    if (warp < kPairRows) cold_pair(x, packed, rows[first+warp], first+warp, act, raw);
+    return;
+  }
+  const bool loader = warp < kProducers;
+  const int r = (warp - kProducers) / 2, token = (warp - kProducers) & 1;
+  const unsigned lane = threadIdx.x & 31;
+  const auto* pairs = reinterpret_cast<const __half2*>(x);
+  PairBatch queue[8];
+  if (loader) queue[0].fetch(row, pairs, 0);
+  // Fetch one tile ahead with static indices to keep packets in registers.
+  // Every barrier publishes the next tile and releases the previous tile.
+  float sum = 0.f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    if (loader) {
+      if (i + 1 < 8) queue[i+1].fetch(row, pairs, 32*(i+1));
+      queue[i].publish(tiles[i & 1]);
+    } else if (i) {
+      sum = consume_pair(tiles[(i-1) & 1], r, token, lane, sum);
+    }
+    __syncthreads();
+  }
+  if (!loader) {
+    sum = consume_pair(tiles[1], r, token, lane, sum);
+    finish_row(sum, token, lane, first+r, act, raw);
+  }
+}
+
 }  // namespace mhc_pair_impl
 
 cudaError_t mhc_pair_up(const __half* act, const __half* normed, const uint8_t* packed,
                         const int32_t* rows, const int32_t* columns, __half* out,
                         cudaStream_t stream) {
   if (!act || !normed || !packed || !rows || !out) return cudaErrorInvalidValue;
-  mhc_pair_impl::Up<<<512, 128, 0, stream>>>(act, normed, packed, rows, columns, out);
+  if (columns || (reinterpret_cast<uintptr_t>(rows) & 7) || (reinterpret_cast<uintptr_t>(act) & 7)) {
+    mhc_pair_impl::Up<<<512, 128, 0, stream>>>(act, normed, packed, rows, columns, out);
+  } else {
+    mhc_pair_impl::UpPrefetch<<<1024, 64, 0, stream>>>(act, normed, packed, rows, out);
+  }
   return cudaGetLastError();
 }
 
@@ -281,7 +443,13 @@ cudaError_t mhc_pair_down(const __half* x, const uint8_t* packed, const int32_t*
                           cudaStream_t stream) {
   if (!x || !packed || !rows || !act || (n != 256 && n != 260) ||
       (n == 260 && !raw_inject)) return cudaErrorInvalidValue;
-  mhc_pair_impl::Down<<<n, 320, 0, stream>>>(x, packed, rows, columns, act, raw_inject);
+  if (columns || (reinterpret_cast<uintptr_t>(rows) & 7) || (reinterpret_cast<uintptr_t>(x) & 3)) {
+    mhc_pair_impl::Down<<<n, 320, 0, stream>>>(x, packed, rows, columns, act, raw_inject);
+  } else {
+    constexpr int threads = 32 * (mhc_pair_impl::kProducers + 2 * mhc_pair_impl::kPairRows);
+    mhc_pair_impl::DownPrefetch<<<n / mhc_pair_impl::kPairRows, threads, 0, stream>>>(
+        x, packed, reinterpret_cast<const int2*>(rows), act, raw_inject);
+  }
   return cudaGetLastError();
 }
 

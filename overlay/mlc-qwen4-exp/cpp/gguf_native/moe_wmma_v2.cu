@@ -594,6 +594,269 @@ cudaError_t launch_next(const __half* x, const int32_t* indptr, const uint8_t* p
   return cudaGetLastError();
 }
 
+// PP6 gate/up: each octet owns one GGML row, including its metadata. Two 64-byte
+// stripes give each lane eight adjacent values per vector store. Q5's high
+// bits need only one load per stripe pair. No assumption about row spacing.
+struct Stripe {
+  uint4 h;
+  uint2 lo[2], hi;
+};
+
+__device__ __forceinline__ Stripe fetch_stripe(const uint8_t* row, int format, int tile, int lane) {
+  Stripe q;
+  const int c = (lane & 7) * 8;
+  if (format == kIQ4_XS) {
+    const auto* p = row + tile * 136;
+    const uint2 h = *reinterpret_cast<const uint2*>(p);
+    q.h = make_uint4(h.x, h.y, 0, 0);
+    q.lo[0] = *reinterpret_cast<const uint2*>(p + 8 + c);
+    q.lo[1] = *reinterpret_cast<const uint2*>(p + 72 + c);
+    q.hi = make_uint2(0, 0);
+  } else {
+    const bool q5 = format == kQ5_K;
+    const auto* p = row + tile * (q5 ? 176 : 144);
+    const auto* l = p + (q5 ? 48 : 16) + c;
+    q.h = *reinterpret_cast<const uint4*>(p);
+    q.lo[0] = *reinterpret_cast<const uint2*>(l);
+    q.lo[1] = *reinterpret_cast<const uint2*>(l + 64);
+    q.hi = q5 ? *reinterpret_cast<const uint2*>(p + 16 + (c & 31)) : make_uint2(0, 0);
+  }
+  return q;
+}
+
+template <bool IQ>
+__device__ __forceinline__ void expand_stripe(const Stripe& q, int lane, __half (*b)[264]) {
+  const int g = lane & 7;
+  const auto h = q.h;
+  float scale, bias = 0.f;
+  if constexpr (IQ) {
+    const unsigned lo = (h.y >> (g * 4)) & 15, hi = (h.x >> (16 + g * 2)) & 3;
+    scale = fp16(h.x) * (static_cast<int>(lo | (hi << 4)) - 32);
+  } else {
+    const int sh = (g & 3) * 8;
+    const unsigned s = h.y >> sh, m = h.z >> sh, t = h.w >> sh;
+    const unsigned sc = g < 4 ? s & 63 : ((s >> 2) & 48) | (t & 15);
+    const unsigned mn = g < 4 ? m & 63 : ((m >> 2) & 48) | ((t >> 4) & 15);
+    scale = fp16(h.x) * sc;
+    bias = fp16(h.x >> 16) * mn;
+  }
+  const float code = iq4_code(lane & 15);
+#pragma unroll
+  for (int t = 0; t < 2; ++t) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int group = t * 4 + (IQ ? g / 2 : (g / 4) * 2 + j);
+      const float d = __shfl_sync(kAll, scale, group, 8);
+      const float dm = __shfl_sync(kAll, bias, group, 8);
+      const int col = IQ ? (g & 1) * 8 + j * 16 : (g & 3) * 8;
+      struct alignas(16) Half8 {
+        __half2 pair[4];
+      } v;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const unsigned lo = i ? q.lo[t].y : q.lo[t].x;
+        const unsigned hi = i ? q.hi.y : q.hi.x;
+        const unsigned qs = ((lo >> (4 * j)) & 0x0f0f0f0fu) | (((hi >> group) & 0x01010101u) << 4);
+        float w[4];
+#pragma unroll
+        for (int z = 0; z < 4; ++z) {
+          if constexpr (IQ) w[z] = d * __shfl_sync(kAll, code, (qs >> (8 * z)) & 15);
+          else w[z] = d * pp_byte<true, 0>(qs, z) - dm;
+        }
+        v.pair[2 * i] = __floats2half2_rn(w[0], w[1]);
+        v.pair[2 * i + 1] = __floats2half2_rn(w[2], w[3]);
+      }
+      *reinterpret_cast<Half8*>(b[lane / 8] + b_index<256>(group * 32 + col)) = v;
+    }
+  }
+}
+
+// Keep the two ordered K32 chains. Stage the first 24 of up to 64 routed
+// rows for coalesced loads, then reclaim the input tile for the epilogue.
+constexpr int kGateTile = 64;
+__global__ __launch_bounds__(kThreads, 3) void project_prefix_gate(
+    const __half* __restrict__ x, const int32_t* __restrict__ indptr,
+    const uint8_t* __restrict__ packed, const int2* __restrict__ rows, __half* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  constexpr int TM = kGateTile, Staged = 24, M = 4096, N = 512, K = 2048;
+  union Tile {
+    __half in[32 + Staged][264];  // B, then A prefix
+    float partial[2][TM][32];
+  };
+  __shared__ __align__(32) Tile smem;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
+  const int wk = warp & 1, wm = (warp / 2) * 8;
+  const auto r = route<TM>(indptr, blockIdx.y, M, lane);
+  if (!r.count) return;
+  const int col = blockIdx.x * 32;
+  const int2 desc = rows[r.expert * N + col + warp * 4 + (lane & 3)];
+  const int type = desc.x < 0 ? -1 : desc.y;
+  const int first_type = __shfl_sync(kAll, type, 0);
+  const int align = type == kQ6_K ? 2 : type == kIQ4_XS ? 8 : 16;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(packed) + desc.x;
+  const bool uniform = __all_sync(kAll, type == first_type && !(addr & (align - 1)));
+  const int format = uniform ? first_type : -1;
+  wmma::fragment<wmma::accumulator, 8, 32, 16, float> sum[TM / 32];
+#pragma unroll
+  for (int i = 0; i < TM / 32; ++i) wmma::fill_fragment(sum[i], 0.f);
+  const bool stripes = format == kQ4_K || format == kQ5_K || format == kIQ4_XS;
+  const uint8_t* row_base = packed;
+  Stripe q;
+  if (stripes) {
+    row_base += __shfl_sync(kAll, desc.x, lane / 8);
+    q = fetch_stripe(row_base, format, 0, lane);
+  }
+#pragma unroll 1
+  for (int base = 0; base < K; base += 256) {
+#pragma unroll
+    for (int tr = warp; tr < Staged; tr += kWarps) {
+      if (tr < ((r.count + 7) & ~7)) {
+        const int row = min(M - 1, r.first + tr);
+        *reinterpret_cast<uint4*>(&smem.in[32 + tr][lane * 8]) =
+            *reinterpret_cast<const uint4*>(x + row * K + base + lane * 8);
+      }
+    }
+    if (stripes) {
+      if (format == kIQ4_XS) expand_stripe<true>(q, lane, &smem.in[warp * 4]);
+      else expand_stripe<false>(q, lane, &smem.in[warp * 4]);
+      // Issue the next compressed payload before consuming this B via WMMA.
+      if (base + 256 < K) q = fetch_stripe(row_base, format, base / 256 + 1, lane);
+    } else {
+      next_unpack<true>(packed, desc, type, format, base, lane, &smem.in[warp * 4]);
+    }
+    __syncthreads();
+    if (wm < r.count) {
+#pragma unroll 2
+      for (int j = 0; j < 128; j += 16) {
+        const int ka = (j / 32) * 64 + wk * 32 + j % 32;
+        wmma::fragment<wmma::matrix_b, 8, 32, 16, __half, wmma::col_major> bf;
+        wmma::load_matrix_sync(bf, &smem.in[0][wk * 128 + j], 264);
+#pragma unroll
+        for (int i = 0; i < TM / 32; ++i) {
+          const int tr = wm + i * 32;
+          if (tr < r.count) {
+            wmma::fragment<wmma::matrix_a, 8, 32, 16, __half, wmma::row_major> af;
+            if (tr < Staged) {
+              wmma::load_matrix_sync(af, &smem.in[32 + tr][ka], 264);
+            } else {
+              const int row = min(M - 8, r.first + tr);
+              wmma::load_matrix_sync(af, x + row * K + base + ka, K);
+            }
+            wmma::mma_sync(sum[i], af, bf, sum[i]);
+          }
+        }
+      }
+    }
+    __syncthreads();  // before overwriting B with either next K or partials
+  }
+#pragma unroll
+  for (int i = 0; i < TM / 32; ++i) {
+    const int tr = wm + i * 32;
+    if (tr < r.count)
+      wmma::store_matrix_sync(&smem.partial[wk][tr][0], sum[i], 32, wmma::mem_row_major);
+  }
+  __syncthreads();
+  for (int j = tid * 2; j < r.count * 32; j += 2 * kThreads) {
+    const int tr = j / 32, tc = j % 32;
+    // Direct suffix only: undo the shift of a fragment crossing the end of X.
+    const int src = tr + (tr < Staged ? 0 : max(0, r.first + (tr & ~7) + 8 - M));
+    const auto a = *reinterpret_cast<float2*>(&smem.partial[0][src][tc]);
+    const auto b = *reinterpret_cast<float2*>(&smem.partial[1][src][tc]);
+    *reinterpret_cast<__half2*>(out + (r.first + tr) * N + col + tc) =
+        __floats2half2_rn(a.x + b.x, a.y + b.y);
+  }
+#else
+  asm volatile("trap;");
+#endif
+}
+
+// PP7 down: one CTA per (expert, N64), keeping all of K in B across
+// arbitrarily many batches. Both N halves consume the same staged A.
+// 33792 bytes of B + 8448 of A/partials, 2 CTAs per V100 SM.
+__global__ __launch_bounds__(kThreads, 2) void project_resident_down(
+    const __half* __restrict__ x, const int32_t* __restrict__ indptr,
+    const uint8_t* __restrict__ packed, const int2* __restrict__ rows, __half* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  constexpr int M = 4096, N = 2048, K = 256;
+  __shared__ __align__(32) __half b[64][264];
+  union Scratch {
+    __half a[16][264];
+    float partial[2][16][64];
+  };
+  __shared__ __align__(32) Scratch smem;
+  const int expert = blockIdx.y, col = blockIdx.x * 64;
+  const int start = indptr[expert], end = indptr[expert + 1];
+  if (start < 0 || end > M || start >= end) return;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
+  const int wk = warp & 1, wn = (warp / 2 % 2) * 32, wm = (warp / 4) * 8;
+#pragma unroll 2
+  for (int i = 0; i < 2; ++i) {
+    const int off = warp * 4 + i * 32;
+    const int2 desc = rows[expert * N + col + off + (lane & 3)];
+    const int type = desc.x < 0 ? -1 : desc.y;
+    const int first_type = __shfl_sync(kAll, type, 0);
+    const int align = type == kQ6_K ? 2 : type == kIQ4_XS ? 8 : 16;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(packed) + desc.x;
+    const bool uniform = __all_sync(kAll, type == first_type && !(addr & (align - 1)));
+    next_unpack<true>(packed, desc, type, uniform ? first_type : -1, 0, lane, &b[off]);
+  }
+#pragma unroll 1
+  for (int first = start; first < end; first += 16) {
+    const int count = min(16, end - first);
+#pragma unroll
+    for (int tr = warp; tr < 16; tr += kWarps) {
+      if (tr < ((count + 7) & ~7)) {
+        const int row = min(M - 1, first + tr);
+        *reinterpret_cast<uint4*>(&smem.a[tr][lane * 8]) =
+            *reinterpret_cast<const uint4*>(x + row * K + lane * 8);
+      }
+    }
+    __syncthreads();
+    wmma::fragment<wmma::accumulator, 8, 32, 16, float> sum;
+    wmma::fill_fragment(sum, 0.f);
+    if (wm < count) {
+#pragma unroll 4
+      for (int j = 0; j < 128; j += 16) {
+        const int ka = (j / 32) * 64 + wk * 32 + j % 32;
+        wmma::fragment<wmma::matrix_b, 8, 32, 16, __half, wmma::col_major> bf;
+        wmma::fragment<wmma::matrix_a, 8, 32, 16, __half, wmma::row_major> af;
+        wmma::load_matrix_sync(bf, &b[wn][wk * 128 + j], 264);
+        wmma::load_matrix_sync(af, &smem.a[wm][ka], 264);
+        wmma::mma_sync(sum, af, bf, sum);
+      }
+    }
+    __syncthreads();  // partials alias A, never B
+    if (wm < count) wmma::store_matrix_sync(&smem.partial[wk][wm][wn], sum, 64, wmma::mem_row_major);
+    __syncthreads();
+    for (int j = tid * 2; j < count * 64; j += 2 * kThreads) {
+      const int tr = j / 64, tc = j % 64;
+      const auto a = *reinterpret_cast<float2*>(&smem.partial[0][tr][tc]);
+      const auto d = *reinterpret_cast<float2*>(&smem.partial[1][tr][tc]);
+      *reinterpret_cast<__half2*>(out + (first + tr) * N + col + tc) =
+          __floats2half2_rn(a.x + d.x, a.y + d.y);
+    }
+    if (first + 16 < end) __syncthreads();
+  }
+#else
+  asm volatile("trap;");
+#endif
+}
+
+// A single 0..3 sets both projections. 6 is gate/up only, 7 down only.
+// Two digits select gate/up and down independently; zero keeps auto.
+// Read per call for differential testing, rejecting malformed pairs as a unit.
+int prefill_policy(bool down) {
+  const char* pp = std::getenv("MV_BOOST_PP");
+  if (!pp || !pp[0]) return 0;
+  const auto common = [](char c) { return c >= '0' && c <= '3'; };
+  if (!pp[1]) {
+    const bool valid = common(pp[0]) || pp[0] == (down ? '7' : '6');
+    return valid ? pp[0] - '0' : 0;
+  }
+  if (pp[2] || (!common(pp[0]) && pp[0] != '6') || (!common(pp[1]) && pp[1] != '7')) return 0;
+  return pp[down ? 1 : 0] - '0';
+}
+
 }  // namespace
 
 cudaError_t moe_group_prefill_v2_mode(const __half* x, const int32_t* indptr, const uint8_t* packed,
@@ -609,22 +872,31 @@ cudaError_t moe_group_prefill_v2_mode(const __half* x, const int32_t* indptr, co
   if (!x || !indptr || !packed || !rows || !out) return cudaErrorInvalidValue;
   if (mode == MoeWmmaMode::kAuto) {
 #ifndef MLC_WMMA_V3_TEST
-    // 1 = both, 2 = gate/up only, 3 = down only. All other values retain
-    // the previous V3/V2 dispatch, including the non-selected projection.
     if (m == 4096) {
-      // A single digit sets both projections. Two digits are gate/down,
-      // respectively. Zero in either position preserves the original auto
-      // selection. Read on every call (for differential testing).
-      const char* pp = std::getenv("MV_BOOST_PP");
-      if (pp && *pp >= '0' && *pp <= '3' &&
-          (!pp[1] || (pp[1] >= '0' && pp[1] <= '3' && !pp[2]))) {
-        const int policy = pp[n != 512 && pp[1] ? 1 : 0] - '0';
+      const int policy = prefill_policy(n == 2048);
+      if (policy == 6) {
+        // The direct suffix of A needs 32-byte alignment for WMMA.
+        if (reinterpret_cast<uintptr_t>(x) & 31)
+          return launch_next<false, 3>(x, indptr, packed, rows, m, n, k, out, stream);
+        const dim3 grid(n / 32, m / kGateTile + kExperts);
+        project_prefix_gate<<<grid, kThreads, 0, stream>>>(
+            x, indptr, packed, reinterpret_cast<const int2*>(rows), out);
+        return cudaGetLastError();
+      }
+      if (policy == 7) {
+        const dim3 grid(n / 64, kExperts);
+        project_resident_down<<<grid, kThreads, 0, stream>>>(
+            x, indptr, packed, reinterpret_cast<const int2*>(rows), out);
+        return cudaGetLastError();
+      }
+      if (policy) {
         auto run = n == 512 ? (policy == 1 ? launch_next<false, 1> :
                                policy == 2 ? launch_next<false, 2> : launch_next<false, 3>)
                             : (policy == 1 ? launch_next<true, 1> :
                                policy == 2 ? launch_next<true, 2> : launch_next<true, 3>);
-        if (policy) return run(x, indptr, packed, rows, m, n, k, out, stream);
+        return run(x, indptr, packed, rows, m, n, k, out, stream);
       }
+      // MLC_NEXT_PP: 1 = both, 2 = gate/up only, 3 = down only.
       static const int next = [] {
         const char* v = std::getenv("MLC_NEXT_PP");
         return v && v[0] >= '1' && v[0] <= '3' && !v[1] ? v[0] - '0' : 0;

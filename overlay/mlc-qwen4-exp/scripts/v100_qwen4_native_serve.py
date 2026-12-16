@@ -30,17 +30,18 @@ def run_engine(args, pending, ready):
         tok = Tokenizer.from_file(str(args.model / "tokenizer.json"))
         eos = target.config.get("eos_token_id", [])
         eos = {eos} if isinstance(eos, int) else set(eos)
-        mailbox = None
+        exchange_open = False
         if os.environ.get("MLC_TP2_EXCHANGE") == "1":
             # Mirror the benchmark: a private 0600 mapping in /dev/shm that
             # both workers pin; the name is unlinked once both have opened it.
-            mailbox = tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="mlc-qwen4-")
-            os.fchmod(mailbox.fileno(), 0o600)
-            os.ftruncate(mailbox.fileno(), 65536)
-            opened = target.call("mlc.qwen4.tp2_exchange.open")(mailbox.name)
-            if [opened.debug_get_from_remote(rank) for rank in range(2)] != [0, 1]:
-                raise RuntimeError("TP2 mailbox rank mismatch")
-            del opened
+            with tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="mlc-qwen4-") as mailbox:
+                os.fchmod(mailbox.fileno(), 0o600)
+                os.ftruncate(mailbox.fileno(), target.exchange_bytes)
+                opened = target.call("mlc.qwen4.tp2_exchange.open")(mailbox.name)
+                if [opened.debug_get_from_remote(rank) for rank in range(2)] != [0, 1]:
+                    raise RuntimeError("TP2 mailbox rank mismatch")
+                del opened
+                exchange_open = True
         for slot in target.slots:
             target.call("mlc.qwen4_long_cache.begin")(target.cache, slot.index, 1, False)
             target.call("mlc.qwen4_long_cache.abort")(target.cache)
@@ -106,9 +107,12 @@ def run_engine(args, pending, ready):
                 import hashlib
                 keys = [k for k in os.environ if k.startswith(("MLC_NATIVE_", "MLC_SEAL_", "MLC_QSA_",
                                                                "MLC_VOLTA_", "MLC_TP2_", "MLC_NEXT_", "MV_SINGLE_",
-                                                               "MV_PAIR_", "MV_WRITE_", "MV_MOE_", "MV_BOOST_", "MV_GATE_"))
+                                                               "MV_PAIR_", "MV_WRITE_", "MV_MOE_", "MV_BOOST_", "MV_GATE_",
+                                                               "MV_TWIN_", "MLC_GDN_PIPE_"))
                         and k != "MLC_NATIVE_SERVICE_PROFILE"]
                 keys += ["NCCL_PROTO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"]
+                if "NCCL_BUFFSIZE" in os.environ:
+                    keys.append("NCCL_BUFFSIZE")
                 config = {k: os.environ[k] for k in keys}
                 config.update(MLC_BENCH_MODEL=str(args.model.resolve()),
                               MLC_QWEN4_LONG_LIB=str(args.lib.resolve()),
@@ -136,7 +140,7 @@ def run_engine(args, pending, ready):
             if target.optimized:
                 print('paired_request_steps', target.pair_calls - 1, flush=True)
             target.release()
-        if mailbox is not None:
+        if exchange_open:
             closed = session.get_global_func("mlc.qwen4.tp2_exchange.close")()
             # ExchangeClose raises on a wait timeout; surface the call count.
             counts=[int(closed.debug_get_from_remote(r)) for r in (0,1)]
@@ -144,7 +148,6 @@ def run_engine(args, pending, ready):
                 raise RuntimeError('TP2 paired epochs mismatch')
             print('paired_epochs_verified',counts[0]>>32,flush=True)
             del closed
-            mailbox.close()
     except BaseException as exc:
         if not ready.done():
             ready.set_exception(exc)

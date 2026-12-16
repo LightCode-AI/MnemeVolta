@@ -16,9 +16,11 @@ unset QWEN4_HOST_PLE_DECODE QWEN4_LOCAL_TOP1 QWEN4_NGRAM_SHARDS
 export QWEN4_NATIVE_GGUF_LAYOUT="$QV_MODEL/gguf-native-layout.json"
 export QWEN4_VOLTA_LONG_CACHE=1 MLC_MOE_GEMM_V2=0
 unset QWEN4_PUSH_SHARED QWEN4_PUSH_RESIDUAL QWEN4_PUSH_NORM QWEN4_PUSH_COMBINE
+unset QWEN4_TP2_BULK QWEN4_GDN_DEST
 export MLC_MOE_FUSED_COMBINE=1
 case ${QV_KERNELS-optimized} in
     optimized)
+        export QWEN4_TP2_BULK=1 QWEN4_GDN_DEST=1
         export QWEN4_CAPTURE_TP2=1 QWEN4_SM70_GDN_FRONT=1 QWEN4_DFLASH2_TARGET=0
         export QWEN4_LOCAL_TOP1=0 QWEN4_PAIRED_DECODE=1
         export QWEN4_PUSH_SHARED=1 QWEN4_PUSH_RESIDUAL=1 QWEN4_PUSH_NORM=1 QWEN4_PUSH_COMBINE=1 ;;
@@ -56,18 +58,19 @@ cp "$QV_MODEL/mlc-chat-config.json" "$stage/"
 test -s "$stage/${QV_GRAPH##*/}"
 "$QV_PYTHON" - "$stage/${QV_GRAPH##*/}" "${QV_KERNELS-optimized}" <<'PY'
 from pathlib import Path
+import re
 import sys
 blob = Path(sys.argv[1]).read_bytes()
 for symbol in (b'mlc.gguf_native.capture.tp2_write', b'mlc.gguf_native.capture.gdn_front',
-               b'mlc.gguf_native.capture.shared_gate', b'mlc.gguf_native.capture.shared_down',
+               b'vm.builtin.mlc_qwen4_gdn_chunk_into', b'vm.builtin.mlc_qwen4_tp2_bulk',
                b'mlc.gguf_native.capture.gdn_tail', b'mlc.gguf_native.capture.router_weights',
                b'mlc.gguf_native.capture.parallel_gate', b'mlc.gguf_native.capture.parallel_down',
                b'vm.builtin.mlc_gguf_native_gate_prefill', b'mlc.gguf_native.capture.moe_tail', b'batch_decode_pair'):
-    if (symbol in blob) != (sys.argv[2] == 'optimized'):
+    if bool(re.search(rb'(?<![a-zA-Z0-9_])' + re.escape(symbol) + rb'(?![a-zA-Z0-9_])', blob)) != (sys.argv[2] == 'optimized'):
         raise SystemExit(f'Unexpected graph dispatch for {symbol!r}')
 PY
 printf '%s\n' "${QV_KERNELS-optimized}" > "$stage/kernels"
-printf '%s\n' 'paired-tp2-boost1' > "$stage/runtime-abi"
+printf '%s\n' 'paired-tp2-boost2' > "$stage/runtime-abi"
 mv -nT -- "$stage" work/graph
 [[ ! -d $stage ]] || { echo '目标目录已存在，未发布' >&2; exit 2; }
 sha256sum work/graph/qwen4-v100-native.so work/graph/kernels work/graph/runtime-abi "${libs[@]}" "${metadata[@]}" > work/graph/BUILD.sha256

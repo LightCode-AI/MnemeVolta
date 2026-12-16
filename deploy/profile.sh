@@ -4,6 +4,7 @@ for key in ${!MLC_NATIVE_@} ${!MLC_SEAL_@} ${!MLC_VOLTA_@} ${!MLC_QSA_@} ${!MLC_
     unset "$key"
 done
 unset MV_BOOST_PP MV_BOOST_MHC MV_BOOST_ATTN MV_BOOST_IO MV_BOOST_TG MV_GATE_FMA
+unset MV_WRITE_FAST MV_TWIN_DENSE MV_TWIN_PLE MLC_GDN_PIPE_STAGES NCCL_BUFFSIZE
 unset MLC_NEXT_PP MLC_NEXT_TG MLC_NEXT_EXPAND MV_WRITE_FMA MV_MOE_FMA MV_PAIR_MHC
 unset MV_SINGLE_2048 MV_SINGLE_6176 MV_SINGLE_HEAD MV_PAIR_2048 MV_PAIR_6176 MV_PAIR_HEAD
 unset MLC_HOST_PLE_DECODE MLC_GDN_PIPE_COLUMNS MLC_DISK_TABLE_TRACE
@@ -12,7 +13,7 @@ if [[ ! -r ${QV_WORK:?source build/env.sh first}/graph/kernels ]]; then
     echo 'Missing graph profile; rebuild the runtime and graph in a fresh workspace.' >&2
     return 2
 fi
-if [[ ! -r $QV_WORK/graph/runtime-abi || $(<"$QV_WORK/graph/runtime-abi") != paired-tp2-boost1 ]]; then
+if [[ ! -r $QV_WORK/graph/runtime-abi || $(<"$QV_WORK/graph/runtime-abi") != paired-tp2-boost2 ]]; then
     echo 'Mismatch: rebuild the runtime, graph and service together in a fresh workspace.' >&2
     return 2
 fi
@@ -27,10 +28,13 @@ case $compiled_kernels in
         export MLC_SEAL_COMPACT_WORKSPACE=1 MLC_TP2_EXCHANGE_SCHEDULE=overlap
         export MLC_NATIVE_Q8_PLANES=1 MLC_NATIVE_LOCAL_TOP1=0
         export MLC_NEXT_PP=1 MLC_NEXT_TG=4 MLC_NEXT_EXPAND=1
-        export MV_BOOST_PP=33 MV_BOOST_MHC=2 MV_BOOST_ATTN=1 MV_BOOST_IO=1 MV_BOOST_TG=8 MV_GATE_FMA=1
+        export MV_BOOST_PP=67 MV_BOOST_MHC=2 MV_BOOST_ATTN=1 MV_BOOST_IO=1 MV_BOOST_TG=8 MV_GATE_FMA=1
+        export MV_WRITE_FAST=2 MV_TWIN_DENSE=1 MLC_GDN_PIPE_STAGES=2 MLC_SEAL_SPLIT_FAST=1 MLC_VOLTA_BULK_PAIR=1
+        export MLC_TP2_BULK=3 MLC_VOLTA_SCAN_V2=2
+        export MV_TWIN_PLE=1 MLC_NATIVE_PLE_PARALLEL=1
         export MV_WRITE_FMA=1 MV_MOE_FMA=1 MV_PAIR_MHC=3
-        export MV_SINGLE_2048=8 MV_SINGLE_6176=0 MV_SINGLE_HEAD=8
-        export MV_PAIR_2048=7 MV_PAIR_6176=7 MV_PAIR_HEAD=7 ;;
+        export MV_SINGLE_2048=14 MV_SINGLE_6176=4 MV_SINGLE_HEAD=14
+        export MV_PAIR_2048=16 MV_PAIR_6176=7 MV_PAIR_HEAD=16 ;;
     baseline) export MLC_NATIVE_Q8_PLANES=0 ;;
     *) echo 'Unknown kernel profile.' >&2; return 2 ;;
 esac
@@ -49,7 +53,7 @@ export MLC_SEAL_BULK_SPLIT=1 MLC_SEAL_PAIR_GATHER=1 MLC_SEAL_REUSE_GATHER=1 MLC_
 export MLC_VOLTA_BULK_FAST=h8w4 MLC_VOLTA_GATHER_SCAN=1 MLC_VOLTA_ROPE_TABLE=1 MLC_VOLTA_SCAN_FAST=1
 export NCCL_P2P_DISABLE=1 NCCL_SOCKET_IFNAME=lo
 if [[ $MLC_NATIVE_Q8_PLANES == 1 ]]; then
-    export NCCL_PROTO=Simple NCCL_MIN_NCHANNELS=6 NCCL_MAX_NCHANNELS=6
+    export NCCL_PROTO=Simple NCCL_MIN_NCHANNELS=8 NCCL_MAX_NCHANNELS=8 NCCL_BUFFSIZE=524288
 else
     export NCCL_PROTO=LL NCCL_MIN_NCHANNELS=4 NCCL_MAX_NCHANNELS=4
 fi

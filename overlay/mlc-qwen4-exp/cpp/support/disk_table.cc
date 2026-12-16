@@ -60,6 +60,7 @@
 #include <time.h>
 
 #include <condition_variable>
+#include <future>
 #include <thread>
 #else
 #define MLC_DISK_TABLE_HAS_NOWAIT 0
@@ -404,6 +405,8 @@ class DiskTable {
     fast_ple_ = packed_gguf_ && ple_cache::Enabled() && qwen4_ple::FastAvailable();
     const char* warm = std::getenv("MLC_NATIVE_PLE_READAHEAD");
     mapped_ple_ = packed_gguf_ && ple_cache::CoResident() && warm && !std::strcmp(warm, "1");
+    const char* parallel = std::getenv("MLC_NATIVE_PLE_PARALLEL");
+    parallel_ple_ = mapped_ple_ && parallel && !std::strcmp(parallel, "1");
 #endif
 #else
     TVM_FFI_THROW(RuntimeError) << "On-disk tables need POSIX file I/O; not available here.";
@@ -468,14 +471,34 @@ class DiskTable {
         static thread_local std::vector<uint16_t> decoded;
         decoded.resize(static_cast<size_t>(n) * dim_);
         const auto decode = fast_ple_ ? qwen4_ple::DecodeRowFast : qwen4_ple::DecodeRow;
-        for (int64_t i = 0; i < n; ++i) {
-          if (i + 8 < n) {
-            const auto* ahead = mapped_data_ + static_cast<size_t>(index[i + 8]) * file_.row_bytes;
-            __builtin_prefetch(ahead, 0, 1);
-            __builtin_prefetch(ahead + 64, 0, 1);
+        // Capture the caller's scratch pointers, not the thread_local vectors themselves.
+        const auto decode_range = [decode, base = mapped_data_, ids = index.data(),
+                                   dst = decoded.data()](int64_t begin, int64_t end) {
+          using Layout = qwen4_ple::Layout;
+          for (int64_t i = begin; i < end; ++i) {
+            if (i + 8 < end) {
+              const auto* ahead = base + static_cast<size_t>(ids[i + 8]) * Layout::kPackedRowBytes;
+              __builtin_prefetch(ahead, 0, 1);
+              __builtin_prefetch(ahead + 64, 0, 1);
+            }
+            decode(base + static_cast<size_t>(ids[i]) * Layout::kPackedRowBytes,
+                   dst + i * Layout::kDim);
           }
-          decode(mapped_data_ + static_cast<size_t>(index[i]) * file_.row_bytes,
-                 decoded.data() + i * dim_);
+        };
+        constexpr int64_t kParallelMinRows = 2048;  // 128 tokens; keep decode on the caller.
+        if (parallel_ple_ && n >= kParallelMinRows) {
+          constexpr int kWorkers = 4;  // Including the caller.
+          std::future<void> helpers[kWorkers - 1];
+          for (int i = 1; i < kWorkers; ++i) {
+            helpers[i - 1] = std::async(std::launch::async | std::launch::deferred, decode_range,
+                                        n * i / kWorkers, n * (i + 1) / kWorkers);
+          }
+          // Observe errors in row order. On unwind the remaining async futures wait for
+          // their workers before this call can release the mapping or reuse its scratch.
+          decode_range(0, n / kWorkers);
+          for (auto& helper : helpers) helper.get();
+        } else {
+          decode_range(0, n);
         }
         mapped_rows_ += n;
         auto t_read = std::chrono::steady_clock::now();
@@ -682,6 +705,7 @@ class DiskTable {
   bool packed_gguf_;
   bool fast_ple_ = false;
   bool mapped_ple_ = false;
+  bool parallel_ple_ = false;
   std::once_flag map_once_;
   const unsigned char* mapped_data_ = nullptr;
   std::atomic<int64_t> mapped_rows_{0};

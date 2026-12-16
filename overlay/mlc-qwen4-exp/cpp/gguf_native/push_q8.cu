@@ -131,6 +131,14 @@ cudaError_t launch(const __half* x, const uint8_t* q, int n, __half* y, cudaStre
     case 10: RUN(2,2,4,true, false, 64); break;
     case 11: RUN(2,1,4,true, false, 64); break;
     case 12: RUN(2,2,8,false,false,128); break;
+    case 13: RUN(2,1,8,false,true, 128); break;
+    case 14: RUN(2,1,8,true, true, 128); break;
+    case 15: RUN(2,1,16,false,true,256); break;
+    case 16: RUN(2,1,16,true,true,256); break;
+    case 17: RUN(4,1,8,true, true, 256); break;
+    case 18: RUN(4,1,8,false,true, 256); break;
+    case 19: RUN(2,1,4,true, true, 256); break;
+    case 20: RUN(2,1,4,false,true, 256); break;
     default: return cudaErrorInvalidValue;
   }
 #undef RUN

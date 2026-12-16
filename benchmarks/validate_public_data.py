@@ -58,7 +58,7 @@ def validate_private_content(data: dict) -> None:
 
     allowed = {
         "schema_version", "measurement_scope", "legacy_deployment", "runs", "http_check", "quality_evaluation",
-        "paired_decode", "volta_boost",
+        "paired_decode", "volta_boost", "volta_boost2",
     }
     exact_keys(data, allowed, "root")
     require(data["schema_version"] == 2, "expected results schema 2")
@@ -232,8 +232,8 @@ def validate_paired(data: dict) -> None:
             "paired HTTP exchange count mismatch")
 
 
-def validate_volta_boost(data: dict) -> None:
-    run = data["volta_boost"]
+def validate_volta_boost(data: dict, section: str) -> None:
+    run = data[section]
     fixed = {
         "same_machine": True, "candidate_build": "isolated_sm70_graph_incremental_link",
         "long_build": "final", "slots": 2, "capacity_per_slot_tokens": 524288,
@@ -243,9 +243,12 @@ def validate_volta_boost(data: dict) -> None:
         "prefix_reuse": False, "draft_model": False, "full_depth_tested": False,
         "reference": "fixed_greedy_chains",
     }
-    exact_keys(run, set(fixed) | {"matched_chains", "matched_predictions", "cases"}, "volta_boost")
+    if section == 'volta_boost2':
+        fixed.update(baseline_revision='ed04114', kv_encoding='seal4', tensor_parallel_workers=2,
+                     weight_format='UD-Q4_K_M', decode_sync='each_step')
+    exact_keys(run, set(fixed) | {"matched_chains", "matched_predictions", "cases"}, section)
     for key, value in fixed.items():
-        require(type(run[key]) is type(value) and run[key] == value, f"volta_boost: unexpected {key}")
+        require(type(run[key]) is type(value) and run[key] == value, f"{section}: unexpected {key}")
 
     expected = {(name, schedule) for name in ("baseline", "final", "long") for schedule in ("single", "paired")}
     chains = 0
@@ -282,7 +285,8 @@ def main() -> int:
         validate_runs(data["runs"])
         validate_http(data)
         validate_paired(data)
-        validate_volta_boost(data)
+        for section in ('volta_boost', 'volta_boost2'):
+            validate_volta_boost(data, section)
         quality = data["quality_evaluation"]
         require(set(quality) == {"new_64_gib_profile_build_evaluated", "note"}, "quality-evaluation fields mismatch")
         require(quality["new_64_gib_profile_build_evaluated"] is False, "do not imply a new-build quality evaluation")
@@ -312,7 +316,7 @@ def main() -> int:
     except (OSError, json.JSONDecodeError, KeyError, TypeError, ValidationError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
-    print("PASS: sanitized historical data, paired and volta_boost timing, throughput, chain counts and HTTP evidence validated")
+    print("PASS: historical and current timings, throughput, chain counts and HTTP evidence validated")
     return 0
 
 

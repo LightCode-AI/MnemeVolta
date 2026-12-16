@@ -346,45 +346,58 @@ __device__ __forceinline__ void tg_down_dot(const uint8_t* p, const __half* x,
   }
 }
 
-template <bool Stage, bool Wide, bool Joint=false>
+template <bool Stage, bool Wide, bool Joint = false, bool Pair = false>
 __global__ void tg_down(const __half* __restrict__ x, const int32_t* __restrict__ ids,
                         const uint8_t* __restrict__ packed, const int2* __restrict__ rows,
                         __half* __restrict__ out, const __half* sx=nullptr,
                         const uint8_t* sw=nullptr, const int2* sr=nullptr, __half* sy=nullptr) {
-  // Shared Q8 output occupies the ninth grid row. Use the same 32 scalar
-  // chains and reduction tree as shared_down, grouped into eight lanes.
+  static_assert(!Pair || (Joint && Wide && !Stage));
+  const int lane = threadIdx.x & 7, route = blockIdx.y;
+  const int r = (blockIdx.x * 128 + threadIdx.x) / 8;
+  const unsigned mask = 0xffu << (threadIdx.x & 24);
+  // The last grid row emits the shared Q8 projection. In the paired graph
+  // both tokens consume the same weights, with independent ordered chains.
   if constexpr (Joint) {
-    if (blockIdx.y == 8) {
-      const int r=(blockIdx.x*128+threadIdx.x)/8, lane=threadIdx.x&7;
-      const int2 desc=sr[r];
-      if (desc.x<0 || desc.y!=8) {
-        if(!lane)sy[r]=__ushort_as_half(0x7e00);
+    constexpr int batch = Pair ? 2 : 1;
+    if (route == batch * kRoutes) {
+      const int2 desc = sr[r];
+      if (desc.x < 0 || desc.y != kQ8_0) {
+        if (!lane) {
+          for (int b = 0; b < batch; ++b) sy[b * kN + r] = __ushort_as_half(0x7e00);
+        }
         return;
       }
-      const uint8_t* row=sw+desc.x;
-      float a[4]={};
-      #pragma unroll
-      for (int g=0;g<8;++g) {
-        const uint8_t* p=row+34*g;
-        const float scale=fp16(p);
-        #pragma unroll
-        for (int j=0;j<4;++j) {
-          const int c=lane*4+j;
-          a[j]=__fmaf_rn(scale*int8_t(p[2+c]),__half2float(sx[32*g+c]),a[j]);
+      const uint8_t* row = sw + desc.x;
+      float a[batch][4] = {};
+#pragma unroll
+      for (int g = 0; g < 8; ++g) {
+        const uint8_t* p = row + 34 * g;
+        const float scale = fp16(p);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int c = lane * 4 + j;
+          const float w = scale * int8_t(p[2 + c]);
+#pragma unroll
+          for (int b = 0; b < batch; ++b)
+            a[b][j] = __fmaf_rn(w, __half2float(sx[b * kK + 32 * g + c]), a[b][j]);
         }
       }
-      #pragma unroll
-      for(int off=4;off;off>>=1){
-        #pragma unroll
-        for(int j=0;j<4;++j)a[j]=__fadd_rn(a[j],__shfl_down_sync(0xffu<<(threadIdx.x&24),a[j],off,8));
+      // Match shared_down's reduction: strides 16, 8, 4 across lanes, 2, 1 locally.
+#pragma unroll
+      for (int b = 0; b < batch; ++b) {
+#pragma unroll
+        for (int off = 4; off; off >>= 1) {
+#pragma unroll
+          for (int j = 0; j < 4; ++j)
+            a[b][j] = __fadd_rn(a[b][j], __shfl_down_sync(mask, a[b][j], off, 8));
+        }
+        if (!lane) sy[b * kN + r] = __float2half_rn(__fadd_rn(
+            __fadd_rn(a[b][0], a[b][2]), __fadd_rn(a[b][1], a[b][3])));
       }
-      if(!lane)sy[r]=__float2half_rn(__fadd_rn(__fadd_rn(a[0],a[2]),__fadd_rn(a[1],a[3])));
       return;
     }
   }
-  const int lane = threadIdx.x & 7, route = blockIdx.y, expert = ids[route];
-  const int r = (blockIdx.x*128 + threadIdx.x)/8;
-  const unsigned mask = 0xffu << (threadIdx.x & 24);
+  const int expert = ids[route];
   int2 desc = make_int2(-1,-1);
   if (unsigned(expert) < kExperts) desc = rows[expert*kN + r];
   x += route*kK;
@@ -446,6 +459,15 @@ cudaError_t launch_parallel_down(const __half* x,const int* ids,const uint8_t* p
                                    cudaStream_t stream) {
   tg_down<false,true,true><<<dim3(kN/16,9),128,0,stream>>>(x,ids,packed,reinterpret_cast<const int2*>(rows),
       out,sx,sw,reinterpret_cast<const int2*>(sr),sy);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_parallel_down_pair(const __half* x, const int* ids, const uint8_t* packed, const int* rows,
+                                      const __half* sx, const uint8_t* sw, const int* sr, __half* out, __half* sy,
+                                      cudaStream_t stream) {
+  const dim3 grid(kN / 16, 2 * kRoutes + 1);
+  tg_down<false, true, true, true><<<grid, 128, 0, stream>>>(
+      x, ids, packed, reinterpret_cast<const int2*>(rows), out, sx, sw, reinterpret_cast<const int2*>(sr), sy);
   return cudaGetLastError();
 }
 

@@ -193,6 +193,210 @@ __global__ void serial_pipe(const __half* __restrict__ q, const __half* __restri
   out[0] = __fmul_rn(sq, kScale);
 }
 
+// Warp 0 streams inputs one step ahead. Frame t pairs K[t] with Q[t-1]
+// because both dots project the same raw state S[t]. The dummy Q dot in
+// frame zero is discarded; frame T duplicates the last in-bounds K/V/gates.
+struct PipeFrame {
+  Row keys, queries;
+  float value[32];
+  float gate, beta;
+
+  __device__ __forceinline__ void publish(const Strip<32>& qs, const Strip<32>& ks, float x,
+                                          float decay, float rate) {
+    qs.publish(queries);
+    ks.publish(keys);
+    value[threadIdx.x] = x;
+    if (threadIdx.x == 0) {
+      gate = decay;
+      beta = rate;
+    }
+  }
+
+  __device__ __forceinline__ void load(const __half* q, const __half* k, const __half* v,
+                                        const float* g, const float* b) {
+    Strip<32> qs, ks;
+    qs.load(q);
+    ks.load(k);
+    const float x = __half2float(v[threadIdx.x]);
+    const float decay = *g, rate = *b;
+    publish(qs, ks, x, decay, rate);
+  }
+};
+
+// SM70 has no cp.async. Carry one frame in loader-warp registers across
+// the block barrier so the global loads and the FP16 conversions are not
+// back-to-back. Only publish to shared once that slot is free of readers.
+struct PendingFrame {
+  Strip<32> qs, ks;
+  __half value;
+  float decay, rate;
+
+  // Fetch frame t+1: Q[t] and K/V/gates[min(t+1,T-1)].
+  __device__ __forceinline__ void fetch(const __half* q, const __half* k, const __half* v,
+                                        const float* gate, const float* beta, std::size_t t,
+                                        std::size_t length) {
+    const std::size_t next = t + 1 < length ? t + 1 : t;
+    qs.load(q + t * kQStride);
+    ks.load(k + next * kQStride);
+    value = v[next * kVStride + threadIdx.x];
+    decay = static_cast<const volatile float*>(gate)[next * kHeads];
+    rate = static_cast<const volatile float*>(beta)[next * kHeads];
+  }
+
+  __device__ __forceinline__ void publish(PipeFrame& frame) const {
+    frame.publish(qs, ks, __half2float(value), decay, rate);
+  }
+};
+
+// Each edge has its own barrier ID (1..Stages-1); ID 0 is reserved for
+// __syncthreads. Only the two complete adjacent warps participate. Use the
+// non-.aligned PTX form for this warp-divergent control flow on SM70.
+__device__ __forceinline__ void pipe_edge(int edge) {
+  asm volatile("barrier.sync %0, 64;" : : "r"(edge) : "memory");
+}
+
+// Unlike a parallel reduction, the next warp RESUMES two live FP32 sums,
+// never adds a separately rounded partial sum. Other warps can prepare all
+// their state updates, decay products and broadcast operands concurrently.
+template <int Stages, bool Last>
+__device__ __forceinline__ float2 pipe_project(int stage, int lane, float2* handoff,
+                                               const PipeFrame& frame, const float* state,
+                                               float* key) {
+  constexpr int n = kD / Stages;
+  // With two stages, keeping all of state, key, query and decayed live
+  // across pipe_edge would require 256 registers before any bookkeeping.
+  // Preload just the first 16 queries and stream the rest during the dots.
+  constexpr int preload = Stages == 2 && !Last ? 16 : n;
+  float query[n], decayed[n];
+#pragma unroll
+  for (int r = 0; r < n; ++r) {
+    if (r < preload) query[r] = frame.queries.data[stage * n + r];
+    if constexpr (!Last) {
+      key[r] = frame.keys.data[stage * n + r];
+      decayed[r] = __fmul_rn(state[r], frame.gate);
+    }
+  }
+  float2 sums = make_float2(0.f, 0.f);
+  if (stage > 0) {
+    pipe_edge(stage);
+    sums = handoff[lane];
+  }
+#pragma unroll
+  for (int r = 0; r < n; ++r) {
+    if (r >= preload) query[r] = frame.queries.data[stage * n + r];
+    sums.x = __fmaf_rn(state[r], query[r], sums.x);
+    if constexpr (!Last) sums.y = __fmaf_rn(decayed[r], key[r], sums.y);
+  }
+  if (stage < Stages - 1) {
+    handoff[lane] = sums;
+    pipe_edge(stage + 1);
+  }
+  return sums;
+}
+
+template <int Stages, bool Paired = false>
+__global__ void serial_pipe_staged(const __half* __restrict__ q, const __half* __restrict__ k,
+                                    const __half* __restrict__ v, const float* __restrict__ gate,
+                                    const float* __restrict__ beta, float* __restrict__ storage,
+                                    const int32_t* __restrict__ seq_slot,
+                                    const int32_t* __restrict__ hist_slot, int seq_len,
+                                    int max_history, float* __restrict__ out) {
+  static_assert(Stages == 2 || Stages == 4 || Stages == 8);
+  constexpr int n = kD / Stages;
+  const int stage = static_cast<int>(threadIdx.x / 32) - 1;
+  const int lane = threadIdx.x & 31;
+  const int head = blockIdx.x / (kD / 32), col0 = blockIdx.x % (kD / 32) * 32;
+  const std::size_t token = static_cast<std::size_t>(blockIdx.y) * seq_len;
+  const std::size_t kh = token * kQStride + (head / 2) * kD;
+  const std::size_t vh = token * kHeads + head;
+  q += kh;
+  k += kh;
+  v += vh * kD + col0;
+  gate += vh;
+  beta += vh;
+  out += vh * kD + col0 + lane;
+
+  __shared__ PipeFrame frames[2];
+  __shared__ float2 handoff[32];
+  __shared__ float coefficient[32];
+  PendingFrame pending[2];
+  float state[n];
+  float* output = nullptr;
+  if (stage < 0) {
+    if constexpr (Paired) pending[1].fetch(q, k, v, gate, beta, 0, seq_len);
+    frames[0].load(q, k, v, gate, beta);
+  } else {
+    const int hist = hist_slot[blockIdx.y];
+    const int next = hist + 1 == max_history ? 0 : hist + 1;
+    const std::size_t base = static_cast<std::size_t>(seq_slot[blockIdx.y]) * max_history;
+    float* column = storage + (head * kD + stage * n) * kD + col0 + lane;
+    const float* input = column + (base + hist) * kStateSize;
+    output = column + (base + next) * kStateSize;
+#pragma unroll
+    for (int r = 0; r < n; ++r) state[r] = input[r * kD];
+  }
+  __syncthreads();
+
+  constexpr int steps = Paired ? 2 : 1;
+  const int groups = (seq_len - 1) / steps + 1;
+#pragma unroll 1
+  for (int group = 0; group < groups; ++group) {
+#pragma unroll
+    for (int i = 0; i < steps; ++i) {
+      const int t = group * steps + i;
+      if (i != 0 && t == seq_len) continue;  // Uniform odd-length tail.
+      const int slot = Paired ? i : (t & 1);
+      float key[n], decay;
+      if (stage < 0) {
+        if constexpr (Paired) {
+          // While computing frame t, issue t+2 into registers and publish
+          // the already prefetched t+1. Unrolling fixes both slot offsets.
+          if (t + 1 < seq_len) pending[i].fetch(q, k, v, gate, beta, t + 1, seq_len);
+          pending[1 - i].publish(frames[1 - i]);
+        } else {
+          const int ahead = t + 1 < seq_len ? 1 : 0;
+          k += ahead * kQStride;
+          v += ahead * kVStride;
+          gate += ahead * kHeads;
+          beta += ahead * kHeads;
+          frames[(t + 1) & 1].load(q, k, v, gate, beta);
+          q += ahead * kQStride;
+        }
+      } else {
+        const PipeFrame& frame = frames[slot];
+        decay = frame.gate;
+        const float2 sums = pipe_project<Stages, false>(stage, lane, handoff, frame, state, key);
+        if (stage == Stages - 1) {
+          coefficient[lane] = __fmul_rn(frame.beta, __fsub_rn(frame.value[lane], sums.y));
+          if (t > 0) {
+            out[0] = __fmul_rn(sums.x, kScale);
+            out += kVStride;
+          }
+        }
+      }
+      // Publish both coef[t] and frame[t+1]. Each edge is finished before
+      // handoff is reused, and the next coefficient cannot be written until
+      // every stage has consumed this one and passed on the next live sums.
+      __syncthreads();
+      if (stage >= 0) {
+        const float coef = coefficient[lane];
+#pragma unroll
+        for (int r = 0; r < n; ++r) {
+          state[r] = __fmaf_rn(state[r], decay, __fmul_rn(key[r], coef));
+        }
+      }
+    }
+  }
+
+  if (stage >= 0) {
+    const float2 sums = pipe_project<Stages, true>(stage, lane, handoff, frames[seq_len & 1],
+                                                   state, nullptr);
+    if (stage == Stages - 1) out[0] = __fmul_rn(sums.x, kScale);
+#pragma unroll
+    for (int r = 0; r < n; ++r) output[r * kD] = state[r];
+  }
+}
+
 }  // namespace
 
 namespace {
@@ -233,6 +437,37 @@ cudaError_t gdn_serial_pipe(const __half* q, const __half* k, const __half* v, c
     return opt && std::strcmp(opt, "16") == 0 ? 16 : 32;
   }();
   if (columns == 32) {
+    static const int stages = [] {
+      const char* opt = std::getenv("MLC_GDN_PIPE_STAGES");
+      // 2/4/8: compute warps plus one loader. S2: S compute warps,
+      // paired iterations with a two-frame lookahead in the loader.
+      if (opt && std::strcmp(opt, "2") == 0) return 2;
+      if (opt && std::strcmp(opt, "4") == 0) return 4;
+      if (opt && std::strcmp(opt, "8") == 0) return 8;
+      if (opt && std::strcmp(opt, "22") == 0) return 22;
+      if (opt && std::strcmp(opt, "42") == 0) return 42;
+      return 0;
+    }();
+    if (seq_len > 1 && stages != 0) {
+      const dim3 grid(kVStride / 32, batch);
+      if (stages == 2) {
+        serial_pipe_staged<2><<<grid, 3 * 32, 0, stream>>>(
+            q, k, v, gate, beta, storage, seq_slot, hist_slot, seq_len, max_history, out);
+      } else if (stages == 22) {
+        serial_pipe_staged<2, true><<<grid, 3 * 32, 0, stream>>>(
+            q, k, v, gate, beta, storage, seq_slot, hist_slot, seq_len, max_history, out);
+      } else if (stages == 42) {
+        serial_pipe_staged<4, true><<<grid, 5 * 32, 0, stream>>>(
+            q, k, v, gate, beta, storage, seq_slot, hist_slot, seq_len, max_history, out);
+      } else if (stages == 4) {
+        serial_pipe_staged<4><<<grid, 5 * 32, 0, stream>>>(
+            q, k, v, gate, beta, storage, seq_slot, hist_slot, seq_len, max_history, out);
+      } else {
+        serial_pipe_staged<8><<<grid, 9 * 32, 0, stream>>>(
+            q, k, v, gate, beta, storage, seq_slot, hist_slot, seq_len, max_history, out);
+      }
+      return cudaGetLastError();
+    }
     return launch_pipe<32>(q, k, v, gate, beta, storage, seq_slot, hist_slot, batch, seq_len,
                            max_history, out, stream);
   }

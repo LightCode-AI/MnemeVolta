@@ -23,11 +23,13 @@ static_assert(VSC_MEAN_HALF_WORDS == kMeanScaleIndex + 2 &&
 
 // Each lane holds eight channels, with channels contiguous across lanes. The
 // first five butterfly stages are warp exchanges, the last two mix each half.
-__device__ void Hadamard(float (&x)[kDim / kLanes], int lane) {
+template <int Channels>
+__device__ void Hadamard(float (&x)[Channels], int lane) {
+  static_assert(Channels == kDim / kLanes || Channels == kWidth / kLanes);
 #pragma unroll
   for (int step = 1; step < kLanes; step <<= 1) {
 #pragma unroll
-    for (int j = 0; j < kDim / kLanes; ++j) {
+    for (int j = 0; j < Channels; ++j) {
       float other = __shfl_xor_sync(kWarpMask, x[j], step);
       x[j] = (lane & step) == 0 ? x[j] + other : other - x[j];
     }
@@ -35,7 +37,7 @@ __device__ void Hadamard(float (&x)[kDim / kLanes], int lane) {
 #pragma unroll
   for (int step = 1; step < kWidth / kLanes; step <<= 1) {
 #pragma unroll
-    for (int j = 0; j < kDim / kLanes; ++j) {
+    for (int j = 0; j < Channels; ++j) {
       if ((j & step) == 0) {
         float a = x[j];
         float b = x[j + step];
@@ -132,8 +134,8 @@ struct Trellis {
     return __shfl_sync(kWarpMask, arg, 0);
   }
 
-  __device__ static void Encode(const float* residual, const __half* codebook, History& history,
-                                __half* scale_out, uint8_t* code_out, int lane) {
+  __device__ static float PrepareScale(const float* residual, __half* scale_out,
+                                       uint8_t* code_out, int lane) {
     float sum = 0.f;
 #pragma unroll
     for (int j = 0; j < kWidth / kLanes; ++j) {
@@ -153,8 +155,14 @@ struct Trellis {
     float scale = __half2float(packed_scale);
     if (scale == 0.f) {
       for (int i = lane; i < kRowBytes; i += kLanes) code_out[i] = 0;
-      return;
     }
+    return scale;
+  }
+
+  __device__ static void Encode(const float* residual, const __half* codebook, History& history,
+                                __half* scale_out, uint8_t* code_out, int lane) {
+    float scale = PrepareScale(residual, scale_out, code_out, lane);
+    if (scale == 0.f) return;
 
     float lut[kGroups][kBranches];
 #pragma unroll
@@ -196,11 +204,12 @@ struct Trellis {
 };
 
 // Compute the FP32 means with a fixed pairwise tree over the 16 tokens.
+template <int Pitch>
 __device__ float ChannelMean(const float* rotated, int dim) {
   float pairs[kTokens / 2];
 #pragma unroll
   for (int i = 0; i < kTokens / 2; ++i) {
-    pairs[i] = rotated[2 * i * kDim + dim] + rotated[(2 * i + 1) * kDim + dim];
+    pairs[i] = rotated[2 * i * Pitch + dim] + rotated[(2 * i + 1) * Pitch + dim];
   }
 #pragma unroll
   for (int stride = 1; stride < kTokens / 2; stride *= 2) {
@@ -215,13 +224,16 @@ __device__ float ChannelMean(const float* rotated, int dim) {
 // One warp per half: compute its shared scale, pack its nibbles, and subtract
 // the reconstructed mean before residual normalization. No extra CTA shared
 // storage: the 2-bit Viterbi path already uses the Volta static 48 KiB limit.
+template <int Pitch = kDim>
 __device__ void PackSubtractMean(float* rotated, __half* record, int h, int lane) {
+  // A split CTA can hold just the selected half; record offsets stay absolute.
+  const int base = Pitch == kDim ? h * kWidth : 0;
   float mean[kWidth / kLanes];
   float peak = 0.f;
 #pragma unroll
   for (int j = 0; j < kWidth / kLanes; ++j) {
-    int d = h * kWidth + j * kLanes + lane;
-    mean[j] = ChannelMean(rotated, d);
+    int d = base + j * kLanes + lane;
+    mean[j] = ChannelMean<Pitch>(rotated, d);
     peak = fmaxf(peak, fabsf(mean[j]));
   }
 #pragma unroll
@@ -231,7 +243,8 @@ __device__ void PackSubtractMean(float* rotated, __half* record, int h, int lane
   // Even finite FP16 inputs can expand during the normalized Hadamard transform.
   // Saturate the metadata scale before the conversion rather than create INF * 0.
   __half stored_scale = __float2half_rn(fminf(peak / 7.f, 65504.f));
-  if (lane == 0) record[kMeanScaleIndex + h] = stored_scale;
+  const bool publish = Pitch == kDim || record != nullptr;
+  if (publish && lane == 0) record[kMeanScaleIndex + h] = stored_scale;
   float scale = __half2float(stored_scale);
   uint8_t* packed = reinterpret_cast<uint8_t*>(record);
 #pragma unroll
@@ -241,10 +254,14 @@ __device__ void PackSubtractMean(float* rotated, __half* record, int h, int lane
     q = max(-8, min(7, q));
     unsigned even_or_odd = q + 8;
     unsigned neighbor = __shfl_xor_sync(kWarpMask, even_or_odd, 1);
-    if ((lane & 1) == 0) packed[d / 2] = static_cast<uint8_t>(even_or_odd | (neighbor << 4));
+    if (publish && (lane & 1) == 0) {
+      packed[d / 2] = static_cast<uint8_t>(even_or_odd | (neighbor << 4));
+    }
     float reconstructed = scale * q;
 #pragma unroll
-    for (int t = 0; t < kTokens; ++t) rotated[t * kDim + d] -= reconstructed;
+    for (int t = 0; t < kTokens; ++t) {
+      rotated[t * Pitch + base + j * kLanes + lane] -= reconstructed;
+    }
   }
 }
 
@@ -348,6 +365,174 @@ __global__ void EncodeBlocksSplit4(vsc_pool pool, const __half* k_in, const __ha
   const size_t row = static_cast<size_t>(slot) * 2 * kTokens + ht;
   Trellis<4>::Encode(residuals + token * kDim + half * kWidth, pool.codebook, histories[warp],
                      output.scale + row, output.codes + row * Trellis<4>::kRowBytes, lane);
+}
+
+// Seal4 has 64 states and predecessor p(s,a) = ((s & 3) << 4) | a.
+// Store state s at warp-local index rotl6(s,2) = group*32 + lane. The
+// two states in a lane differ in bit 3, hence share ALL 16 predecessors.
+// A predecessor's group is a >> 3, a compile-time constant for each shuffle.
+struct SplitTrellis4 {
+  static_assert(Trellis<4>::kStates == 64 && kWidth == 128 && kLanes == 32);
+  using Lut = float[2][16];
+  using History = uint32_t[kWidth / 4][kLanes];
+
+  __device__ static int State(int lane, int g) {
+    return ((lane & 3) << 4) | (g << 3) | (lane >> 2);
+  }
+
+  // Reduce contiguous ranges, selecting the leftmost minimum on ties.
+  // Only minima are reordered; the distance and cost FMA are unchanged.
+  // fminf ignores NaNs like the reference's strict < test. If there is no
+  // candidate below +inf, the reference leaves the symbol initialized to 0.
+  template <bool Trace>
+  __device__ __forceinline__ static float Min16(float (&v)[16], unsigned& symbol) {
+    unsigned pick[16];
+#pragma unroll
+    for (int a = 0; a < 16; ++a) pick[a] = a;
+#pragma unroll
+    for (int step = 1; step < 16; step *= 2) {
+#pragma unroll
+      for (int i = 0; i < 16; i += 2 * step) {
+        const float m = fminf(v[i], v[i + step]);
+        if (Trace) pick[i] = v[i] == m ? pick[i] : pick[i + step];
+        v[i] = m;
+      }
+    }
+    const float best = fminf(v[0], CUDART_INF_F);
+    if (Trace) symbol = best < CUDART_INF_F ? pick[0] : 0;
+    return best;
+  }
+
+  template <bool Trace>
+  __device__ static int Pass(const float* residual, float inv_scale, int start,
+                             const Lut& lut, History& history, int lane) {
+    float cost[2];
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+      cost[g] = !Trace || State(lane, g) == start ? 0.f : CUDART_INF_F;
+    }
+    uint32_t packed = 0;
+#pragma unroll 1
+    for (int t = 0; t < kWidth; ++t) {
+      const float target = residual[t] * inv_scale;
+      float values[2][16];
+#pragma unroll
+      for (int a = 0; a < 16; ++a) {
+        const int src = ((a & 7) << 2) | ((lane >> 2) & 3);
+        const float base = __shfl_sync(kWarpMask, cost[a >> 3], src);
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+          const float delta = target - lut[g][a];
+          values[g][a] = fmaf(delta, delta, base);
+        }
+      }
+      unsigned lo, hi;
+      cost[0] = Min16<Trace>(values[0], lo);
+      cost[1] = Min16<Trace>(values[1], hi);
+      if (Trace) {
+        // Four steps per word, low/high 16 bits for states 0/1 of this
+        // lane. No ballots or serialized single-lane shared-memory writes.
+        packed |= (lo | (hi << 16)) << ((t & 3) * 4);
+        if ((t & 3) == 3) {
+          history[t / 4][lane] = packed;
+          packed = 0;
+        }
+      }
+    }
+    if (Trace) return start;
+
+    // Compare original state numbers (not rotated indices) on cost ties.
+    const int g = cost[1] < cost[0];
+    float best = fminf(cost[0], cost[1]);
+    int arg = State(lane, g);
+#pragma unroll
+    for (int step = kLanes / 2; step; step >>= 1) {
+      const float c = __shfl_down_sync(kWarpMask, best, step);
+      const int a = __shfl_down_sync(kWarpMask, arg, step);
+      if (lane + step < kLanes && (c < best || (c == best && a < arg))) {
+        best = c;
+        arg = a;
+      }
+    }
+    return __shfl_sync(kWarpMask, arg, 0);
+  }
+
+  __device__ static void Encode(const float* residual, const __half* codebook,
+                                History& history, __half* scale_out, uint8_t* code_out, int lane) {
+    const float scale = Trellis<4>::PrepareScale(residual, scale_out, code_out, lane);
+    if (scale == 0.f) return;
+    Lut lut;
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+#pragma unroll
+      for (int a = 0; a < 16; ++a) lut[g][a] = __half2float(codebook[State(lane, g) * 16 + a]);
+    }
+    const float inv_scale = 1.f / scale;
+    const int boundary = Pass<false>(residual, inv_scale, 0, lut, history, lane);
+    Pass<true>(residual, inv_scale, boundary, lut, history, lane);
+
+    // Every lane reads only its own writes. Broadcast the needed word from
+    // the state owner, then rotate the predecessor directly in index space.
+    unsigned index = ((boundary & 15) << 2) | (boundary >> 4);
+    unsigned pair = 0;
+#pragma unroll 1
+    for (int i = kWidth / 4 - 1; i >= 0; --i) {
+      const uint32_t word = history[i][lane];
+      unsigned out = 0;
+#pragma unroll
+      for (int j = 3; j >= 0; --j) {
+        const unsigned owner = __shfl_sync(kWarpMask, word, index & 31);
+        const unsigned symbol = (owner >> (((index & 32) >> 1) + j * 4)) & 15;
+        index = (symbol << 2) | ((index >> 2) & 3);
+        out |= symbol << (j * 4);
+      }
+      if (lane == i) pair = out;
+    }
+    code_out[2 * lane] = static_cast<uint8_t>(pair);
+    code_out[2 * lane + 1] = static_cast<uint8_t>(pair >> 8);
+  }
+};
+
+// All four trellises in a split CTA use the same 128-channel half. Its
+// transform and packed mean are independent of the other half. Compute
+// only this half and let the first CTA per half publish its metadata.
+__global__ void EncodeBlocksSplitFast4(vsc_pool pool, const __half* k_in, const __half* v_in,
+                                       int first_slot) {
+  static_assert(kTokens == 16 && kWarps == 4 && kDim == 2 * kWidth);
+  __shared__ float residuals[kTokens * kWidth];
+  __shared__ SplitTrellis4::History histories[kWarps];
+  const int slot = first_slot + static_cast<int>(blockIdx.x);
+  const int lane = threadIdx.x % kLanes, warp = threadIdx.x / kLanes;
+  const int ht = blockIdx.z * kWarps + warp;
+  const int half = ht / kTokens, base = half * kWidth;
+  const bool k_side = blockIdx.y == 0 && k_in != nullptr;
+  const auto output = k_side ? pool.k : pool.v;
+  const auto offset = static_cast<size_t>(blockIdx.x) * kTokens * kDim;
+  const __half* input = (k_side ? k_in : v_in) + offset;
+  for (int t = warp; t < kTokens; t += kWarps) {
+    float x[kWidth / kLanes];
+#pragma unroll
+    for (int j = 0; j < kWidth / kLanes; ++j) {
+      const int d = base + j * kLanes + lane;
+      x[j] = __half2float(input[t * kDim + d]) * static_cast<float>(pool.rht_sign[d]);
+    }
+    Hadamard(x, lane);
+#pragma unroll
+    for (int j = 0; j < kWidth / kLanes; ++j) {
+      residuals[t * kWidth + j * kLanes + lane] = x[j] * kInvSqrtHalf;
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+    __half* record = ht % kTokens == 0
+                         ? output.mean + static_cast<size_t>(slot) * VSC_MEAN_HALF_WORDS
+                         : nullptr;
+    PackSubtractMean<kWidth>(residuals, record, half, lane);
+  }
+  __syncthreads();
+  const size_t row = static_cast<size_t>(slot) * 2 * kTokens + ht;
+  SplitTrellis4::Encode(residuals + (ht % kTokens) * kWidth, pool.codebook, histories[warp],
+                        output.scale + row, output.codes + row * Trellis<4>::kRowBytes, lane);
 }
 
 bool EnableSplitSeal() {
@@ -491,7 +676,15 @@ extern "C" cudaError_t vsc_encode_blocks(const vsc_pool* pool, cudaStream_t stre
     }();
     if (n_blocks_run <= (bulk ? 14 : 2) && EnableSplitSeal()) {
       grid.z = 8;
-      EncodeBlocksSplit4<<<grid, 4 * kLanes, 0, stream>>>(*pool, k_in, v_in, slot);
+      static const bool fast = [] {
+        const char* mode = std::getenv("MLC_SEAL_SPLIT_FAST");
+        return mode && std::strcmp(mode, "1") == 0;
+      }();
+      if (fast) {
+        EncodeBlocksSplitFast4<<<grid, kWarps * kLanes, 0, stream>>>(*pool, k_in, v_in, slot);
+      } else {
+        EncodeBlocksSplit4<<<grid, 4 * kLanes, 0, stream>>>(*pool, k_in, v_in, slot);
+      }
     } else {
       EncodeBlocks<4, 4><<<grid, kWarps * kLanes, 0, stream>>>(*pool, k_in, v_in, slot);
     }

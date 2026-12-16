@@ -1812,12 +1812,15 @@ class Qwen35GatedDeltaNet(nn.Module):
                 and isinstance(b, int) and isinstance(s, int) and b == s == 1
                 and self.dtype == "float16" and (n_kh, n_vh, K, V) == (8, 16, 128, 128)
             )
-            if native_step:
+            native_chunk = (native_prefill and serial_pipe and os.environ.get("QWEN4_GDN_DEST") == "1")
+            if native_step or native_chunk:
                 # Explicit destination keeps the call allocation-free. Both the
                 # whole history storage and slot ID arrays stay device-side.
-                dst = op.empty((1, 1, n_vh, V), dtype="float32", name="gdn_step_out")
+                dst = op.empty((1, s, n_vh, V), dtype="float32", name="gdn_step_out")
+                symbol = ("mlc.gguf_native.capture.gdn_step" if native_step else
+                          "vm.builtin.mlc_qwen4_gdn_chunk_into")
                 result = R.BlockBuilder.current().emit(call_inplace_packed(
-                    "mlc.gguf_native.capture.gdn_step", *(a._expr for a in args), dst._expr,
+                    symbol, *(a._expr for a in args), dst._expr,
                     inplace_indices=[len(args), storage_idx],
                     sinfo_args=[dst._expr.struct_info, storage._expr.struct_info],
                 ))

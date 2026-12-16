@@ -165,6 +165,41 @@ __global__ void joint_gate(const half* x,const half* w,const uint8_t* packed,
   __syncthreads();
   if(!threadIdx.x)shared_act[f]=__hmul_rn(h[0],up);
 }
+// Both independent router outputs share a CTA with the Q8 gate and up
+// projections. As in shared_gate_kernel<2>, decode each weight only once.
+template<bool FMA>
+__global__ void joint_pair_gate(const half* x, const half* w, const uint8_t* packed,
+                                const int32_t* rows, half* logits, half* shared_act) {
+  const int f = blockIdx.x;
+  const int warp = threadIdx.x / 32;
+  __shared__ half up[2];
+  half h[2];
+  if (warp >= 2) {
+    const int token = warp - 2;
+    const half v = router_row<FMA>(x + token * 2048, w + f * 2048);
+    if (!(threadIdx.x & 31)) logits[token * 256 + f] = v;
+  } else {
+    dot<2,2048>(x, packed, rows + 2 * (f + 256 * warp), h);
+    if (threadIdx.x == 32) {
+      up[0] = h[0];
+      up[1] = h[1];
+    }
+    if (threadIdx.x == 0) {
+      const half one = __float2half_rn(1.f), zero = __float2half_rn(0.f);
+#pragma unroll
+      for (int b = 0; b < 2; ++b) {
+        const half s = __hdiv(one, __hadd_rn(one, hexp(__hsub_rn(zero, h[b]))));
+        h[b] = __hmul_rn(h[b], s);
+      }
+    }
+  }
+  __syncthreads();
+  if (!threadIdx.x) {
+    shared_act[f] = __hmul_rn(h[0], up[0]);
+    shared_act[256 + f] = __hmul_rn(h[1], up[1]);
+  }
+}
+
 template<bool FMA>
 __global__ void small_gate(const half* x,const half* w,half* out) {
   const int expert=blockIdx.x*4+threadIdx.x/32;
@@ -229,6 +264,15 @@ cudaError_t launch_parallel(const half* x,const half* w,const uint8_t* packed,
   else joint_gate<false><<<256,96,0,stream>>>(x,w,packed,rows,logits,shared_act);
   return cudaGetLastError();
 }
+cudaError_t launch_parallel_pair(const half* x, const half* w, const uint8_t* packed,
+                                 const int32_t* rows, half* logits, half* shared_act,
+                                 cudaStream_t stream) {
+  const char* opt = std::getenv("MV_GATE_FMA");
+  auto kernel = !opt || opt[0] == '1' ? joint_pair_gate<true> : joint_pair_gate<false>;
+  kernel<<<256,128,0,stream>>>(x, w, packed, rows, logits, shared_act);
+  return cudaGetLastError();
+}
+
 cudaError_t gate_pp(const half* x,const half* w,half* out,int m,cudaStream_t stream){
   if(m<=8)small_gate<true><<<dim3(64,m),128,0,stream>>>(x,w,out);
   else if(!(m%32))tile_gate<<<dim3(m/32,8),32,0,stream>>>(x,w,out,m);

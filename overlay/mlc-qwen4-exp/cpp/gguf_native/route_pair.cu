@@ -263,8 +263,9 @@ cudaError_t launch_pair(const __half* x, const int32_t* ids, const uint8_t* pack
 
 cudaError_t route_two(const __half* x, const int32_t* ids, const uint8_t* packed,
                       const int32_t* rows, __half* out, cudaStream_t stream) {
-  const dim3 grid(kFeatures/8,2*kRoutes);
-  paired_gate_up_v3<128,2,true,true,true><<<grid,128,0,stream>>>(x,ids,packed,reinterpret_cast<const int2*>(rows),out);
+  const dim3 grid(kFeatures / 8, 2 * kRoutes);
+  paired_gate_up_v3<128, 2, true, true, true, true><<<grid, 128, 0, stream>>>(
+      x, ids, packed, reinterpret_cast<const int2*>(rows), out);
   return cudaGetLastError();
 }
 
@@ -276,7 +277,7 @@ cudaError_t route_pair(const __half* x, const int32_t* expert_ids, const uint8_t
     return value && std::strcmp(value, "1") == 0;
   }();
   if (split) {
-    return launch_pair_v3<128, 2, true, true, true>(x, expert_ids, packed, rows, columns, out, stream);
+    return launch_pair_v3<128, 2, true, true, true, true>(x, expert_ids, packed, rows, columns, out, stream);
   }
   return launch_pair<kWidth, kUnroll>(x, expert_ids, packed, rows, columns, out, stream, kThreads);
 }

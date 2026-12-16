@@ -47,7 +47,7 @@ void bench(int n, int b, cudaStream_t st) {
         reinterpret_cast<uint16_t*>(w+n*K), reinterpret_cast<uint16_t*>(x+i*b*K), n,b,i+1);
     OK(cudaGetLastError());
   }
-  // Index 0: b calls to q8fast, index 1: pair_q8 (only B2), then modes 0..12.
+  // Index 0: b calls to q8fast, index 1: pair_q8 (only B2), then all push modes.
   constexpr int count = kPushQ8Modes+3;
   cudaGraphExec_t exec[count] = {};
   float us[count][samples] = {};

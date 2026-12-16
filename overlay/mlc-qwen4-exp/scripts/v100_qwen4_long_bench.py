@@ -54,6 +54,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", required=True, type=Path)
     p.add_argument("--model-lib", required=True, type=Path)
+    p.add_argument("--vision", type=Path, help="load and warm the verified F16 projector outside text timing")
     p.add_argument("--prompt-file", required=True, action="append", type=Path)
     p.add_argument("--expect-quantization", required=True)
     p.add_argument("--ctx", type=int, default=524288)
@@ -81,6 +82,10 @@ def main():
                         "prefill slot 1 to the resulting depth for equal-depth dual decode")
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
+    if args.vision is not None and not (args.audit_dual512 and args.runtime_greedy and args.chunk == 512):
+        p.error('--vision requires --audit-dual512 --runtime-greedy --chunk 512')
+    if args.audit_dual512 and args.reuse_prefix_for_deep_run:
+        p.error('--audit-dual512 measures independent empty-cache trials, not prefix reuse')
     if len(args.prompt_file) != 2:
         p.error("pass two --prompt-file arguments")
     if not (16 <= args.ctx <= 524288 and 8 <= args.chunk <= min(args.ctx, 8192)
@@ -162,6 +167,8 @@ def main():
     if args.audit_dual512 and repeats_prompt:
         p.error("dual 512K speed trials must not repeat the prompt")
     prompt = [np.resize(np.asarray(x, dtype=np.int32), args.decode_context) for x in corpus]
+    if args.audit_dual512 and np.array_equal(prompt[0], prompt[1]):
+        p.error("dual 512K speed trials need distinct token sequences at the requested depth")
     prefill_ids = np.resize(np.asarray(corpus[0], dtype=np.int32), args.prefill_tokens)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -186,13 +193,16 @@ def main():
               "volta_rope_table_requested": os.environ.get("MLC_VOLTA_ROPE_TABLE") == "1",
               "worker_decode_block": args.worker_decode_block,
               "nccl_env": {k: os.environ[k] for k in ("NCCL_PROTO", "NCCL_MIN_NCHANNELS",
-                                                       "NCCL_MAX_NCHANNELS", "NCCL_P2P_DISABLE")
+                                                        "NCCL_MAX_NCHANNELS", "NCCL_P2P_DISABLE", "NCCL_BUFFSIZE")
                            if k in os.environ},
               "runtime_greedy": args.runtime_greedy, "profile_case": args.profile_case, "trials": []}
     report['paired_decode'] = args.paired_decode
     report['paired_kernel_options'] = {k: os.environ[k] for k in (
         'MLC_NEXT_PP', 'MLC_NEXT_TG', 'MLC_NEXT_EXPAND', 'MV_WRITE_FMA', 'MV_MOE_FMA',
         'MV_BOOST_PP', 'MV_BOOST_MHC', 'MV_BOOST_ATTN', 'MV_BOOST_IO', 'MV_BOOST_TG', 'MV_GATE_FMA',
+        'MLC_GDN_PIPE_STAGES', 'MLC_GDN_PIPE_COLUMNS', 'MLC_VOLTA_SCAN_FAST',
+        'MLC_VOLTA_BULK_PAIR', 'MLC_SEAL_SPLIT_FAST', 'MV_TWIN_DENSE',
+        'MV_WRITE_FAST', 'MLC_TP2_BULK', 'MLC_VOLTA_SCAN_V2', 'MLC_NATIVE_PLE_PARALLEL', 'MV_TWIN_PLE',
         'MV_PAIR_MHC', 'MV_SINGLE_2048', 'MV_SINGLE_6176', 'MV_SINGLE_HEAD',
         'MV_PAIR_2048', 'MV_PAIR_6176', 'MV_PAIR_HEAD') if k in os.environ}
     report["host_ple"] = host_ple
@@ -349,6 +359,7 @@ def main():
         report.setdefault("dual512_memory", {})[stage] = sample
         print(json.dumps({stage: sample}), flush=True)
 
+    vision = None
     try:
         begin = time.monotonic()
         session.init_ccl("nccl", 0, 1)
@@ -359,7 +370,7 @@ def main():
             # Drop the filesystem name once both workers have mapped the file.
             with tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="mlc-qwen4-") as mailbox:
                 os.fchmod(mailbox.fileno(), 0o600)
-                os.ftruncate(mailbox.fileno(), 65536)
+                os.ftruncate(mailbox.fileno(), target.exchange_bytes)
                 opened = target.call("mlc.qwen4.tp2_exchange.open")(mailbox.name)
                 ranks = [opened.debug_get_from_remote(rank) for rank in range(2)]
                 if ranks != [0, 1]:
@@ -372,6 +383,23 @@ def main():
             target.call("mlc.qwen4_long_cache.abort")(target.cache)
         report['q8_plane_bytes_per_rank'] = target.prepare_decode()
         report['kernels'] = 'optimized' if target.optimized else 'baseline'
+        if args.paired_decode and target.plane_bytes != 581427200:
+            raise RuntimeError('paired benchmarks require complete Q8 reservation')
+        if args.vision is not None:
+            from mneme_vision import Vision
+            markers = ('<|vision_start|>', '<|vision_end|>', '<|image_pad|>')
+            if [tok.token_to_id(s) for s in markers] != [248053, 248054, 248056]:
+                raise RuntimeError('incompatible Qwen4 image tokens')
+            vision = Vision(args.vision, Path(os.environ['MLC_LIBRARY_PATH']) / 'libmneme_vision.so')
+            features = vision.encode(bytes(512 * 512 * 3))
+            for slot in target.slots:
+                target.bind_image(slot, 1, features)
+                target.greedy(slot, [248053] + [248056] * 256 + [248054] + [1] * 254, 'prefill')
+                written = target.call('mlc.qwen4_long_cache.written')(target.cache, slot.index)
+                if [int(written.debug_get_from_remote(r)) for r in range(2)] != [256, 256]:
+                    raise RuntimeError('incomplete image insertion during warmup')
+                target.reset(slot)
+            report['vision_encoder'] = {'precision': 'F16', 'arena_bytes': vision.arena_bytes}
         sync()
         report["load_and_reserve_s"] = time.monotonic() - begin
         audit_memory("reserved")
@@ -383,8 +411,6 @@ def main():
             target.reset(slot)
 
         if args.paired_decode:
-            if target.plane_bytes != 581427200:
-                raise RuntimeError('paired benchmarks require complete Q8 reservation')
             warm = [target.greedy(slot, ids[:args.chunk], 'prefill') for slot, ids in zip(target.slots, prompt)]
             target.greedy_pair(warm)
             for slot in target.slots:
@@ -408,6 +434,13 @@ def main():
                 raise RuntimeError(f"GPU greedy parity failed at step {first_mismatch}")
             report["greedy_parity"] = {"prefill_tokens": int(len(prompt[0])), "verified_ids": actual}
             target.reset(slot)
+            if args.audit_dual512:
+                other = target.slots[1]
+                reference = [legacy_prompt(target, other, prompt[1])]
+                for _ in range(args.check_greedy_steps):
+                    reference.append(int(target.forward(other, [reference[-1]], 'decode').logits[-1].argmax()))
+                target.reset(other)
+                report['greedy_parity']['slot1_reference'] = reference
             audit_memory("after_check")
             sample_ple("after_check")
 
@@ -424,10 +457,14 @@ def main():
                     "input_tokens": len(prefill_ids), "tokens_per_s": len(prefill_ids) / elapsed,
                     "next_token_id": first})
 
-            if not args.reuse_prefix_for_deep_run:
+            if not args.reuse_prefix_for_deep_run and not args.audit_dual512:
                 target.reset(target.slots[0])
                 first = process_prompt(target, target.slots[0], prompt[0])
             first_decode = timed_decodes(target, [first], i)
+            if args.audit_dual512 and args.check_greedy_steps:
+                verified = report['greedy_parity']['verified_ids']
+                if first_decode['greedy_chains'][0][:len(verified)] != verified:
+                    raise RuntimeError('timed single-stream trajectory differs from parity check')
             record(first_decode)
 
             if args.reuse_prefix_for_deep_run:
@@ -449,7 +486,19 @@ def main():
                         "input_tokens": total, "tokens_per_s": total / elapsed})
             else:
                 anchors = [process_prompt(target, slot, ids) for slot, ids in zip(target.slots, prompt)]
-            record(timed_decodes(target, anchors, i))
+            dual_decode = timed_decodes(target, anchors, i)
+            if args.audit_dual512:
+                if first_decode['greedy_chains'][0] != dual_decode['greedy_chains'][0]:
+                    raise RuntimeError('slot zero differs between single and dual decode')
+                if args.check_greedy_steps:
+                    other = report['greedy_parity']['slot1_reference']
+                    if dual_decode['greedy_chains'][1][:len(other)] != other:
+                        raise RuntimeError('slot one differs from its independent full-logit trajectory')
+                if i == 1:
+                    dual_reference = dual_decode['greedy_chains']
+                elif dual_decode['greedy_chains'] != dual_reference:
+                    raise RuntimeError('dual decode differs between trials')
+            record(dual_decode)
         audit_memory("after_trials")
         sample_ple("after_trials")
         if args.release_target_before_shutdown:
@@ -459,9 +508,9 @@ def main():
         if exchange:
             closed = session.get_global_func("mlc.qwen4.tp2_exchange.close")()
             epochs = [int(closed.debug_get_from_remote(rank)) for rank in range(2)]
-            # Two singleton warmups, two validation passes, then three timed
-            # streams per trial. Prefill must never enter this path.
-            expected = 80 * (2 + 2 * args.check_greedy_steps + 3 * args.runs * args.decode_steps)
+            # In audit mode also validate the second prompt via full logits.
+            checks = (2 + int(args.audit_dual512)) * args.check_greedy_steps
+            expected = 80 * (2 + checks + 3 * args.runs * args.decode_steps)
             if args.paired_decode:
                 pair_updates = args.runs * args.decode_steps
                 expected += 80 * (1 - pair_updates)
@@ -475,7 +524,11 @@ def main():
             report["tp2_exchange_calls"] = epochs
             del closed
     finally:
-        session.shutdown()
+        try:
+            if vision is not None:
+                vision.close()
+        finally:
+            session.shutdown()
     with args.out.open("x", encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
         print(file=f)
