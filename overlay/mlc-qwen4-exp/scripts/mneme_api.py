@@ -44,9 +44,10 @@ class Request:
     overflow: bool = False
     rgb: bytes = field(default=None, repr=False)
     first_patch: int = None
+    model: str = None  # Carry the server's template choice through either admission path.
 
     def prepare_chat(self, allow_image, decoders=None):
-        prompt = ChatPrompt(self.prompt, allow_image=allow_image)
+        prompt = ChatPrompt(self.prompt, allow_image=allow_image, model=self.model)
         if prompt.image_url is not None:
             # HTTP threads do CPU work before admission, never on a TP worker.
             # Direct scheduler callers are already serialized.
@@ -113,19 +114,30 @@ def parse_request(path, body, model):
             raise ValueError('messages must be a nonempty array')
     elif not isinstance(prompt, str) or not prompt:
         raise ValueError('prompt must be a nonempty string')
-    return Request(prompt, limit, chat, stream, options.get('include_usage', False))
+    return Request(prompt, limit, chat, stream, options.get('include_usage', False), model=model)
 
 
 def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=None):
-    """Only this thread touches the two slots. Advance one chunk or token per turn."""
+    """One worker owns all slots. MTP batches have a separate commit per text slot."""
     active = [None] * len(target.slots)
+    mtp = getattr(target, 'mtp_width', None) == 2
+    if mtp and (not runtime_greedy or len(active) != 2 or cache is not None or vision is not None):
+        raise ValueError('Dual MTP requires two uncached, text-only greedy slots')
     stopping = False
     try:
         while not stopping or any(active):
             # Never wait for another request. Only pair two committed rows;
             # prefix restore and final prefill must publish their anchors first.
             pair_tokens = None
-            if (runtime_greedy and len(active)==2 and getattr(target, 'optimized', False) and hasattr(target, 'greedy_pair') and
+            pair_chunks = pair_predictions = None
+            if mtp and all(req is not None and not req.cancelled.is_set() for req in active):
+                if all(req.offset < len(req.ids) for req in active):
+                    pair_chunks = [req.ids[req.offset:req.offset + target.chunk] for req in active]
+                    pair_tokens = target.prefill_pair(pair_chunks)
+                elif all(req.generated and req.offset == len(req.ids) for req in active):
+                    pair_predictions = target.decode_pair([req.generated[-1] for req in active],
+                                                          [req.limit - len(req.generated) for req in active], eos)
+            elif (runtime_greedy and len(active)==2 and getattr(target, 'optimized', False) and hasattr(target, 'greedy_pair') and
                     all(req is not None and not req.cancelled.is_set() and req.generated and
                         req.anchor is None and req.offset == len(req.ids) and len(req.generated)<req.limit
                         for req in active)):
@@ -184,11 +196,19 @@ def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=
                             req.rgb = None
                     elif cache is not None and not req.cancelled.is_set():
                         req.offset, req.anchor = cache.restore(slot, req.ids)
+                    if mtp:
+                        # Admit both queued prompts before starting their first
+                        # chunk. A lone prompt gets the next turn without waiting.
+                        continue
                 if req.cancelled.is_set():
                     target.reset(slot)
                     active[i] = None
                     continue
                 if pair_tokens is not None:
+                    if pair_chunks is not None:
+                        req.offset += len(pair_chunks[i])
+                        if req.offset < len(req.ids):
+                            continue
                     token = pair_tokens[i]
                 elif req.anchor is not None:
                     # A complete prompt hit already includes the first prediction.
@@ -199,7 +219,38 @@ def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=
                     ids = (req.ids[req.offset:req.offset + target.chunk] if prefill else
                            [req.generated[-1]])
                     mode = 'prefill' if prefill else 'decode'
-                    if runtime_greedy:
+                    solo_mtp = (mtp and not prefill and pair_predictions is None and
+                                getattr(target, 'single_mtp', False) is True and
+                                not any(peer is not None and not peer.cancelled.is_set()
+                                        for j, peer in enumerate(active) if j != i))
+                    if pair_predictions is not None or solo_mtp or (
+                            runtime_greedy and not prefill and len(active) == 1 and cache is None and
+                            getattr(target, 'lookahead', False) and req.first_patch is None):
+                        budget = req.limit - len(req.generated)
+                        if pair_predictions is not None:
+                            predictions = pair_predictions[i]
+                        elif solo_mtp:
+                            predictions = target.decode_one(slot, ids[0], budget, eos)
+                        else:
+                            predictions = target.decode_many(ids[0], budget, eos)
+                        # The backend has committed exactly this prefix. An invalid
+                        # batch is fatal: never trim a committed suffix on the CPU.
+                        if (not 1 <= len(predictions) <= min(budget, 3 if mtp else 4) or
+                                any(t in eos for t in predictions[:-1]) or
+                                any(type(t) is not int or not 0 <= t < target.active_vocab for t in predictions)):
+                            raise RuntimeError('Invalid committed prediction batch')
+                        for verified in predictions[:-1]:
+                            if req.cancelled.is_set():
+                                break
+                            req.generated.append(verified)
+                            if req.stream:
+                                req.publish(verified)
+                        if req.cancelled.is_set():
+                            target.reset(slot)
+                            active[i] = None
+                            continue
+                        token = predictions[-1]
+                    elif runtime_greedy:
                         token = target.greedy(slot, ids, mode)
                     else:
                         token = int(target.forward(slot, ids, mode).logits[-1].argmax())

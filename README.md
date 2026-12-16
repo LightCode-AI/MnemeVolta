@@ -14,7 +14,18 @@ MnemeVolta 是面向老一代 GPU 的本地推理引擎。我们希望你用手�
 
 我们从 NVIDIA Volta（SM70）起步。两张 16 GB 的 Tesla V100 就能运行 **Qwen4-35B-A3B**，同时处理两路请求，每路保留 512K 上下文。通过 OpenAI 兼容接口，你可以在本地阅读长文档、分析代码、看图问答。
 
-接下来，我们计划适配 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) 等稠密模型，并持续跟进新一代小模型。
+想试稠密模型？[Qwen3.8-27B](docs/DEPLOY.md#qwen38-27b) 同样使用 `UD-Q4_K_M`，支持双卡按层切分或张量并行，可选单图和 [Seal4 长缓存](docs/DEPLOY.md#27b-长缓存和单图)。双 V100 还可选 [TP2 加速模式](docs/DEPLOY.md#27b-双卡加速)。[27B 实测](docs/Q38_COMPARE.md)分开报告普通生成和原文摘录。
+
+### Qwen3.8-27B · 原生 MTP=2 实测
+
+双 V100-SXM2 16 GB，TP2，每槽预留 36,864 个位置，FP16 KV。单流是在同一个双槽实例上只运行第一个请求；双流是两路不同的代码审查提示，按共同墙钟计算合计吞吐。每路解码 128 步，单位为 tok/s，取三轮中位数。
+
+| 每路实际输入 | 单流 Prefill | 单流 Decode | 双流 Prefill | 双流 Decode |
+|---|---:|---:|---:|---:|
+| 8,192 | 1,899.65 | 75.15 | 1,696.26 | 99.55 |
+| 32,768 | 1,573.51 | 58.74 | 1,589.58 | 72.94 |
+
+[实验配置和逐轮数据](docs/Q38_COMPARE.md#双流-mtp2) · 2,322 个预测位置均与独立单步生成一致。仅 8K 单流同时达到预填充和解码目标。以下性能对比只针对 Qwen4。
 
 ## 性能对比
 
@@ -35,51 +46,60 @@ MnemeVolta 是面向老一代 GPU 的本地推理引擎。我们希望你用手�
 
 ## 快速开始
 
-需要 Linux x86-64、支持 SM70 的 CUDA 12.x、NCCL 和两张空闲的 V100。建议准备 64 GiB 主存和 100 GiB 可用 SSD 空间。
-
-### 1. 从源码构建
+### 1. 选模型并准备权重
 
 ```bash
 git clone https://github.com/LightCode-AI/MnemeVolta.git
 cd MnemeVolta
 ```
 
-按[构建指南](docs/BUILD.md)安装依赖、下载两份 GGUF 分片、打包权重并编译计算图。升级时请在新目录中重新构建。
+下表是 Linux + CUDA 12.x 的部署入口。**先按第一列准备环境和权重，再从同一行选择启动、检查命令。** 不需要同时安装两个模型。
+
+| 模型与准备步骤 | 运行方式 | 上下文 | 启动与验收 |
+|---|---|---|---|
+| [Qwen4-35B-A3B](docs/BUILD.md#qwen4-35b-a3b) | 双 V100，TP2，文本或单图 | 2 × 512K | [qwen4](docs/DEPLOY.md#qwen4-35b-a3b) |
+| [Qwen3.8-27B](docs/BUILD.md#qwen38-27b) | 双卡各 32 层或 TP2，文本或单图 | 单槽默认 8K，加速 TP2 可选 64K FP16，原模式可选 256K Seal4 | [qwen38 / qwen38-tp](docs/DEPLOY.md#qwen38-27b) |
+| [Qwen3.8-27B](docs/BUILD.md#qwen38-27b) | 双 V100，TP2 + 原生 MTP=2，纯文本 | 2 × 36K FP16 以内 | [实验性双流](docs/DEPLOY.md#27b-双流-mtp) |
+| [Qwen3.8-27B](docs/BUILD.md#qwen38-27b) | 单卡，部分权重按需传输，较慢 | 1 × 8K | [qwen38-single](docs/DEPLOY.md#qwen38-27b) |
 
 ### 2. 启动服务
 
-```bash
-bash deploy/serve.sh
-```
+在仓库根目录开两个终端，**只运行一组**。不带参数的 `bash deploy/serve.sh` 仍启动 Qwen4。
 
-在另一个终端进入仓库目录，等待模型就绪并发送一条测试请求：
-
-```bash
-python3 deploy/check.py --wait 840 --smoke
-```
+| 终端 A：启动 | 终端 B：等待就绪并测试 |
+|---|---|
+| `CUDA_VISIBLE_DEVICES=0,1 bash deploy/serve.sh qwen4` | `python3 deploy/check.py --profile qwen4 --wait 840 --smoke` |
+| `CUDA_VISIBLE_DEVICES=0,1 bash deploy/serve.sh qwen38` | `python3 deploy/check.py --profile qwen38 --wait 840 --smoke` |
+| `CUDA_VISIBLE_DEVICES=0,1 bash deploy/serve.sh qwen38-tp` | `python3 deploy/check.py --profile qwen38-tp --wait 840 --smoke` |
+| `CUDA_VISIBLE_DEVICES=0 bash deploy/serve.sh qwen38-single` | `python3 deploy/check.py --profile qwen38-single --wait 840 --smoke` |
 
 ### 3. 开始对话
 
+在终端 B 读取当前模型 ID，再用它发送流式请求。以下命令使用默认端口、未启用鉴权。
+
 ```bash
+model=$(curl -q --noproxy '*' -fsS http://127.0.0.1:8092/v1/models | \
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
 curl -q --noproxy '*' -NfsS http://127.0.0.1:8092/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "Qwen4-35B-A3B",
+    "model": "'"$model"'",
     "messages": [{"role": "user", "content": "用一句话解释张量并行。"}],
     "stream": true
   }'
 ```
 
-在 OpenAI 兼容客户端中，将 **Base URL** 设为 `http://127.0.0.1:8092/v1`，模型选 `Qwen4-35B-A3B`，温度设为 `0`。服务仅监听本机，默认关闭鉴权。可用 [`QV_API_KEY`](docs/DEPLOY.md#可选鉴权) 启用 Bearer 鉴权。
+在 OpenAI 兼容客户端中，将 **Base URL** 设为 `http://127.0.0.1:8092/v1`，模型填 `Qwen4-35B-A3B` 或 `Qwen3.8-27B`，温度设为 `0`。一次只加载一个模型，[换模型要重启服务](docs/DEPLOY.md#切换模型)。可用 [`QV_API_KEY`](docs/DEPLOY.md#可选鉴权) 启用 Bearer 鉴权。
 
 [Python SDK 示例](docs/DEPLOY.md#openai-官方-python-sdk) · [HTTP 接口](docs/DEPLOY.md#http-接口与限制) · [systemd 部署](docs/DEPLOY.md#systemd)
 
 ## 单图对话
 
-下载 [F16 视觉权重](docs/BUILD.md#可选的-f16-视觉权重)后，改用下面的命令启动。同一个服务可以同时处理文本和图片请求。
+下载与你的模型配套的 [Qwen4 视觉权重](docs/BUILD.md#可选的-f16-视觉权重)或 [27B 视觉权重](docs/BUILD.md#27b-单图权重)，再用下面**一条**命令启动。两份文件虽然同名，但不能互换。
 
 ```bash
-QV_VISION=1 bash deploy/serve.sh
+QV_VISION=1 bash deploy/serve.sh qwen4
+# 或者：QV_VISION=1 bash deploy/serve.sh qwen38
 ```
 
 每个请求（含历史）可在 `user` 消息中加入一张 PNG 或 JPEG。客户端用 `image_url` 发送内嵌的 Base64 数据。服务将图片等比缩放、补白到 512 × 512，占用 256 个视觉位置。
@@ -95,7 +115,7 @@ from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:8092/v1", api_key="local")
 image = base64.b64encode(Path("photo.jpg").read_bytes()).decode("ascii")
 reply = client.chat.completions.create(
-    model="Qwen4-35B-A3B",
+    model=client.models.list().data[0].id,
     messages=[{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}},
         {"type": "text", "text": "这张图里有什么？"},

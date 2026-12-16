@@ -16,15 +16,18 @@
   The sample systemd environment file is optional; if missing, authentication
   can be off. Restart after rotating the key and verify a request without a
   key to `GET /v1/models` returns 401 before sending credentials. Updating the
-  repository alone does not refresh the prepared service scripts under `work/`.
+  repository alone does not refresh the prepared Qwen4 service scripts under `work/`.
   Context snapshots require a matching rebuilt C++ runtime, not just new Python files.
-- The context cache is **shared by all callers of one service**, even with
+- Qwen3.8 runs the scripts and CUDA sources directly from the checkout. Use a
+  trusted, immutable checkout and a private CuPy cache. Do not change the mapped
+  GGUF while it is in use. This profile has no cross-request context snapshots.
+- The Qwen4 context cache is **shared by all callers of one service**, even with
   authentication enabled. Neither the API key nor the `user` field partitions
   it. The service keeps prompt token IDs, prefill state and the first prediction
   in host memory, not entire generated replies. It writes no cache files and
   starts with an empty cache after a restart. Protect process memory, swap and
   crash dumps as you would the prompts themselves.
-- Unauthenticated `GET /health` exposes aggregate `context_cache` statistics,
+- On Qwen4, unauthenticated `GET /health` exposes aggregate `context_cache` statistics,
   not prompts or token IDs. Changes in the counters and differences in response
   time can still reveal prior use of a prefix. For sensitive workloads or
   mutually untrusted users, isolate service instances or set
@@ -32,17 +35,19 @@
   zero. Omitting the variable (including a missing systemd environment file)
   restores the default 16 GiB budget. This on-demand budget covers snapshot
   payloads and indexes, not GPU memory or total RSS. Leave host memory headroom.
-- The public installer never stops other workloads. Reserve both GPUs first.
+- The Qwen4 installer never stops other workloads. Reserve both GPUs first.
   Rollback disables only the unmodified sample unit. Do not run installation
   scripts from an untrusted location or run the inference process as root.
-- Optional image chat accepts only inline base64 PNG/JPEG data. Never add a
+- Optional image chat on both models accepts only inline base64 PNG/JPEG data. Never add a
   remote fetcher or filesystem reader to handle `image_url`. Keep Pillow and
   its codecs patched. Images are decoded in memory and bypass the text prefix
   cache, but process memory can still contain image data after the request.
 - The shared PLE mapping requires an immutable local file. Do not truncate,
   modify, or replace a checkpoint while the service is running.
-- The service requests a 512K context window on each of two slots. A normal
-  prompt can still consume only a fraction of that capacity.
+- Qwen4 reserves a 512K context window on each of two slots. Qwen3.8 normally
+  uses one slot: 8K by default, up to 256K with two GPUs and Seal4. Its optional
+  text-only `mtp2` mode has two independent FP16 slots of up to 36,864 tokens
+  each. Both slots share one worker. Capacity does not bound request latency.
 - Model weight bytes are never re-quantized by the native-loader path.
 - Start only after confirming that no other GPU workload is running.
 - Keep private model downloads, prompts, API keys and host-specific config out

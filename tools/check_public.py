@@ -51,7 +51,7 @@ def check():
             continue
         if rel.as_posix() not in TOP and path.suffix not in ALLOWED.get(rel.parts[0], set()):
             errors.append(f'{rel}: unreviewed path or type')
-        if path.suffix == '.cpp' and rel.as_posix() != 'benchmarks/llama_dual.cpp':
+        if path.suffix == '.cpp' and rel.as_posix() not in {'benchmarks/llama_dual.cpp', 'benchmarks/q38_llama.cpp'}:
             errors.append(f'{rel}: unreviewed C++ driver')
         if path.suffix == '.json' and rel.as_posix() != 'benchmarks/results.json':
             errors.append(f'{rel}: unreviewed data file')

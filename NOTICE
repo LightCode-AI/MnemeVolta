@@ -17,6 +17,6 @@ overlay/mlc-qwen4-exp/cpp/sealkv/codec_attribution.md.
 
 Model weights, tokenizers, checkpoints, user prompts, token outputs, server
 configuration, authentication credentials, private keys, host paths, and raw
-logs are deliberately excluded. Qwen4 model and weight licensing is separate
+logs are deliberately excluded. Qwen4 and Qwen3.8 model and weight licensing is separate
 from the license of this software repository; obtain model access from its
 publisher and check its terms before downloading or serving the model.

@@ -1,13 +1,17 @@
-"""Qwen4 chat (reasoning_effort='off') and ByteLevel streaming.
+"""Non-thinking Qwen4 / Qwen3.8-27B chat and ByteLevel streaming.
 
-Protocol: https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/encoding_qwen4.py
-Encode each segment separately: joining text before BPE can merge tokens
-across the role newline or adjacent text parts. No remote code is needed.
+Qwen4: https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/encoding_qwen4.py
+Qwen4 encodes each segment separately; Qwen3.8 tokenizes the rendered
+chat_template.jinja prompt as a whole except at image special tokens.
+No remote code is needed.
 """
 
 import codecs
 import re
 
+
+QWEN38_MODEL = 'Qwen3.8-27B'
+_Q38_ASSISTANT = '<|im_start|>assistant\n<think>\n\n</think>\n\n'
 
 # The compat tokenizer recognizes added tokens even with add_special_tokens=False.
 # Unlike the reference tiktoken encoder we cannot switch that off per segment;
@@ -17,7 +21,7 @@ _ASSISTANT = '<|im_start|>assistant\n<think></think>'
 _IMAGE = [248053] + [248056] * 256 + [248054]
 
 
-def _content_parts(role, content):
+def _content_parts(role, content, *, q38=False):
     if isinstance(content, str):
         parts = [content]
     elif isinstance(content, list) and content:
@@ -25,9 +29,12 @@ def _content_parts(role, content):
         for part in content:
             if not isinstance(part, dict):
                 raise ValueError('content parts must be objects')
-            if part.get('type') == 'text' and isinstance(part.get('text'), str):
+            kind = part.get('type', 'text' if q38 else None)
+            if kind == 'text' and isinstance(part.get('text'), str):
+                if q38 and part.keys() - {'type', 'text'}:
+                    raise ValueError('unsupported text part field for Qwen3.8-27B')
                 parts.append(part['text'])
-            elif part.get('type') == 'image_url' and role == 'user':
+            elif kind == 'image_url' and role == 'user':
                 image = part.get('image_url')
                 if (part.keys() - {'type', 'image_url'} or not isinstance(image, dict) or
                         image.keys() - {'url', 'detail'} or not isinstance(image.get('url'), str) or
@@ -41,36 +48,84 @@ def _content_parts(role, content):
 
     text = ''.join(p for p in parts if isinstance(p, str))
     if _RESERVED.search(text):
-        raise ValueError('message content contains a reserved Qwen4 token')
+        family = 'Qwen3.8' if q38 else 'Qwen4'
+        raise ValueError(f'message content contains a reserved {family} token')
+    if q38 and re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]', text):
+        raise ValueError('message content contains a control character')
     if re.search(r'[\ud800-\udfff]', text):
         raise ValueError('message content must be valid UTF-8')
     return parts
 
 
-def _segments(messages):
+def _messages(messages, *, q38=False):
     if not isinstance(messages, list) or not messages:
         raise ValueError('messages must be a non-empty list')
-    yield '<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n'
     for message in messages:
         if not isinstance(message, dict):
             raise ValueError('each message must be an object')
         role = message.get('role')
         if role not in ('system', 'user', 'assistant'):
             raise ValueError('message role must be system, user or assistant')
+        if q38 and message.keys() - {'role', 'content', 'name'}:
+            raise ValueError('unsupported message field for Qwen3.8-27B chat')
         if any(message.get(k) for k in ('tool_calls', 'function_call', 'reasoning',
                                         'reasoning_content', 'audio', 'refusal')):
             raise ValueError('tools, audio and reasoning are not supported')
-        parts = _content_parts(role, message.get('content'))
+        yield role, _content_parts(role, message.get('content'), q38=q38)
+
+
+def _trim_parts(parts):
+    """Strip only the outside of a message, stopping at an image or nonblank text."""
+    for i in range(len(parts)):
+        if isinstance(parts[i], dict):
+            break
+        parts[i] = parts[i].lstrip()
+        if parts[i]:
+            break
+    for i in reversed(range(len(parts))):
+        if isinstance(parts[i], dict):
+            break
+        parts[i] = parts[i].rstrip()
+        if parts[i]:
+            break
+
+
+def _q38_segments(messages):
+    """chat_template.jinja with enable_thinking=False and default preserve_thinking."""
+    chunks = []
+    has_user = False
+    for index, (role, parts) in enumerate(_messages(messages, q38=True)):
+        _trim_parts(parts)
+        if role == 'system':
+            if index:
+                raise ValueError('system message must be at the beginning')
+            if not any(parts):
+                continue
+        if role == 'user':
+            has_user = True
+        prefix = _Q38_ASSISTANT if role == 'assistant' else f'<|im_start|>{role}\n'
+        chunks.append(prefix)
+        for part in parts:
+            if isinstance(part, dict):
+                # vision_start/end are special tokens: only here may we split
+                # the full rendered prompt without changing BPE boundaries.
+                yield ''.join(chunks)
+                yield part
+                chunks = []
+            else:
+                chunks.append(part)
+        chunks.append('<|im_end|>\n')
+    if not has_user:
+        raise ValueError('no user query found in messages')
+    chunks.append(_Q38_ASSISTANT)
+    yield ''.join(chunks)
+
+
+def _segments(messages):
+    yield '<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n'
+    for role, parts in _messages(messages):
         if role == 'assistant':
-            # Strip only the outside of the entire reply, preserving BPE boundaries.
-            for i in range(len(parts)):
-                parts[i] = parts[i].lstrip()
-                if parts[i]:
-                    break
-            for i in reversed(range(len(parts))):
-                parts[i] = parts[i].rstrip()
-                if parts[i]:
-                    break
+            _trim_parts(parts)
             yield _ASSISTANT
         else:
             yield f'<|im_start|>{role}\n'
@@ -82,10 +137,11 @@ def _segments(messages):
 class ChatPrompt:
     """Validated BPE segments. Only the server may opt into a visual placeholder."""
 
-    def __init__(self, messages, *, allow_image=False):
-        self.segments = []
+    def __init__(self, messages, *, allow_image=False, model=None):
         self.image_url = None
-        for segment in _segments(messages):
+        self.segments = []
+        segments = _q38_segments(messages) if model == QWEN38_MODEL else _segments(messages)
+        for segment in segments:
             if isinstance(segment, dict):
                 if not allow_image:
                     raise ValueError('image input is disabled')
@@ -106,14 +162,14 @@ class ChatPrompt:
         return ids, first_patch
 
 
-def render_chat(messages) -> str:
+def render_chat(messages, *, model=None) -> str:
     """Return the text-only non-thinking prompt, including the generation prefix."""
-    return ''.join(ChatPrompt(messages).segments)
+    return ''.join(ChatPrompt(messages, model=model).segments)
 
 
-def encode_chat(tok, messages) -> list[int]:
-    """Text-only compatibility wrapper, preserving data boundaries."""
-    return ChatPrompt(messages).encode(tok)[0]
+def encode_chat(tok, messages, *, model=None) -> list[int]:
+    """Text-only compatibility wrapper, preserving each model's BPE boundaries."""
+    return ChatPrompt(messages, model=model).encode(tok)[0]
 
 
 # Inverse GPT-2 ByteLevel alphabet. Non-printable bytes and soft hyphen

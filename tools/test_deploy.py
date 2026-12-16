@@ -17,6 +17,10 @@ CHECK = Path(__file__).resolve().parents[1] / 'deploy/check.py'
 HEALTH = dict(profile='ram64-512k', tp=2, slots=2, context_per_slot=524288, kv='seal4',
               model='Qwen4-35B-A3B', draft=False, mapped_ple=True, prefill_chunk=512,
               runtime_greedy=True, slot_bytes_by_rank=[[1813176320] * 2] * 2)
+HEALTH38 = dict(profile='qwen38', tp=1, gpus=2, placement='layers-32+32', slots=1,
+                context_per_slot=8192, kv='fp16', model='Qwen3.8-27B', draft=False,
+                mapped_ple=False, prefill_chunk=128, runtime_greedy=True, vision=False,
+                quantization='UD-Q4_K_M', kv_bytes_by_gpu=[268435456] * 2)
 
 
 class Listener(BaseHTTPRequestHandler):
@@ -32,7 +36,13 @@ class Listener(BaseHTTPRequestHandler):
         if status == 302:
             self.send_header('Location', '/redirect')
         self.end_headers()
-        body = HEALTH if self.path == '/health' else dict(slot=self.server.slot, completion_tokens=1, token_ids=[1])
+        if self.path == '/health':
+            body = self.server.health
+        elif self.path == '/v1/chat/completions':
+            body = dict(object='chat.completion', model=self.server.health['model'],
+                        choices=[{'message': {'content': '4'}}], usage={'completion_tokens': 1})
+        else:
+            body = dict(slot=self.server.slot, completion_tokens=1, token_ids=[1])
         self.wfile.write(json.dumps(body).encode())
 
     do_POST = do_GET
@@ -42,6 +52,7 @@ class TestDeploy(unittest.TestCase):
     def setUp(self):
         self.server = HTTPServer(('127.0.0.1', 0), Listener)
         self.server.seen = []
+        self.server.health = HEALTH
         self.server.status = 200
         self.server.slot = 0
         worker = Thread(target=self.server.serve_forever, args=(0.01,))
@@ -92,6 +103,78 @@ class TestDeploy(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'F16 vision'):
             self.invoke(None, '--image')
         self.assertEqual(self.server.seen, [('GET', '/health', None, None)])
+
+    def test_q38_profiles_require_matching_health_before_sending_key(self):
+        for health in (HEALTH38, dict(HEALTH38, profile='qwen38-tp', tp=2, placement='tensor'),
+                       dict(HEALTH38, profile='qwen38-single', gpus=1, placement='host-staged',
+                            kv_bytes_by_gpu=[536870912])):
+            self.server.health = health
+            with self.assertRaisesRegex(SystemExit, 'Unexpected profile'):
+                self.invoke('!', '--smoke')
+            self.assertEqual(self.server.seen, [('GET', '/health', None, None)])
+            self.invoke('!', '--profile', health['profile'], '--smoke')
+            self.assertEqual([r[1] for r in self.server.seen], ['/health', '/completion', '/v1/chat/completions'])
+            self.assertEqual([r[2] for r in self.server.seen], [None, 'Bearer !', 'Bearer !'])
+            self.assertEqual(self.server.seen[-1][3]['model'], health['model'])
+        self.server.health = dict(HEALTH38, placement='host-staged')
+        with self.assertRaisesRegex(SystemExit, 'Unexpected placement'):
+            self.invoke('!', '--profile', 'qwen38', '--smoke')
+        self.assertEqual(self.server.seen, [('GET', '/health', None, None)])
+
+    def test_q38_rejects_second_slot_and_disabled_image(self):
+        self.server.health = HEALTH38
+        self.server.slot = 1
+        with self.assertRaisesRegex(SystemExit, 'Unexpected completion slot'):
+            self.invoke(None, '--profile', 'qwen38', '--smoke')
+        with self.assertRaisesRegex(SystemExit, 'F16 vision'):
+            self.invoke(None, '--profile', 'qwen38', '--image')
+        self.assertEqual(self.server.seen, [('GET', '/health', None, None)])
+
+    def test_q38_long_context_checks(self):
+        args = ('--profile', 'qwen38-tp', '--context', '262144', '--kv', 'seal4')
+        self.server.health = dict(HEALTH38, profile='qwen38-tp', tp=2, kv='seal4',
+                                  placement='tensor', context_per_slot=262144, kv_bytes_by_gpu=[0, 0])
+        with self.assertRaisesRegex(SystemExit, 'KV allocation'):
+            self.invoke(None, *args)
+        self.server.health['kv_bytes_by_gpu'] = [148111360 * 16] * 2
+        self.invoke(None, *args)
+        with self.assertRaises(SystemExit):
+            self.invoke(None, '--profile', 'qwen38-single', '--context', '131072', '--kv', 'seal4')
+        self.assertFalse(self.server.seen)
+
+    def test_q38_execution_must_be_explicit_and_match(self):
+        args = ('--profile', 'qwen38-tp', '--context', '65536')
+        self.server.health = dict(HEALTH38, profile='qwen38-tp', tp=2, placement='tensor',
+                                  context_per_slot=65536, kv_bytes_by_gpu=[1 << 31] * 2,
+                                  execution='fast', decode_graph=True, prompt_lookup=False, prefill_chunk=2048)
+        self.invoke(None, *args, '--execution', 'fast')
+        with self.assertRaisesRegex(SystemExit, 'Unexpected execution'):
+            self.invoke('!', *args, '--execution', 'lookup', '--smoke')
+        self.assertEqual(self.server.seen, [('GET', '/health', None, None)])
+        self.server.health.update(execution='lookup', prompt_lookup=True)
+        self.invoke(None, *args, '--execution', 'lookup')
+        for profile in ('qwen4', 'qwen38', 'qwen38-single'):
+            with self.assertRaises(SystemExit):
+                self.invoke(None, '--profile', profile, '--execution', 'fast')
+            self.assertFalse(self.server.seen)
+
+    def test_mtp2_requires_two_text_slots_and_both_kv_allocations(self):
+        args = ('--profile', 'qwen38-tp', '--execution', 'mtp2', '--context', '36864')
+        self.server.health = dict(HEALTH38, profile='qwen38-tp', tp=2, placement='tensor',
+                                  context_per_slot=36864, kv_bytes_by_gpu=[36864 * 65536] * 2,
+                                  execution='mtp2', decode_graph=True, prompt_lookup=False, prefill_chunk=2048,
+                                  slots=2, draft=True, mtp_width=2)
+        self.invoke(None, *args, '--smoke')
+        for invalid in ({'slots': 1}, {'draft': False}, {'mtp_width': 1}, {'vision': True},
+                        {'kv_bytes_by_gpu': [36864 * 32768] * 2}):
+            with self.subTest(invalid=invalid), patch.dict(self.server.health, invalid):
+                with self.assertRaises(SystemExit):
+                    self.invoke('!', *args, '--smoke')
+                self.assertEqual(self.server.seen, [('GET', '/health', None, None)])
+        for invalid in (('--image',), ('--kv', 'seal4'), ('--context', '65536'), ('--execution', 'fast')):
+            with self.assertRaises(SystemExit):
+                self.invoke(None, *args, *invalid)
+            self.assertFalse(self.server.seen)
 
     def test_http_errors_do_not_follow_redirects_or_echo_reason(self):
         token = '~' * 16

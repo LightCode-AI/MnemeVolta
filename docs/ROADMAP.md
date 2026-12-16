@@ -4,11 +4,23 @@
 
 ## 模型适配
 
-- **已验证：Qwen4-35B-A3B。** 双 V100 是首个实测平台。当前构建针对这个混合专家模型的 GGUF 权重、稀疏注意力和视觉编码器做了专门优化。[构建](BUILD.md) · [性能](PERFORMANCE.md#双槽-512k-引擎性能)
-- **计划适配：[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)。** 以稠密模型为下一步，先适配权重加载、矩阵乘和注意力，再验证图文输入。按它的[模型配置](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/config.json)单独测量显存占用、上下文容量和吞吐。
+- **已验证：Qwen4-35B-A3B。** 双 V100 是首个实测平台。当前构建针对这个混合专家模型的 GGUF 权重、稀疏注意力和视觉编码器做了专门优化。[构建](BUILD.md#qwen4-35b-a3b) · [部署](DEPLOY.md#qwen4-35b-a3b) · [性能](PERFORMANCE.md#双槽-512k-引擎性能)
+- **实验性图文：[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)。** 固定 `UD-Q4_K_M` 权重，独立的稠密前馈、混合注意力、单图编码器和聊天模板。双卡可选按层切分或 TP2，可预留单槽 256K Seal4。[准备文件](BUILD.md#qwen38-27b) · [部署](DEPLOY.md#qwen38-27b) · [同机对照](Q38_COMPARE.md)
 - **后续选型：新一代小模型。** 优先评估能在老显卡上本地运行的开放权重模型。用代码分析、长文阅读和图文问答等任务比较回答质量，同时记录首字延迟、生成速度和显存需求。
 
-## 最值得继续测的四个点
+## Qwen3.8-27B 的验证范围
+
+按[官方配置](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)和[实际 GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/4af51b3542f775b0a8e4b310bfb3f17e01c306c9)单独适配，不能套用 Qwen4 的优化图。GDN 的 16 个 K 头对应 48 个 V 头；[GGUF 转换器](https://github.com/ggml-org/llama.cpp/blob/c0bdc415ba4e845d6d26dc952148a2be50bd4201/conversion/qwen.py#L683-L740)重排了 V 头。全注意力按[该格式的模型实现](https://github.com/ggml-org/llama.cpp/blob/c0bdc415ba4e845d6d26dc952148a2be50bd4201/src/models/qwen35.cpp)拆分逐头 Q 和门，应用部分 RoPE 和 sigmoid 输出门。
+
+- [Seal4 注意力](../overlay/mlc-qwen4-exp/scripts/q38_seal.py)保留全量可见历史，按最多 8,192 行分段解压并累积 softmax。缓存大小、算子在最后位置的数值测试、完整模型实际读入的长度和检索质量分别记录，不以分配成功代替满深度测试。
+- [F16 视觉编码器](../overlay/mlc-qwen4-exp/scripts/q38_vision.py)单独加载 27B 的投影器，生成 256 个宽度为 5,120 的图像嵌入。单图测试覆盖模板、视觉坐标、插入和随后的纯文本重置。颜色问答不是通用视觉质量评测。
+- [双 V100 长输入](Q38_COMPARE.md#加速模式长输入)已测 8,192 和 32,768 个实际输入 token。TP2 加速路径采用流水预填充和 CUDA 图解码。普通生成的重点仍是单行量化矩阵读取和长 KV 扫描，不能用可从提示中复制的片段代表普通生成速度。
+- [双流原生 MTP=2](Q38_COMPARE.md#双流-mtp2)已验证两个独立纯文本槽的逐路提交、拒绝后续写和长输入输出链。后续重点是降低六行验证投影耗时、长 KV 扫描和预填充的双卡传输等待。按共同墙钟统计的双流吞吐仍低于 2,200 / 120 tok/s 的目标。
+- [Seal4 验收](Q38_COMPARE.md#图文和缓存验收)中完整模型最长实际输入为 32,732 个 token。接下来在 128K 和 256K 实际深度复测检索，并排查[跨引擎输出链差异](Q38_COMPARE.md#双-v100-实测)。
+
+## Qwen4 最值得继续测的四个点
+
+下文的 512K、双槽和优化验收计划针对 Qwen4-35B-A3B。
 
 | 方向 | 候选改动 | 怎样判断值得保留 |
 |---|---|---|
