@@ -36,6 +36,7 @@
 #include <string>
 #endif
 
+#include <tvm/ffi/container/array.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/runtime/device_api.h>
 #include <tvm/runtime/disco/disco_worker.h>
@@ -760,6 +761,9 @@ struct LocalExchange {
   int bulk = 0;
   uint32_t generation = 0;
   size_t bytes = kExchangeBytes;
+  size_t embed_offset = 0;
+  int embed_index = -1;
+  Tensor embed_packed, embed_rows, embed_out[2];
   cudaStream_t stream = nullptr;
   bool pinned = false, bound = false;
 
@@ -769,6 +773,9 @@ struct LocalExchange {
     if (state) cudaFree(state);
     if (pinned) cudaHostUnregister(host);
     if (host) munmap(host, bytes);
+    embed_offset = 0;
+    embed_index = -1;
+    embed_packed = embed_rows = embed_out[0] = embed_out[1] = Tensor();
     generation = 0;
     bulk = 0;
     bytes = kExchangeBytes;
@@ -795,6 +802,11 @@ int64_t ExchangeOpen(tvm::ffi::String file) {
     exchange.bulk = mode[0] - '0';
     exchange.bytes = kExchangeBytes + kBulkBytes;
   }
+  const auto* direct = std::getenv("MV_DIRECT_EMBED");
+  if (direct && !std::strcmp(direct, "1")) {
+    exchange.embed_offset = exchange.bytes;
+    exchange.bytes += kExchangeBytes;
+  }
   struct stat st{};
   bool valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
                (st.st_mode & 0777) == 0600 && st.st_size == static_cast<off_t>(exchange.bytes) && st.st_nlink == 1;
@@ -807,10 +819,61 @@ int64_t ExchangeOpen(tvm::ffi::String file) {
   Launch(cudaHostRegister(ptr, exchange.bytes, cudaHostRegisterMapped));
   exchange.pinned = true;
   Launch(cudaHostGetDevicePointer(&exchange.mapped, ptr, 0));
-  Launch(cudaMalloc(reinterpret_cast<void**>(&exchange.state), 4 * sizeof(uint32_t)));
-  Launch(cudaMemset(exchange.state, 0, 4 * sizeof(uint32_t)));
+  Launch(cudaMalloc(reinterpret_cast<void**>(&exchange.state), 8 * sizeof(uint32_t)));
+  Launch(cudaMemset(exchange.state, 0, 8 * sizeof(uint32_t)));
   Launch(cudaDeviceSynchronize());
   return worker->worker_id;
+}
+
+int PrepareEmbed(Tensor packed, Tensor rows, Tensor columns, Tensor start, int index) {
+  auto* worker = tvm::runtime::DiscoWorker::ThreadLocal();
+  TVM_FFI_ICHECK(worker && exchange.state && exchange.embed_offset && exchange.embed_index < 0 &&
+                 exchange.device == packed->device.device_id && index >= 0);
+  constexpr int n = 124160, width = 1408;
+  CheckPacked(packed, rows, columns, n, 2048);
+  Type(start, kDLInt, 32);
+  TVM_FFI_ICHECK(start->ndim == 1 && start->shape[0] == 1 && packed->shape[0] == n * width &&
+                 !Columns(columns));
+  GetStream(packed, {&rows, &columns, &start});
+  int first;
+  start.CopyToBytes(&first, sizeof(first));
+  TVM_FFI_ICHECK(first == worker->worker_id * n);
+  std::vector<int32_t> desc(2 * n);
+  rows.CopyToBytes(desc.data(), desc.size() * sizeof(int32_t));
+  for (int i = 0; i < n; ++i) {
+    TVM_FFI_ICHECK(desc[2*i] == i * width && desc[2*i+1] == kQ5_K);
+  }
+  for (int b : {1, 2})
+    exchange.embed_out[b-1] = Tensor::Empty({b, 2048}, DLDataType{kDLFloat,16,1}, packed->device);
+  exchange.embed_packed = packed;
+  exchange.embed_rows = rows;
+  exchange.embed_index = index;
+  return first;
+}
+
+// Only DecodeToken and DecodePairTokens stage the IDs on *both* workers.
+// Unlike the VM embedding, this function must not be used for tensor RPCs.
+Tensor ScalarEmbed(Tensor ids, tvm::ffi::Array<tvm::ffi::Any> params) {
+  const int b = Extent(ids, 0);
+  Type(ids, kDLInt, 32);
+  auto* worker = tvm::runtime::DiscoWorker::ThreadLocal();
+  TVM_FFI_ICHECK(worker && exchange.state && exchange.embed_offset && ids->ndim == 1 && b <= 2 &&
+                 exchange.embed_index >= 0 && exchange.embed_index < params.size() &&
+                 params[exchange.embed_index].cast<Tensor>().same_as(exchange.embed_packed));
+  auto& out = exchange.embed_out[b-1];
+  auto stream = GetStream(ids, {&exchange.embed_packed, &exchange.embed_rows, &out});
+  TVM_FFI_ICHECK(!exchange.bound || exchange.stream == stream);
+  exchange.bound = true;
+  exchange.stream = stream;
+  auto* result = Data<__half>(out);
+  Launch(embedding_shard(Data<int32_t>(ids), Data<uint8_t>(exchange.embed_packed),
+                         Data<int32_t>(exchange.embed_rows), b, worker->worker_id, result, stream));
+  // Each lane only reads and overwrites its own word. Use separate pages and
+  // counters so prefill and the 80 layer exchanges keep their original epochs.
+  auto* pages = static_cast<uint8_t*>(exchange.mapped) + exchange.embed_offset;
+  Launch((b == 2 ? pair_exchange : tp2_exchange)(pages, worker->worker_id, result, result,
+                                                exchange.state + 4, stream));
+  return out;
 }
 
 void ExchangeBulk(Tensor x, Tensor out) {
@@ -897,11 +960,16 @@ int64_t ExchangeClose() {
   TVM_FFI_ICHECK(exchange.state);
   Launch(cudaSetDevice(exchange.device));
   Launch(cudaStreamSynchronize(exchange.stream));
-  uint32_t status[4]{};
+  uint32_t status[8]{};
   Launch(cudaMemcpy(status, exchange.state, sizeof(status), cudaMemcpyDeviceToHost));
+  const bool direct = exchange.embed_index >= 0;
   exchange.Reset();
   TVM_FFI_ICHECK(status[1] == 0) << "TP2 exchange timeout at epoch " << status[1];
   TVM_FFI_ICHECK(status[3]==0);
+  TVM_FFI_ICHECK(status[5] == 0 && status[7] == 0);
+  if (direct) {
+    TVM_FFI_ICHECK(status[4] <= status[0] && status[6] <= status[2]);
+  }
   return (static_cast<int64_t>(status[2])<<32) | status[0];
 }
 #endif
@@ -1011,6 +1079,8 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       })
 #ifdef __linux__
       .def("mlc.qwen4.tp2_exchange.open", ExchangeOpen)
+      .def("mlc.qwen4.tp2_exchange.prepare_embed", PrepareEmbed)
+      .def("mlc.qwen4.tp2_exchange.scalar_embed", ScalarEmbed)
       .def("mlc.qwen4.tp2_exchange.status", ExchangeStatus)
       .def("mlc.qwen4.tp2_exchange.close", ExchangeClose)
       .def("vm.builtin.mlc_qwen4_tp2_bulk", ExchangeBulk)

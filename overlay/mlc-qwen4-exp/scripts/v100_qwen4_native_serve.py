@@ -108,7 +108,7 @@ def run_engine(args, pending, ready):
                 keys = [k for k in os.environ if k.startswith(("MLC_NATIVE_", "MLC_SEAL_", "MLC_QSA_",
                                                                "MLC_VOLTA_", "MLC_TP2_", "MLC_NEXT_", "MV_SINGLE_",
                                                                "MV_PAIR_", "MV_WRITE_", "MV_MOE_", "MV_BOOST_", "MV_GATE_",
-                                                               "MV_TWIN_", "MLC_GDN_PIPE_"))
+                                                               "MV_TWIN_", "MLC_GDN_PIPE_", "MV_DIRECT_"))
                         and k != "MLC_NATIVE_SERVICE_PROFILE"]
                 keys += ["NCCL_PROTO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"]
                 if "NCCL_BUFFSIZE" in os.environ:

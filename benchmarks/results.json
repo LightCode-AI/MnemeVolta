@@ -426,5 +426,88 @@
     "tensor_parallel_workers": 2,
     "weight_format": "UD-Q4_K_M",
     "decode_sync": "each_step"
+  },
+  "volta_boost3": {
+    "same_machine": true,
+    "candidate_build": "isolated_sm70_graph_incremental_link",
+    "baseline_revision": "ed04114",
+    "long_build": "final",
+    "headline_run": "public_driver",
+    "profile": "paired-tp2-boost3",
+    "kv_encoding": "seal4",
+    "tensor_parallel_workers": 2,
+    "weight_format": "UD-Q4_K_M",
+    "slots": 2,
+    "capacity_per_slot_tokens": 524288,
+    "slots_fully_allocated_before_timing": true,
+    "slot_bytes_per_rank": 1813176320,
+    "q8_plane_bytes_per_rank": 581427200,
+    "vision_encoder_loaded": "F16",
+    "vision_arena_bytes": 32709632,
+    "timing_scope": "text_only_engine",
+    "throughput_scope": "aggregate_active_streams",
+    "dual_prefill": "interleaved",
+    "prefill_chunk_tokens": 512,
+    "decode_steps_per_stream": 128,
+    "decode_sync": "each_step",
+    "prefix_reuse": false,
+    "draft_model": false,
+    "full_depth_tested": false,
+    "reference": "fixed_greedy_chains",
+    "public_full_logit_steps_per_stream": 128,
+    "public_exchange_epochs_per_rank": 92400,
+    "public_paired_epochs_per_rank": 30800,
+    "matched_chains": 30,
+    "matched_predictions": 3870,
+    "sample_interval_ms": 150,
+    "minimum_free_mib": [92, 134],
+    "cases": [
+      {
+        "run": "public_driver", "input_per_stream": 8192, "schedule": "single", "trials": 3, "matched_chains": 3,
+        "prefill_s": [2.5500077070028055, 2.5466154890018515, 2.560387276986148],
+        "decode_s": [0.8455066340102348, 0.8397318290080875, 0.8397317579947412],
+        "median_prefill_tok_s": 3212.54, "median_decode_tok_s": 152.43
+      },
+      {
+        "run": "public_driver", "input_per_stream": 8192, "schedule": "paired", "trials": 3, "matched_chains": 6,
+        "prefill_s": [5.106703267985722, 5.148263515991857, 5.142976475995965],
+        "decode_s": [1.0686049310024828, 1.0595127459964715, 1.0590492759947665],
+        "median_prefill_tok_s": 3185.70, "median_decode_tok_s": 241.62
+      },
+      {
+        "run": "baseline", "input_per_stream": 8192, "schedule": "single", "trials": 3, "matched_chains": 3,
+        "prefill_s": [2.996840414009057, 2.976686013978906, 2.936375298013445],
+        "decode_s": [0.9022704910021275, 0.9028026709856931, 0.9091007199895103],
+        "median_prefill_tok_s": 2752.05, "median_decode_tok_s": 141.78
+      },
+      {
+        "run": "baseline", "input_per_stream": 8192, "schedule": "paired", "trials": 3, "matched_chains": 6,
+        "prefill_s": [5.928975195012754, 5.886231573997065, 5.910383909998927],
+        "decode_s": [1.276964427990606, 1.2718031360127497, 1.2736883249890525],
+        "median_prefill_tok_s": 2772.07, "median_decode_tok_s": 200.99
+      },
+      {
+        "run": "final", "input_per_stream": 8192, "schedule": "single", "trials": 3, "matched_chains": 3,
+        "prefill_s": [2.5985448360152077, 2.5948979249806143, 2.5826818050118163],
+        "decode_s": [0.8443343139952049, 0.845738904987229, 0.8442085050046444],
+        "median_prefill_tok_s": 3156.96, "median_decode_tok_s": 151.60
+      },
+      {
+        "run": "final", "input_per_stream": 8192, "schedule": "paired", "trials": 3, "matched_chains": 6,
+        "prefill_s": [5.175787991000107, 5.2563062790140975, 5.1838948230142705],
+        "decode_s": [1.0604471609985922, 1.06086034301552, 1.0637260629737284],
+        "median_prefill_tok_s": 3160.56, "median_decode_tok_s": 241.31
+      },
+      {
+        "run": "long", "input_per_stream": 32768, "schedule": "single", "trials": 1, "matched_chains": 1,
+        "prefill_s": [11.69088789599482], "decode_s": [0.8660199939913582],
+        "median_prefill_tok_s": 2802.87, "median_decode_tok_s": 147.80
+      },
+      {
+        "run": "long", "input_per_stream": 32768, "schedule": "paired", "trials": 1, "matched_chains": 2,
+        "prefill_s": [23.113199573010206], "decode_s": [1.1125991599983536],
+        "median_prefill_tok_s": 2835.44, "median_decode_tok_s": 230.09
+      }
+    ]
   }
 }

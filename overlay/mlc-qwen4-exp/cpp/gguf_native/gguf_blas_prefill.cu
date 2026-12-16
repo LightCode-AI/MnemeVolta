@@ -27,6 +27,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdlib>
 #include <limits>
 
 namespace {
@@ -217,6 +218,93 @@ __global__ void dequantize(const uint8_t* packed, const int32_t* rows, const int
   }
 }
 
+// Identity-order PP only. A warp writes 256 halves in one 16-byte store per lane.
+// Keep the scalar decoder's FP32 multiply and RN conversion, including signed zero.
+__device__ __forceinline__ unsigned q8_pair(unsigned q, float d) {
+  const unsigned lo = __half_as_ushort(__float2half_rn(d * signed8(q)));
+  const unsigned hi = __half_as_ushort(__float2half_rn(d * signed8(q >> 8)));
+  return lo | (hi << 16);
+}
+
+__device__ __forceinline__ uint4 q8_eight(const uint8_t* row, int col) {
+  // Two 34-byte blocks occupy exactly 17 aligned words. Their scales are in
+  // the low half of word 0 and high half of word 8; only the first payload
+  // needs realignment. Never read word 17, even for the last lane of a row.
+  const unsigned* pair = reinterpret_cast<const unsigned*>(row) + (col >> 6) * 17;
+  const int odd = (col >> 5) & 1;
+  const int i = 9 * odd + ((col & 31) >> 2);
+  const unsigned scale = pair[8 * odd] >> (16 * odd);
+  const unsigned a = pair[i], b = pair[i + 1], c = pair[i + 2 - odd];
+  const unsigned x = __funnelshift_r(a, b, 16 - 16 * odd);
+  const unsigned y = __funnelshift_r(b, c, 16 - 16 * odd);
+  const float d = __half2float(__ushort_as_half(static_cast<uint16_t>(scale)));
+  return make_uint4(q8_pair(x, d), q8_pair(x >> 16, d), q8_pair(y, d), q8_pair(y >> 16, d));
+}
+
+// Mixed or misaligned rows in a target shape still use the original formulas.
+// All supported K here are multiples of 256, so four complete slices fit.
+template <GGMLType Type>
+__device__ __forceinline__ void decode_warp(const uint8_t* row, int tile, int k, __half* dst) {
+#pragma unroll 1
+  for (int c = 0; c < 256; c += kSlice) {
+    decode_slice<Type, false>(row, tile + c, k, threadIdx.x % kWarp, dst, nullptr);
+  }
+}
+
+__global__ void dequantize_next(const uint8_t* packed, const int32_t* rows, int log_warps_per_row,
+                                int k, __half* scratch) {
+  const int warp = blockIdx.x * kWarps + threadIdx.x / kWarp;
+  const int rid = warp >> log_warps_per_row;
+  const int tile = (warp * 256) & (k - 1);
+  const int col = tile + (threadIdx.x % kWarp) * 8;
+  __half* dst = scratch + rid * k;
+  uint4* out = reinterpret_cast<uint4*>(dst + col);
+  // No type or offset inference from total packed size, shape or adjacent rows.
+  const int offset = rows[2 * rid], type = rows[2 * rid + 1];
+  if (offset >= 0) {
+    const uint8_t* row = packed + offset;
+    switch (type) {
+      case kQ8_0:
+        if ((reinterpret_cast<std::uintptr_t>(row) & 3) == 0) {
+          *out = q8_eight(row, col);
+        } else {
+          decode_warp<kQ8_0>(row, tile, k, dst);
+        }
+        return;
+      case kF16:
+        if ((reinterpret_cast<std::uintptr_t>(row) & 15) == 0) {
+          *out = reinterpret_cast<const uint4*>(row)[col / 8];
+        } else {
+          decode_warp<kF16>(row, tile, k, dst);
+        }
+        return;
+      case kF32: decode_warp<kF32>(row, tile, k, dst); return;
+      case kBF16: decode_warp<kBF16>(row, tile, k, dst); return;
+      case kQ4_K: decode_warp<kQ4_K>(row, tile, k, dst); return;
+      case kQ5_K: decode_warp<kQ5_K>(row, tile, k, dst); return;
+      case kQ6_K: decode_warp<kQ6_K>(row, tile, k, dst); return;
+      case kIQ4_XS: decode_warp<kIQ4_XS>(row, tile, k, dst); return;
+    }
+  }
+  constexpr unsigned nan2 = 0x7e007e00u;
+  *out = make_uint4(nan2, nan2, nan2, nan2);
+}
+
+bool next_dequant_enabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MLC_NEXT_DEQUANT");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return enabled;
+}
+
+bool next_dequant_shape(int n, int k) {
+  // Power-of-two K, full CTAs, and n*k fits signed int. K=256 packs four
+  // independent rows into each CTA rather than leaving 3/4 of a tile empty.
+  return (k == 256 && (n == 2048 || n == 8192)) || (k == 8192 && n == 260) ||
+         (k == 2048 && (n == 512 || n == 640 || n == 2048 || n == 4608 || n == 8192));
+}
+
 cublasStatus_t blas_status(cudaError_t status) {
   switch (status) {
     case cudaSuccess: return CUBLAS_STATUS_SUCCESS;
@@ -244,6 +332,13 @@ extern "C" cudaError_t gguf_blas_prefill_dequantize(const uint8_t* packed, const
   if (!required || scratch_bytes < required || !scratch || !packed || !rows || source_n <= 0 ||
       (!row_ids && n > source_n)) {
     return cudaErrorInvalidValue;
+  }
+  if (!columns && !row_ids && next_dequant_enabled() && next_dequant_shape(n, k) &&
+      (reinterpret_cast<std::uintptr_t>(scratch) & 15) == 0) {
+    const int shift = k == 256 ? 0 : (k == 2048 ? 3 : 5);
+    dequantize_next<<<n * k / (256 * kWarps), kThreads, 0, stream>>>(packed, rows, shift, k,
+                                                                    scratch);
+    return cudaGetLastError();
   }
   const dim3 grid(1 + (k - 1) / kTile, n < 65535 ? n : 65535);
   if (columns) {

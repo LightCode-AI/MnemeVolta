@@ -365,11 +365,19 @@ __device__ __forceinline__ void gather_row(const uint8_t* row, const int32_t* co
   }
 }
 
-template <bool Permuted>
+template <bool Permuted, bool Sharded = false>
 __global__ void gather(const int32_t* ids, const uint8_t* packed, const int32_t* rows,
-                       const int32_t* columns, int n, int k, __half* out) {
-  const int r = ids[blockIdx.x];
+                       const int32_t* columns, int n, int k, __half* out, int first = 0) {
+  const int id = ids[blockIdx.x];
   __half* out_row = out + static_cast<std::size_t>(blockIdx.x) * k;
+  if constexpr (Sharded) {
+    if (id < first || id >= first + n || id >= 248077) {
+      const auto value = __float2half_rn(unsigned(id) < 248077u ? 0.f : invalid_value());
+      for (int j = threadIdx.x; j < k; j += blockDim.x) out_row[j] = value;
+      return;
+    }
+  }
+  const int r = id - first;
   if (r >= 0 && r < n) {
     const int32_t* desc = rows + static_cast<std::size_t>(r) * 2;
     if (desc[0] >= 0) {
@@ -671,6 +679,15 @@ cudaError_t embedding(const int32_t* ids, const uint8_t* packed, const int32_t* 
   } else {
     gather<false><<<m, kGatherThreads, 0, stream>>>(ids, packed, rows, nullptr, n, k, out);
   }
+  return cudaGetLastError();
+}
+
+cudaError_t embedding_shard(const int32_t* ids, const uint8_t* packed, const int32_t* rows,
+                            int batch, int rank, __half* out, cudaStream_t stream) {
+  if (!ids || !packed || !rows || !out || (batch != 1 && batch != 2) || unsigned(rank) > 1)
+    return cudaErrorInvalidValue;
+  gather<false, true><<<batch, kGatherThreads, 0, stream>>>(
+      ids, packed, rows, nullptr, 124160, 2048, out, rank * 124160);
   return cudaGetLastError();
 }
 

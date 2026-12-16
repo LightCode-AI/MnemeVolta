@@ -80,9 +80,75 @@ __global__ void qsa_merge_top(const QsaKey* src, QsaKey* dst, int n, int start,
   else dst[(row * gridDim.x + blockIdx.x) * kQsaWinners + i] = k;
 }
 
+// For one short row, rank a few pivots per CTA instead of serializing the
+// selection through two large sorts and a merge. Bound the quadratic work.
+constexpr int kQsaRankLimit = 2304;
+
+__device__ __forceinline__ unsigned qsa_rank_bits(float score) {
+  // Visible scores are nonnegative. Clear the sign of -0 without discarding
+  // low mantissa bits or coalescing adjacent floating-point values.
+  return __float_as_uint(score) & 0x7fffffffu;
+}
+
+template <int Threads>
+__global__ void qsa_rank_top(const float* __restrict__ scores, int start, int visible,
+                             int* __restrict__ positions) {
+  constexpr int warps = Threads / 32, pivots = 2 * warps;
+  static_assert(Threads % 32 == 0 && pivots <= 32 && kQsaRankLimit < 65536);
+  __shared__ unsigned partial[warps][Threads];
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  const int base = blockIdx.x * pivots;
+  const unsigned p = lane < pivots && base + lane < visible
+                         ? qsa_rank_bits(scores[base + lane]) : 0u;
+  unsigned pivot[pivots];
+  #pragma unroll
+  for (int i = 0; i < pivots; ++i) pivot[i] = __shfl_sync(0xffffffff, p, i);
+
+  // Count all greater scores and all equal scores *before this tile*.
+  // Incrementing an earlier candidate's integer key implements >= instead
+  // of >, even for +inf. Count earlier ties within the tile separately.
+  const unsigned ties = __popc(__match_any_sync(0xffffffff, p) & ((1u << lane) - 1u));
+  const int local = 2 * warp + (lane & 1);
+  const unsigned earlier = __shfl_sync(0xffffffff, ties, local);
+  unsigned counts[warps] = {};
+  #pragma unroll
+  for (int j = 0; j < kQsaRankLimit; j += Threads) {
+    const int g = j + tid;
+    const unsigned key = g < visible ? qsa_rank_bits(scores[g]) + unsigned(g < base) : 0u;
+    #pragma unroll
+    for (int i = 0; i < warps; ++i) {
+      if (key > pivot[2 * i]) counts[i] += 1u;
+      if (key > pivot[2 * i + 1]) counts[i] += 65536u;
+    }
+  }
+  // Each half-word holds at most visible votes, so sums cannot carry
+  // between the two pivots. One warp reduces each pair of counters.
+  #pragma unroll
+  for (int i = 0; i < warps; ++i) partial[i][tid] = counts[i];
+  __syncthreads();
+  unsigned sum = 0;
+  #pragma unroll
+  for (int i = 0; i < Threads; i += 32) sum += partial[warp][i + lane];
+  #pragma unroll
+  for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, d);
+  const unsigned rank = ((sum >> (16 * (lane & 1))) & 65535u) + earlier;
+  const int group = base + local;
+  if (lane < 2 && group < visible && rank < kQsaWinners) {
+    qsa_emit(positions, 65535u - group, rank, start);
+  }
+}
+
+template <int Threads>
+void qsa_launch_rank(const float* scores, int start, int visible, int* positions,
+                     cudaStream_t stream) {
+  constexpr int pivots = 2 * (Threads / 32);
+  qsa_rank_top<Threads><<<(visible + pivots - 1) / pivots, Threads, 0, stream>>>(
+      scores, start, visible, positions);
+}
+
 template <int Threads, int Items>
-bool qsa_split_top(const float* scores, int start, int rows, int groups, int stride,
-                   QsaKey* scratch, size_t bytes, int* positions, cudaStream_t stream) {
+bool qsa_split_top_original(const float* scores, int start, int rows, int groups, int stride,
+                            QsaKey* scratch, size_t bytes, int* positions, cudaStream_t stream) {
   static_assert(kQsaWinners % Threads == 0 && Threads * Items >= kQsaWinners);
   constexpr int tile = Threads * Items;
   int n = (groups + tile - 1) / tile;
@@ -102,4 +168,28 @@ bool qsa_split_top(const float* scores, int start, int rows, int groups, int str
     n = (n + 1) / 2;
   }
   return true;
+}
+
+template <int Threads, int Items>
+bool qsa_split_top(const float* scores, int start, int rows, int groups, int stride,
+                   QsaKey* scratch, size_t bytes, int* positions, cudaStream_t stream) {
+  if constexpr (Threads == 256 && Items == 5) {
+    static const int mode = [] {
+      const char* value = std::getenv("MLC_QSA_TOP_V2");
+      if (value && std::strcmp(value, "1") == 0) return 128;
+      if (value && std::strcmp(value, "64") == 0) return 64;
+      if (value && std::strcmp(value, "256") == 0) return 256;
+      return 0;
+    }();
+    const int visible = (start + 1) / kIndexGroup;
+    if (mode && rows == 1 && groups <= kQsaRankLimit && visible <= groups &&
+        visible > kQsaWinners && stride == (kQsaWinners + 1) * kIndexGroup - 1) {
+      if (mode == 128) qsa_launch_rank<128>(scores, start, visible, positions, stream);
+      else if (mode == 64) qsa_launch_rank<64>(scores, start, visible, positions, stream);
+      else qsa_launch_rank<256>(scores, start, visible, positions, stream);
+      return true;
+    }
+  }
+  return qsa_split_top_original<Threads, Items>(scores, start, rows, groups, stride,
+                                               scratch, bytes, positions, stream);
 }

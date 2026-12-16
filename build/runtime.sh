@@ -65,6 +65,7 @@ for name in ('tvm.codegen.llvm.GetDefaultTargetTriple', 'mlc.qwen4.tp2_exchange.
              'mlc.qwen4_long_cache.forward_pair', 'mlc.qwen4_long_cache.decode_pair_tokens',
              'mlc.next.planes.head', 'vm.builtin.mlc_qwen4_gdn_chunk_into', 'vm.builtin.mlc_qwen4_tp2_bulk',
              'mlc.qwen4.tp2_exchange.status',
+             'mlc.qwen4.tp2_exchange.prepare_embed', 'mlc.qwen4.tp2_exchange.scalar_embed',
              'mlc.gguf_native.capture.shared_gate', 'mlc.gguf_native.capture.shared_down',
              'mlc.gguf_native.capture.router_weights', 'mlc.gguf_native.capture.tp2_write',
              'mlc.gguf_native.capture.gdn_tail', 'mlc.gguf_native.capture.moe_tail',

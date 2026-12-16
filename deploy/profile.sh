@@ -5,6 +5,7 @@ for key in ${!MLC_NATIVE_@} ${!MLC_SEAL_@} ${!MLC_VOLTA_@} ${!MLC_QSA_@} ${!MLC_
 done
 unset MV_BOOST_PP MV_BOOST_MHC MV_BOOST_ATTN MV_BOOST_IO MV_BOOST_TG MV_GATE_FMA
 unset MV_WRITE_FAST MV_TWIN_DENSE MV_TWIN_PLE MLC_GDN_PIPE_STAGES NCCL_BUFFSIZE
+unset MV_DIRECT_EMBED MLC_NEXT_DEQUANT
 unset MLC_NEXT_PP MLC_NEXT_TG MLC_NEXT_EXPAND MV_WRITE_FMA MV_MOE_FMA MV_PAIR_MHC
 unset MV_SINGLE_2048 MV_SINGLE_6176 MV_SINGLE_HEAD MV_PAIR_2048 MV_PAIR_6176 MV_PAIR_HEAD
 unset MLC_HOST_PLE_DECODE MLC_GDN_PIPE_COLUMNS MLC_DISK_TABLE_TRACE
@@ -13,7 +14,7 @@ if [[ ! -r ${QV_WORK:?source build/env.sh first}/graph/kernels ]]; then
     echo 'Missing graph profile; rebuild the runtime and graph in a fresh workspace.' >&2
     return 2
 fi
-if [[ ! -r $QV_WORK/graph/runtime-abi || $(<"$QV_WORK/graph/runtime-abi") != paired-tp2-boost2 ]]; then
+if [[ ! -r $QV_WORK/graph/runtime-abi || $(<"$QV_WORK/graph/runtime-abi") != paired-tp2-boost3 ]]; then
     echo 'Mismatch: rebuild the runtime, graph and service together in a fresh workspace.' >&2
     return 2
 fi
@@ -31,7 +32,8 @@ case $compiled_kernels in
         export MV_BOOST_PP=67 MV_BOOST_MHC=2 MV_BOOST_ATTN=1 MV_BOOST_IO=1 MV_BOOST_TG=8 MV_GATE_FMA=1
         export MV_WRITE_FAST=2 MV_TWIN_DENSE=1 MLC_GDN_PIPE_STAGES=2 MLC_SEAL_SPLIT_FAST=1 MLC_VOLTA_BULK_PAIR=1
         export MLC_TP2_BULK=3 MLC_VOLTA_SCAN_V2=2
-        export MV_TWIN_PLE=1 MLC_NATIVE_PLE_PARALLEL=1
+        export MV_TWIN_PLE=1 MLC_NATIVE_PLE_PARALLEL=2 MLC_NEXT_DEQUANT=1
+        export MLC_QSA_TOP_V2=256 MV_DIRECT_EMBED=1
         export MV_WRITE_FMA=1 MV_MOE_FMA=1 MV_PAIR_MHC=3
         export MV_SINGLE_2048=14 MV_SINGLE_6176=4 MV_SINGLE_HEAD=14
         export MV_PAIR_2048=16 MV_PAIR_6176=7 MV_PAIR_HEAD=16 ;;

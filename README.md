@@ -21,15 +21,17 @@ MnemeVolta 是面向老一代 GPU 的本地推理引擎。我们希望你用手�
 - **硬件**：2 × Tesla V100-SXM2 16 GB，64 GiB 主存
 - **权重**：[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [Unsloth GGUF `UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M)
 - **并行与 KV**：MnemeVolta 使用双卡张量并行（TP2）和 [Seal4](docs/SEAL4.md)，llama.cpp 使用按层切分和 `Q4_0`
-- **负载**：每路从空缓存读入 8,192 个文本 token，再贪心解码 128 步
+- **负载**：每路从空缓存读入 8,192 个文本 token，再贪心解码 128 步。MnemeVolta 加载 F16 视觉编码器，关闭前缀复用和草稿解码。
 
 同机分次测量，取三轮中位数，单位 **tok/s**。双流为两路合计，提升以 llama.cpp 为基准。
 
 | 引擎 | 预留上下文 | 单流 Prefill | 单流 Decode | 双流 Prefill | 双流 Decode |
 |---|---:|---:|---:|---:|---:|
-| **[MnemeVolta](docs/PERFORMANCE.md#双槽-512k-引擎性能)** | 2 × 512K | **3,097.45** | **148.36** | **3,080.22** | **234.52** |
+| **[MnemeVolta](docs/PERFORMANCE.md#双槽-512k-引擎性能)** | 2 × 512K | **3,212.54** | **152.43** | **3,185.70** | **241.62** |
 | [llama.cpp `c0bdc41`](docs/LLAMA.md) | 2 × 256K | 1,763.25 | 70.33 | 1,756.26 | 112.17 |
-| **吞吐提升** | — | **+75.67%** | **+110.95%** | **+75.39%** | **+109.08%** |
+| **吞吐提升** | — | **+82.19%** | **+116.74%** | **+81.39%** | **+115.41%** |
+
+MnemeVolta 的四列来自同一次[公开基准驱动](docs/PERFORMANCE.md#运行自己的输入)运行。同窗口用独立驱动复测，单流 Prefill 为 3,156.96 tok/s；以上是中位数，不是每轮的速度下限。
 
 [测试方法与 32K 结果](docs/PERFORMANCE.md#双槽-512k-引擎性能) · [带图测试](docs/PERFORMANCE.md#带图如何计时) · [同容量对照](docs/LLAMA.md)
 

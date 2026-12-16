@@ -903,6 +903,16 @@ Tensor ForwardGreedy(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
                            answer, slot, hidden_size, active_vocab, prefill, nullptr);
 }
 
+const tvm::ffi::Function& ScalarEmbedding(const tvm::ffi::Function& original) {
+  static const bool enabled = [] {
+    const char* mode = std::getenv("MV_DIRECT_EMBED");
+    return mode && !std::strcmp(mode, "1");
+  }();
+  if (!enabled) return original;
+  static const auto direct = tvm::ffi::Function::GetGlobalRequired("mlc.qwen4.tp2_exchange.scalar_embed");
+  return direct;
+}
+
 // Submit one scalar and synchronously return one scalar, with no tensor RPC or lookahead.
 int DecodeToken(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
                 tvm::ffi::Function decode, tvm::ffi::Array<tvm::ffi::Any> params,
@@ -914,7 +924,7 @@ int DecodeToken(LongCache cache, ObjectRef rnn, tvm::ffi::Function embed,
   DeviceAPI::Get(device)->SetDevice(device);
   auto stream=static_cast<cudaStream_t>(DeviceAPI::Get(device)->GetCurrentStream(device));
   CheckCUDA(cudaMemcpyAsync(ptr<int32_t>(ids),&token,sizeof(int),cudaMemcpyHostToDevice,stream));
-  ForwardGreedyImpl(cache,rnn,embed,decode,params,ids,position,workspace,answer,slot,hidden,vocab,false,nullptr);
+  ForwardGreedyImpl(cache,rnn,ScalarEmbedding(embed),decode,params,ids,position,workspace,answer,slot,hidden,vocab,false,nullptr);
   int next=-1;
   CheckCUDA(cudaMemcpyAsync(&next,ptr<int32_t>(answer),sizeof(int),cudaMemcpyDeviceToHost,stream));
   CheckCUDA(cudaStreamSynchronize(stream));
@@ -935,7 +945,7 @@ int64_t DecodePairTokens(LongCache cache, ObjectRef rnn, tvm::ffi::Function embe
   const auto stream = static_cast<cudaStream_t>(DeviceAPI::Get(device)->GetCurrentStream(device));
   const int32_t input[2] = {token0, token1};
   CheckCUDA(cudaMemcpyAsync(ptr<int32_t>(ids), input, sizeof(input), cudaMemcpyHostToDevice, stream));
-  ForwardPair(cache, rnn, embed, decode, params, ids, workspace, answer, hidden_size, active_vocab);
+  ForwardPair(cache, rnn, ScalarEmbedding(embed), decode, params, ids, workspace, answer, hidden_size, active_vocab);
   int32_t next[2] = {-1, -1};
   CheckCUDA(cudaMemcpyAsync(next, ptr<int32_t>(answer), sizeof(next), cudaMemcpyDeviceToHost, stream));
   CheckCUDA(cudaStreamSynchronize(stream));

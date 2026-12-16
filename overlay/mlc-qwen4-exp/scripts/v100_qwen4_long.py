@@ -77,6 +77,9 @@ class LongTarget:
         self.optimized = os.environ.get('MLC_NATIVE_Q8_PLANES') == '1'
         bulk = os.environ.get('MLC_TP2_BULK') == '3'
         self.exchange_bytes = 65536 + (8 * 1024**2 + 4096 if bulk else 0)
+        self.direct_embed = os.environ.get('MV_DIRECT_EMBED') == '1'
+        if self.direct_embed:
+            self.exchange_bytes += 65536
         self.bulk_exchange = bulk
         self.host_ple = os.environ.get("MLC_HOST_PLE_DECODE") == "1"
         self.rank_top1 = os.environ.get("MLC_NATIVE_LOCAL_TOP1") == "1"
@@ -159,6 +162,15 @@ class LongTarget:
         """Prepare optional immutable weight layouts before any warmup or capture."""
         if not self._prepared:
             self.plane_bytes = prepare_planes(self)
+            if self.direct_embed:
+                metadata = json.loads(str(self.vm('_metadata')().debug_get_from_remote(0)))
+                names = {p['name']: i for i, p in enumerate(metadata['params'])}
+                parts = [names['model.embed_tokens.' + p] for p in ('packed', 'rows', 'columns', 'vocab_start')]
+                get = self.call('vm.builtin.tuple_getitem')
+                tensors = [get(self.params, i) for i in parts]
+                offsets = self.call('mlc.qwen4.tp2_exchange.prepare_embed')(*tensors, parts[0])
+                if [int(offsets.debug_get_from_remote(r)) for r in (0, 1)] != [0, 124160]:
+                    raise RuntimeError('wrong scalar embedding shards')
             self._prepared = True
         return self.plane_bytes
 

@@ -60,7 +60,9 @@
 #include <time.h>
 
 #include <condition_variable>
+#include <exception>
 #include <future>
+#include <system_error>
 #include <thread>
 #else
 #define MLC_DISK_TABLE_HAS_NOWAIT 0
@@ -346,6 +348,100 @@ class ReadPool {
   int remaining_ = 0;
   uint64_t generation_ = 0;
 };
+
+// One pool per calling thread, not per table. Only a live Run borrows the
+// mapping and scratch via its stack batch. Helpers sleep between prefills.
+template <typename Decode>
+class MappedPlePool {
+ public:
+  MappedPlePool() {
+    try {
+      for (auto& worker : workers_) worker = std::thread([this] { Loop(); });
+    } catch (const std::system_error&) {
+      // Thread limit: the caller and any helpers already started can drain the batch.
+    } catch (...) {
+      Stop();
+      throw;
+    }
+  }
+
+  ~MappedPlePool() { Stop(); }
+
+  void Run(const Decode& decode, int64_t n) {
+    Batch batch{decode, n};
+    std::unique_lock<std::mutex> lock(mutex_);
+    batch_ = &batch;
+    ready_.notify_all();
+    Consume(lock);
+    // No unclaimed chunks remain. Wait only for helpers actually using the batch,
+    // not for late wakeups. Drain even on error before releasing the caller's data.
+    done_.wait(lock, [&] { return active_ == 0; });
+    batch_ = nullptr;
+    if (batch.error) std::rethrow_exception(batch.error);
+  }
+
+ private:
+  struct Batch {
+    const Decode& decode;
+    int64_t n;
+    int64_t next = 0;
+    int64_t failed_at = n;
+    std::exception_ptr error = nullptr;
+  };
+
+  void Consume(std::unique_lock<std::mutex>& lock) {
+    // Claim contiguous 64 KiB output chunks to balance page and scheduling stalls.
+    constexpr int64_t kChunkRows = 256;
+    Batch& batch = *batch_;
+    while (batch.next < batch.n) {
+      const int64_t begin = batch.next;
+      const int64_t end = std::min(begin + kChunkRows, batch.n);
+      batch.next = end;
+      lock.unlock();
+      try {
+        batch.decode(begin, end);
+      } catch (...) {
+        lock.lock();
+        batch.next = batch.n;  // Earlier chunks are already claimed; preserve first-row error.
+        if (begin < batch.failed_at) {
+          batch.failed_at = begin;
+          batch.error = std::current_exception();
+        }
+        return;
+      }
+      lock.lock();
+    }
+  }
+
+  void Loop() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (;;) {
+      ready_.wait(lock, [&] { return stopping_ || (batch_ && batch_->next < batch_->n); });
+      if (stopping_) return;
+      ++active_;
+      Consume(lock);
+      if (--active_ == 0) done_.notify_one();
+    }
+  }
+
+  void Stop() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+    }
+    ready_.notify_all();
+    for (auto& worker : workers_) {
+      if (worker.joinable()) worker.join();
+    }
+  }
+
+  std::thread workers_[3];  // Four lanes including the caller.
+  std::mutex mutex_;
+  std::condition_variable ready_, done_;
+  Batch* batch_ = nullptr;
+  int active_ = 0;
+  bool stopping_ = false;
+};
 #endif  // MLC_DISK_TABLE_HAS_NOWAIT
 
 class DiskTable {
@@ -406,7 +502,10 @@ class DiskTable {
     const char* warm = std::getenv("MLC_NATIVE_PLE_READAHEAD");
     mapped_ple_ = packed_gguf_ && ple_cache::CoResident() && warm && !std::strcmp(warm, "1");
     const char* parallel = std::getenv("MLC_NATIVE_PLE_PARALLEL");
-    parallel_ple_ = mapped_ple_ && parallel && !std::strcmp(parallel, "1");
+    if (mapped_ple_ && parallel) {
+      if (!std::strcmp(parallel, "1")) parallel_ple_ = PleParallel::kAsync;
+      if (!std::strcmp(parallel, "2")) parallel_ple_ = PleParallel::kPool;
+    }
 #endif
 #else
     TVM_FFI_THROW(RuntimeError) << "On-disk tables need POSIX file I/O; not available here.";
@@ -486,7 +585,10 @@ class DiskTable {
           }
         };
         constexpr int64_t kParallelMinRows = 2048;  // 128 tokens; keep decode on the caller.
-        if (parallel_ple_ && n >= kParallelMinRows) {
+        if (parallel_ple_ == PleParallel::kPool && n >= kParallelMinRows) {
+          static thread_local MappedPlePool<decltype(decode_range)> pool;
+          pool.Run(decode_range, n);
+        } else if (parallel_ple_ == PleParallel::kAsync && n >= kParallelMinRows) {
           constexpr int kWorkers = 4;  // Including the caller.
           std::future<void> helpers[kWorkers - 1];
           for (int i = 1; i < kWorkers; ++i) {
@@ -705,7 +807,8 @@ class DiskTable {
   bool packed_gguf_;
   bool fast_ple_ = false;
   bool mapped_ple_ = false;
-  bool parallel_ple_ = false;
+  enum class PleParallel { kSerial, kAsync, kPool };
+  PleParallel parallel_ple_ = PleParallel::kSerial;
   std::once_flag map_once_;
   const unsigned char* mapped_data_ = nullptr;
   std::atomic<int64_t> mapped_rows_{0};

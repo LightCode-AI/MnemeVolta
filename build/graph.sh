@@ -70,7 +70,7 @@ for symbol in (b'mlc.gguf_native.capture.tp2_write', b'mlc.gguf_native.capture.g
         raise SystemExit(f'Unexpected graph dispatch for {symbol!r}')
 PY
 printf '%s\n' "${QV_KERNELS-optimized}" > "$stage/kernels"
-printf '%s\n' 'paired-tp2-boost2' > "$stage/runtime-abi"
+printf '%s\n' 'paired-tp2-boost3' > "$stage/runtime-abi"
 mv -nT -- "$stage" work/graph
 [[ ! -d $stage ]] || { echo '目标目录已存在，未发布' >&2; exit 2; }
 sha256sum work/graph/qwen4-v100-native.so work/graph/kernels work/graph/runtime-abi "${libs[@]}" "${metadata[@]}" > work/graph/BUILD.sha256

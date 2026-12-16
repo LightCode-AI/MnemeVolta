@@ -54,6 +54,11 @@ cudaError_t embedding(const int32_t* ids, const uint8_t* packed, const int32_t* 
                       const int32_t* columns, int m, int n, int k, __half* out,
                       cudaStream_t stream);
 
+// Global token IDs are already resident on both workers in scalar decode.
+// Return the unmodified local row or positive zero for a peer-owned token.
+cudaError_t embedding_shard(const int32_t* ids, const uint8_t* packed, const int32_t* rows,
+                            int batch, int rank, __half* out, cudaStream_t stream);
+
 // Expert-major rows[E*N,2]. One expert id per route. When x_rows=1, broadcast x[1,K];
 // when x_rows=routes, route i consumes x[i,K]. Output has shape [routes,N].
 cudaError_t moe_gemv(const __half* x, const int32_t* expert_ids, const uint8_t* packed,

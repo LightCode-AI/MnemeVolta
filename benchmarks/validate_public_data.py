@@ -58,7 +58,7 @@ def validate_private_content(data: dict) -> None:
 
     allowed = {
         "schema_version", "measurement_scope", "legacy_deployment", "runs", "http_check", "quality_evaluation",
-        "paired_decode", "volta_boost", "volta_boost2",
+        "paired_decode", "volta_boost", "volta_boost2", "volta_boost3",
     }
     exact_keys(data, allowed, "root")
     require(data["schema_version"] == 2, "expected results schema 2")
@@ -243,14 +243,26 @@ def validate_volta_boost(data: dict, section: str) -> None:
         "prefix_reuse": False, "draft_model": False, "full_depth_tested": False,
         "reference": "fixed_greedy_chains",
     }
-    if section == 'volta_boost2':
+    names = ('baseline', 'final', 'long')
+    if section in ('volta_boost2', 'volta_boost3'):
         fixed.update(baseline_revision='ed04114', kv_encoding='seal4', tensor_parallel_workers=2,
                      weight_format='UD-Q4_K_M', decode_sync='each_step')
+    if section == 'volta_boost3':
+        names += ('public_driver',)
+        steps, trials, layers = fixed['decode_steps_per_stream'], 3, 80
+        # Both singleton warmups, one pair, three free-running reference checks,
+        # then one singleton and one paired trajectory per timed trial.
+        fixed.update(headline_run='public_driver', profile='paired-tp2-boost3',
+                     slot_bytes_per_rank=1813176320, q8_plane_bytes_per_rank=581427200,
+                     vision_arena_bytes=32709632, public_full_logit_steps_per_stream=steps,
+                     public_exchange_epochs_per_rank=layers * (3 + (3 + 2 * trials) * steps),
+                     public_paired_epochs_per_rank=layers * (1 + trials * steps),
+                     sample_interval_ms=150, minimum_free_mib=[92, 134])
     exact_keys(run, set(fixed) | {"matched_chains", "matched_predictions", "cases"}, section)
     for key, value in fixed.items():
         require(type(run[key]) is type(value) and run[key] == value, f"{section}: unexpected {key}")
 
-    expected = {(name, schedule) for name in ("baseline", "final", "long") for schedule in ("single", "paired")}
+    expected = {(name, schedule) for name in names for schedule in ("single", "paired")}
     chains = 0
     for case in run["cases"]:
         exact_keys(case, {"run", "input_per_stream", "schedule", "trials", "matched_chains",
@@ -270,7 +282,8 @@ def validate_volta_boost(data: dict, section: str) -> None:
             require(isinstance(elapsed, list) and len(elapsed) == trials and
                     all(0 < finite_number(s, phase) < 1000 for s in elapsed), f"{key}: invalid {phase} times")
             measured = statistics.median(streams * count / s for s in elapsed)
-            require(round(measured, 2) == case[f"median_{phase}_tok_s"], f"{key}: stale {phase} median")
+            require(round(measured, 2) == finite_number(case[f"median_{phase}_tok_s"], phase),
+                    f"{key}: stale {phase} median")
     require(not expected, "missing volta_boost case")
     require(run["matched_chains"] == chains and run["matched_predictions"] == chains * (1 + run["decode_steps_per_stream"]),
             "volta_boost: expected one prefill prediction and 128 decode steps per chain")
@@ -285,7 +298,7 @@ def main() -> int:
         validate_runs(data["runs"])
         validate_http(data)
         validate_paired(data)
-        for section in ('volta_boost', 'volta_boost2'):
+        for section in ('volta_boost', 'volta_boost2', 'volta_boost3'):
             validate_volta_boost(data, section)
         quality = data["quality_evaluation"]
         require(set(quality) == {"new_64_gib_profile_build_evaluated", "note"}, "quality-evaluation fields mismatch")

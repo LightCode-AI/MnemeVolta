@@ -111,7 +111,7 @@ sha256sum -c work/graph/BUILD.sha256
 
 在独立构建目录可改用 `QV_OFFLINE_SM70=1 bash build/graph.sh`，指定 SM70 目标并隐藏编图进程可见的 GPU。此时跳过双卡探测，部署前仍须在目标机确认两张空闲 V100 和足够显存。
 
-**升级必须重建**：模型分片格式不变，运行库、图和服务脚本需要配套更新。优化图在双行解码时并行计算路由和共享专家，批量预填充使用独立的跨卡求和入口。默认优化配置的两个进程共享一个受权限保护的 `/dev/shm` 文件：解码保留 64 KiB，预填充另用 8 MiB 双缓冲和 4 KiB 就绪标记。请在独立目录重新准备 overlay、编译运行库和图。新图目录包含 `qwen4-v100-native.so`、`kernels`、`runtime-abi` 和 `compile.log`。`runtime-abi` 由脚本生成，值为 `paired-tp2-boost2`，请勿手工修改。
+**升级必须重建**：模型分片格式不变，运行库、图和服务脚本需要配套更新。默认优化配置的两个进程共享一个仅所有者可读写的 `/dev/shm` 文件：解码层间求和与输入嵌入各用独立的 64 KiB，预填充另用 8 MiB 双缓冲和 4 KiB 就绪标记。两秩映射后立即移除文件名。请在独立目录重新准备 overlay、编译运行库和图。新图目录包含 `qwen4-v100-native.so`、`kernels`、`runtime-abi` 和 `compile.log`。`runtime-abi` 由脚本生成，值为 `paired-tp2-boost3`，请勿手工修改。
 
 **回退构建**：如需逐槽轮转或 DFlash2 目标函数，在另一份独立工作区把上面的编图命令换成 `QV_KERNELS=baseline bash build/graph.sh`。默认优化图不导出草稿验证及中间层采集函数。两种构建都使用本版运行库、相同的原生 GGUF 打包布局、上下文缓存和 HTTP 接口。部署与基准脚本从 `work/graph/kernels` 读取模式；启动时指定不同的 `QV_KERNELS` 会报错。
 
@@ -152,7 +152,20 @@ flock -n work/inference.lock timeout 90s work/tp2-overlap-test
 flock -n work/inference.lock work/bench-q8
 ```
 
-第一项测试检查 4 种矩阵形状的图重放结果与原始 Q8_0 路径逐位相同。第二项检查双卡通信在两侧进度不同时的结果、超时和计数回绕处理。第三项在轮换权重上对比单行、双行 Q8 内核，逐位检查后报告七轮中位耗时，不会修改部署开关。它们都不加载模型，不能替代[完整输出链测试](PERFORMANCE.md#运行自己的输入)。
+`vision-rope-test` 检查图像位置编码，`q8fast-test` 对照 4 种矩阵形状的 Q8_0 图重放结果，`tp2-overlap-test` 检查双卡进度不同时的结果、超时和计数回绕。`bench-q8` 在轮换权重上对比单行、双行 Q8 内核，逐位检查后报告七轮中位耗时，不会修改部署开关。
+
+以下测试分别检查预填充反量化结果和缓冲区边界、QSA 排序与 CPU 稳定排序的一致性、双卡整块求和与超时后禁止再次发布，以及双行投影与逐行投影的 FP16 位模式。前两项已直接包含被测 CUDA 实现，不要重复链接。这些测试均不加载模型，不能替代[完整输出链测试](PERFORMANCE.md#运行自己的输入)。
+
+```bash
+nvcc -O3 -std=c++17 -arch=sm_70 -I"$src" "$tests/q4_dequant_test.cu" -lcublas -o work/q4-dequant
+nvcc -O3 -std=c++17 -arch=sm_70 -I"$QV_MLC/cpp/sealkv" "$tests/qsa_rank_test.cu" -o work/qsa-rank
+nvcc -O3 -std=c++17 -arch=sm_70 -I"$src" "$tests/tp2_bulk_test.cu" "$src/tp2_exchange.cu" -o work/tp2-bulk
+nvcc -O3 -std=c++17 -arch=sm_70 -I"$src" "$tests/q4_pair_test.cu" \
+  "$src"/{shared,q8_direct_v2,gguf_decode_fast}.cu -o work/q4-pair
+for test in q4-dequant qsa-rank tp2-bulk q4-pair; do
+  flock -n work/inference.lock timeout 90s "work/$test" || exit 1
+done
+```
 
 ## 常见问题与复现边界
 
