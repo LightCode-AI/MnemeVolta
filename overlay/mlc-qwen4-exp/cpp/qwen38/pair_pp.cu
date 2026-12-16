@@ -67,6 +67,16 @@ extern "C" __global__ void pair_swiglu(const float2 *gate, const float2 *up, hal
                                u.y * (g.y / (1.f + expf(-g.y))));
 }
 
+// Interleaved [1024, gate | up] rows from the combined TP2 FFN GEMM.
+extern "C" __global__ void pair_joined_swiglu(const float2* src, half2* dst) {
+    constexpr int width = 8704 / 2;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int offset = i + (i / width) * width;
+    const float2 g = src[offset], u = src[offset + width];
+    dst[i] = __floats2half2_rn(u.x * (g.x / (1.f + expf(-g.x))),
+                               u.y * (g.y / (1.f + expf(-g.y))));
+}
+
 // gdn_scan_long with twice as many independent CTAs. Never let lookahead at
 // the end of one stream read the first key, rate or value of the other stream.
 extern "C" __global__ void pair_scan(const float *__restrict__ x,

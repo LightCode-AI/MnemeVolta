@@ -6,9 +6,11 @@ python tools/test_q38_scan_fast.py --bench [--device 1]
 """
 
 import argparse
+import os
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 try:
     import cupy as cp
@@ -132,6 +134,52 @@ class ScanTests(unittest.TestCase):
                 for pos in (0, 1, 8191):  # ties in the online maximum
                     with self.subTest(shards=shards, reset=pos):
                         pair.check(pos)
+
+    def test_three_row_tile_keeps_each_causal_prefix(self):
+        # Exercise the actual shipped B3 schedule even if the test runner
+        # did not opt in. Check the entire scratch space, not just argmax.
+        with (patch.dict(os.environ, Q38_VERIFY_SCAN='4W-64-4'),
+              cp.cuda.Stream(non_blocking=True) as stream):
+            op, block = q38_scan_fast.verify_kernel(2, 3)
+            self.assertEqual(block, (128,))
+            for shards, rows in ((1, 3), (2, 1), (2, 4)):
+                self.assertEqual(q38_scan_fast.verify_kernel(shards, rows)[1], (192,))
+            rng = np.random.default_rng(3823)
+            capacity = 36864
+            cache = q38_attn.GQA(capacity, 2)
+            for a in (cache.k_cache, cache.v_cache):
+                for chunk in cp.split(a, 9):
+                    chunk.set(rng.standard_normal(chunk.shape, dtype=np.float32).astype(np.float16))
+            q = cp.asarray(rng.standard_normal((3, 12, 256), dtype=np.float32), blocking=True)
+            step = cp.full(4, -1, cp.int32)
+            work = cp.empty(3 * 12 * 128 * (256 + 2), cp.float32)
+            args = (q, cache.k_cache, cache.v_cache, work, work[3*12*128*256:], step, np.int32(capacity))
+            graphs = []
+            for fn, threads in ((q38_scan_fast.kernel(2), (192,)), (op, block)):
+                fn((256, 3), threads, args)
+                stream.synchronize()
+                stream.begin_capture()
+                try:
+                    fn((256, 3), threads, args)
+                finally:
+                    graphs.append(stream.end_capture())
+
+            def check(axes):
+                step.set(np.asarray(axes, dtype=np.int32))
+                for i, graph in enumerate(graphs):
+                    work.view(cp.uint32).fill(0x7fc0beef)
+                    graph.launch(stream)
+                    if not i:
+                        baseline = work.view(cp.uint32).copy()
+                cp.testing.assert_array_equal(work.view(cp.uint32), baseline, err_msg=str(axes))
+
+            for pos in (6, 1014, 1016, 8190, 8191, 8192, 32766, 32768, capacity-3,
+                        capacity-2, -1, 0):
+                check([pos]*4)
+            for axes in ([8192, 5, 6, 5], [32768, -1, -1, -1], [32768] + [2**31-2]*3):
+                check(axes)
+            q.fill(0)
+            check([32768]*4)  # all scores equal, four full 64-key tiles plus a tail
 
 
 def _bench():

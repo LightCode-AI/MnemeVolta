@@ -164,7 +164,9 @@ class PairedTP:
             accepted = verified_three(ids, graph.step(x, t.position), eos)
             count = len(accepted)
             graph.commit(count)
-            self.draft.commit(slot, ids[:count], graph.hidden(0)[:count])
+            hidden = graph.hidden(0)
+            if not (self.draft.repair_enabled and self.draft.try_repair((slot,), [ids], (count,), hidden)):
+                self.draft.commit(slot, ids[:count], hidden[:count])
             t.position += count
             self.solo_hist[slot][count] += 1
         self._failed = False
@@ -193,10 +195,10 @@ class PairedTP:
             counts = tuple(map(len, accepted))
             self.verifier.commit(counts)
             hidden = self.verifier.hidden(0)
+            repaired = self.draft.repair_enabled and self.draft.try_repair(self.slots, ids, counts, hidden)
             for i, count in enumerate(counts):
-                # Rebuild the auxiliary KV from true hidden states, not the
-                # draft's own recurrent guesses. Never consume a rejected row.
-                self.draft.commit(i, ids[i][:count], hidden[3*i:3*i+count])
+                if not repaired:
+                    self.draft.commit(i, ids[i][:count], hidden[3*i:3*i+count])
                 self.targets[i].position += count
                 self.hist[i][count] += 1
         self._failed = False

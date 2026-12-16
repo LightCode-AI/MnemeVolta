@@ -28,7 +28,7 @@ def engine():
     p.solo_hist = [[0] * 4 for _ in range(2)]
     p.verifier = Mock()
     p.verifier.hidden.return_value = list('abcdef')
-    p.draft = Mock(pos=[13, 19])
+    p.draft = Mock(pos=[13, 19], repair_enabled=False)
     p.draft.propose_pair.return_value = [(2, 3), (5, 6)]
     return p
 
@@ -46,6 +46,7 @@ class PairTests(unittest.TestCase):
             p._solo[1].step.assert_called_once_with([1, 2, 3], 19)
             p._solo[1].commit.assert_called_once_with(n)
             p.draft.commit.assert_called_once_with(1, [1, 2, 3][:n], list('xyz')[:n])
+            p.draft.try_repair.assert_not_called()
             p._solo[0].step.assert_not_called()
             p.verifier.step.assert_not_called()
             self.assertEqual([t.position for t in p.targets], [13, 19 + n])
@@ -88,8 +89,50 @@ class PairTests(unittest.TestCase):
         p.verifier.commit.assert_called_once_with((1, 3))
         self.assertEqual([c.args for c in p.draft.commit.call_args_list],
                          [(0, [1], ['a']), (1, [4, 5, 6], ['d', 'e', 'f'])])
+        p.draft.try_repair.assert_not_called()
         self.assertEqual([t.position for t in p.targets], [14, 22])
         self.assertEqual(p.hist, [[0, 1, 0, 0], [0, 0, 0, 1]])
+
+    def test_repair_after_verification_and_prefix_only_fallback(self):
+        for repaired in (True, False):
+            p = engine()
+            p.draft.repair_enabled = True
+            p.draft.try_repair.return_value = repaired
+            p.verifier.step.return_value = [2, 7, 9, 5, 6, 8]
+            self.assertEqual(p.decode_pair([1, 4], [3, 3], {5}), [[2, 7], [5]])
+            p.verifier.commit.assert_called_once_with((2, 1))
+            p.draft.try_repair.assert_called_once_with(
+                (0, 1), [[1, 2, 3], [4, 5, 6]], (2, 1), list('abcdef'))
+            self.assertEqual([t.position for t in p.targets], [15, 20])
+            self.assertEqual([c.args for c in p.draft.commit.call_args_list], [] if repaired else
+                             [(0, [1, 2], ['a', 'b']), (1, [4], ['d'])])
+
+            p = engine()
+            p.draft.repair_enabled = True
+            p.draft.try_repair.return_value = repaired
+            p.draft.propose.return_value = (2, 3)
+            p._solo[1].step.return_value = [2, 3, 4]
+            p._solo[1].hidden.return_value = list('xyz')
+            self.assertEqual(p.decode_one(1, 1, 3, {3}), [2, 3])
+            p._solo[1].commit.assert_called_once_with(2)
+            p.draft.try_repair.assert_called_once_with((1,), [[1, 2, 3]], (2,), list('xyz'))
+            self.assertEqual([t.position for t in p.targets], [13, 21])
+            self.assertEqual([c.args for c in p.draft.commit.call_args_list], [] if repaired else
+                             [(1, [1, 2], ['x', 'y'])])
+
+    def test_no_repair_before_commit_or_retry_after_launch_failure(self):
+        for fail_commit in (True, False):
+            p = engine()
+            p.draft.repair_enabled = True
+            p.verifier.step.return_value = [2, 3, 4, 5, 6, 7]
+            op = p.verifier.commit if fail_commit else p.draft.try_repair
+            op.side_effect = RuntimeError('failed')
+            with self.assertRaisesRegex(RuntimeError, 'failed'):
+                p.decode_pair([1, 4], [3, 3], ())
+            self.assertEqual(p.draft.try_repair.call_count, int(not fail_commit))
+            p.draft.commit.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, 'Discard'):
+                p.decode_pair([1, 4], [3, 3], ())
 
     def test_empty_or_exhausted_budget_never_enters_graph(self):
         p = engine()

@@ -34,10 +34,27 @@ def _kernels():
         'q38_exchange_compact', 'verify_rates', 'verify_best', 'verify_finish')}
 
 
-def _mailbox(rows=4):
+@cp.memoize(for_each_device=True)
+def _triple_kernel():
+    source = Path(__file__).resolve().parents[1] / 'cpp/qwen38/verify_triple.cu'
+    module = cp.RawModule(code=source.read_text(encoding='utf-8'), backend='nvrtc',
+                          options=('--std=c++17',))
+    return module.get_function('verify_triple')
+
+
+def _layout(rows, triple):
+    # The head's 256-thread finish CTA must check every exchange tile.
+    threads, values, words = (64, 6, 2) if triple else (_THREADS, 2, 1)
+    tiles, tail = divmod(rows * HIDDEN, threads * values)
+    if tail or not 1 <= tiles <= _THREADS or (triple and rows not in (3, 6)):
+        raise ValueError('Invalid TP2 verification exchange size')
+    return tiles, threads, 4 * tiles * threads * words
+
+
+def _mailbox(rows=4, triple=False):
     # Two alternating pages, two rank-owned stripes per page. Never reset
     # either the mail or the generation counters on a target reset.
-    mail = _pinned(4 * (rows * HIDDEN // 2), np.uint64)
+    mail = _pinned(_layout(rows, triple)[2], np.uint64)
     mail.fill(0)
     return mail
 
@@ -45,13 +62,11 @@ def _mailbox(rows=4):
 class _Exchange:
     """One compact exchange over all contiguous rows, across both slots."""
 
-    def __init__(self, rank, mail, rows=4):
+    def __init__(self, rank, mail, rows=4, triple=False):
         self._rows = rows
-        packets = rows * HIDDEN // 2
-        self.tiles, tail = divmod(packets, _THREADS)
-        if (rank not in (0, 1) or tail or not 1 <= self.tiles <= _THREADS
-                or mail.dtype != np.uint64 or not mail.flags.c_contiguous
-                or mail.size != 4 * packets):
+        self.tiles, self._threads, size = _layout(rows, triple)
+        if (rank not in (0, 1) or rank != cp.cuda.runtime.getDevice()
+                or mail.dtype != np.uint64 or not mail.flags.c_contiguous or mail.size != size):
             raise ValueError('Invalid TP2 verification mailbox')
         ptr = cp.cuda.runtime.pointerGetAttributes(mail.ctypes.data).devicePointer
         if not ptr or ptr % 8:
@@ -59,15 +74,17 @@ class _Exchange:
         self._mail = mail
         self._address = np.uint64(ptr)
         self._rank = np.int32(rank)
-        self._exchange = _kernels()['q38_exchange_compact']
+        self._exchange = _triple_kernel() if triple else _kernels()['q38_exchange_compact']
         self.state = cp.zeros((self.tiles, 2), cp.uint32)
 
     def residual(self, x, partial, timeout=_TIMEOUT):
-        if any(a.shape != (self._rows, HIDDEN) or a.dtype != cp.float32 or
-               not a.flags.c_contiguous or a.data.ptr % 8 for a in (x, partial)):
-            raise ValueError('Expected aligned contiguous FP32 verification residuals')
-        self._exchange((self.tiles,), (_THREADS,), (self._address, self._rank, partial, x,
-                                                    self.state, np.uint64(timeout)))
+        if cp.cuda.runtime.getDevice() != self._rank or any(
+                not isinstance(a, cp.ndarray) or a.device.id != self._rank or
+                a.shape != (self._rows, HIDDEN) or a.dtype != cp.float32 or
+                not a.flags.c_contiguous or a.data.ptr % 8 for a in (x, partial)):
+            raise ValueError('Expected local aligned contiguous FP32 verification residuals')
+        self._exchange((self.tiles,), (self._threads,), (self._address, self._rank, partial, x,
+                                                         self.state, np.uint64(timeout)))
 
 
 def _project(x, packed, qtype):
@@ -119,7 +136,7 @@ def _ffn(x, w):
 
 
 class _Rank:
-    def __init__(self, targets, rank, mail, inputs, rows):
+    def __init__(self, targets, rank, mail, inputs, rows, triple):
         target = targets[0]
         slots = len(targets)
         m = slots * rows
@@ -140,7 +157,7 @@ class _Rank:
         # capture stream and keep this pool private for the entire graph life.
         self._pool = cp.cuda.MemoryPool()
         with self.stream:
-            self._link = _Exchange(rank, mail, m)
+            self._link = _Exchange(rank, mail, m, triple)
             self._ops = _kernels()
             self._io = cp.empty(inputs.shape, cp.float32)
             self._pos = self._io[:4 * slots].view(cp.int32).reshape(slots, 4)
@@ -242,6 +259,7 @@ class VerifyGraph:
     One slot takes 4 rows (or rows=3), integer position and count. Two slots
     take 3 rows each (or rows=1), slot-major embeddings and predictions, and
     separate (first, second) positions and counts. Keep both targets alive.
+    Set Q38_VERIFY_TRIPLE=1 before capture for three-half packets on B3/B6.
 
     Never reset or otherwise mutate the target between these calls. A failed
     replay/commit poisons this graph: discard it and reset the target instead.
@@ -270,8 +288,10 @@ class VerifyGraph:
                              for t in targets)
         self._failed = False
         self._pending = None
+        # Freeze the wire format once for the allocation and both captures.
+        self.triple = self._batch in (3, 6) and os.environ.get('Q38_VERIFY_TRIPLE') == '1'
         with target.devices[0]:
-            mail = _mailbox(self._batch)
+            mail = _mailbox(self._batch, self.triple)
             self._inputs = _pinned(4 * slots + self._batch * HIDDEN, np.float32)
             self._inputs.fill(0)
             self._pos = self._inputs[:4 * slots].view(np.int32).reshape(slots, 4)
@@ -280,7 +300,7 @@ class VerifyGraph:
         for r, device in enumerate(target.devices):
             with device:
                 cp.cuda.get_current_stream().synchronize()
-                self._ranks.append(_Rank(targets, r, mail, self._inputs, rows))
+                self._ranks.append(_Rank(targets, r, mail, self._inputs, rows, self.triple))
 
     def _per_slot(self, values):
         if len(self._targets) == 1:

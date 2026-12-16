@@ -8,14 +8,55 @@ from q38_exchange import _kernels
 from q38_model import HIDDEN
 
 
+class _StripeRing:
+    """One incoming two-page ring. All event waits snapshot prior records."""
+
+    ROWS = 128
+    BYTES = ROWS * HIDDEN * 2
+
+    def __init__(self, source):
+        self.source = source
+        self.consumed = [cp.cuda.Event(disable_timing=True) for _ in range(2)]
+        with source:
+            self.pages = cp.cuda.alloc_pinned_memory(2 * self.BYTES)
+            self.written = [cp.cuda.Event(disable_timing=True) for _ in range(2)]
+
+    def transfer(self, dst, src, start, i):
+        # Both packed events have been submitted. The local pack also
+        # follows the previous residual's last read of RX. Never recycle
+        # host page j before the matching read on the other device retires.
+        rt = cp.cuda.runtime
+        dst.read.wait_event(dst.packed[i])
+        for stripe in range(4):
+            j = stripe & 1
+            page = self.pages.ptr + j * self.BYTES
+            offset = start * HIDDEN * 2 + stripe * self.BYTES
+            with self.source:
+                if not stripe:
+                    src.write.wait_event(src.packed[i])
+                src.write.wait_event(self.consumed[j])
+                rt.memcpyAsync(page, src.tx.data.ptr + offset, self.BYTES,
+                               rt.memcpyDeviceToHost, src.write.ptr)
+                self.written[j].record(src.write)
+                if stripe == 3:
+                    src.ready[i].record(src.write)
+            dst.read.wait_event(self.written[j])
+            rt.memcpyAsync(dst.rx.data.ptr + offset, page, self.BYTES,
+                           rt.memcpyHostToDevice, dst.read.ptr)
+            self.consumed[j].record(dst.read)
+        dst.received[i].record(dst.read)
+
+
 class Buffers:
     """Created and used on one device. One disjoint mailbox per tile."""
 
     def __init__(self, capacity, tile, *, queues=None):
         self.pack, self.add = _kernels()
+        self.tile = tile
         self.tx = cp.empty((capacity, HIDDEN), cp.float16)
         self.rx = cp.empty_like(self.tx)
         self.host = cp.cuda.alloc_pinned_memory(self.tx.nbytes)
+        self._ring = None
         if queues is None:
             self.write = cp.cuda.Stream(non_blocking=True)
             self.read = cp.cuda.Stream(non_blocking=True)
@@ -29,13 +70,29 @@ class Buffers:
         self.packed, self.ready, self.received = ([cp.cuda.Event(disable_timing=True)
                                                   for _ in range(count)] for _ in range(3))
 
-    def send(self, peer, partial, start, i):
+    def pack_tile(self, partial, start, i):
         # _project's output is a compute-stream temporary. Cast into a stable
         # buffer there before handing ownership to a non-blocking DMA stream.
         a = self.tx[start:start + len(partial)]
         pairs = partial.size // 2
         self.pack(((pairs + 255) // 256,), (256,), (partial, a, np.uint64(0), np.int32(0), np.int32(pairs)))
         self.packed[i].record(cp.cuda.get_current_stream())
+        return a
+
+    def receive_striped(self, peer, start, i):
+        """Paired full tiles only. Both ranks must use pack_tile, not send."""
+        if (self.tile != 512 or peer.tile != 512 or start != i * 512 or i < 0
+                or start + 512 > min(len(self.rx), len(peer.tx))
+                or self.rx.device.id != cp.cuda.runtime.getDevice() or peer.tx.device.id == self.rx.device.id):
+            raise ValueError('Expected a full 512-row tile on the receiving rank')
+        if self._ring is None:
+            self._ring = _StripeRing(peer.tx.device)
+        if self._ring.source.id != peer.tx.device.id:
+            raise ValueError('Stripe ring bound to another peer')
+        self._ring.transfer(self, peer, start, i)
+
+    def send(self, peer, partial, start, i):
+        a = self.pack_tile(partial, start, i)
         self.write.wait_event(self.packed[i])
         self.write.wait_event(peer.received[i])  # previous transfer consumed by the other GPU
         rt = cp.cuda.runtime

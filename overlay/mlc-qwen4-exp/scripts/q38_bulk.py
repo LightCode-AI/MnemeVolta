@@ -7,6 +7,7 @@ to FP16 for GEMM. Both GEMMs accumulate to FP32, as do softmax and the gate.
 """
 
 import operator
+import os
 from pathlib import Path
 
 import cupy as cp
@@ -15,6 +16,7 @@ import numpy as np
 import q38_attn
 
 
+FULL_SOFTMAX = os.environ.get('Q38_FULL_SOFTMAX') == '1'
 _ROWS = 6144  # query heads, i.e. 256 tokens on one GPU or 512 with TP2
 _KEYS = 4096
 _SCALE = np.array(1 / 16, np.float32)
@@ -27,7 +29,8 @@ def _kernels():
     source = Path(__file__).resolve().parents[1] / 'cpp/qwen38/bulk.cu'
     names = {threads * vectors * 4: f'bulk_softmax<{threads},{vectors}>'
              for threads, vectors in ((128, 1), (128, 2), (128, 4), (256, 4))}
-    names.update(pack='bulk_pack', merge='bulk_merge')
+    names.update(pack='bulk_pack', merge='bulk_merge',
+                 full_first='bulk_softmax_full<true>', full_next='bulk_softmax_full<false>')
     module = cp.RawModule(code=source.read_text(encoding='utf-8'), backend='nvrtc',
                           options=('--std=c++17',), name_expressions=tuple(names.values()))
     return {key: module.get_function(name) for key, name in names.items()}
@@ -94,10 +97,17 @@ def attention(q, k, v, pos, qg):
                 k.data.ptr + offset, f16, kv * 256, 256,
                 packed.data.ptr, f16, 256, group * 256, _ZERO.ctypes.data,
                 scores.data.ptr, f32, pitch, group * pitch, kv, compute, algo)
-            size = 1 << (max(512, width) - 1).bit_length()
-            kernels[size](grid, (256 if size == 4096 else 128,),
-                          (scores, weights, stats, np.int32(pitch), np.int32(width),
-                           np.int32(pos + begin - first), np.int32(first == 0)))
+            # Even a full-width tile can contain future keys. The earliest
+            # query in this group must see the last key, inclusive.
+            relative = pos + begin - first
+            if FULL_SOFTMAX and kv == 2 and width == _KEYS and relative + 1 >= width:
+                softmax = kernels['full_first' if first == 0 else 'full_next']
+                softmax((count * heads,), (256,), (scores, weights, stats))
+            else:
+                size = 1 << (max(512, width) - 1).bit_length()
+                kernels[size](grid, (256 if size == 4096 else 128,),
+                              (scores, weights, stats, np.int32(pitch), np.int32(width),
+                               np.int32(relative), np.int32(first == 0)))
             # Partial^T = V^T P^T. Never round the weighted sum or the running
             # accumulator to half. The last merge also normalizes and gates.
             blas.gemmStridedBatchedEx(

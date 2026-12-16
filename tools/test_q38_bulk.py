@@ -4,6 +4,7 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import Mock, patch
 
 try:
     import numpy as np
@@ -74,6 +75,56 @@ class BulkTests(unittest.TestCase):
                 np.testing.assert_allclose(got, expected, atol=1e-3, rtol=2e-3)
                 self.assertLess(np.linalg.norm(got - expected) / np.linalg.norm(expected), 8e-4)
 
+    def test_full_softmax_stats_and_weights(self):
+        rng = np.random.default_rng(15)
+        rows = 12 * 7
+        logits = rng.standard_normal((rows, 4096), dtype=np.float32)
+        logits[:16] *= 64
+        logits[16:32] = 0
+        scores = cp.asarray(logits)
+        prior = cp.zeros((rows, 4), cp.float32)
+        prior[:, 0] = cp.asarray(rng.uniform(-8, 8, rows).astype(np.float32))
+        prior[:, 1] = cp.asarray(rng.uniform(1, 128, rows).astype(np.float32))
+        kernels = q38_bulk._kernels()
+        for first, name in ((True, 'full_first'), (False, 'full_next')):
+            with self.subTest(first=first):
+                stats, ref = prior.copy(), prior.copy()
+                weights = cp.full(scores.shape, cp.nan, cp.float16)
+                expected = cp.empty_like(weights)
+                kernels[4096]((6, 7, 2), (256,), (scores, expected, ref, np.int32(4096),
+                                                  np.int32(4096), np.int32(4095), np.int32(first)))
+                kernels[name]((rows,), (256,), (scores, weights, stats))
+                cp.testing.assert_array_equal(stats.view(cp.uint32), ref.view(cp.uint32))
+                cp.testing.assert_array_equal(weights.view(cp.uint16), expected.view(cp.uint16))
+
+    def test_full_softmax_dispatch_and_output_bits(self):
+        rng = np.random.default_rng(17)
+        # (kv heads, pos, queries, full first tiles, full continuation tiles).
+        # At pos=7679 only the second group (begin=512) sees key 8191 from
+        # its first row. At pos=8190 even a nonfinal full tile needs masking.
+        cases = ((2, 3968, 128, 0, 0), (2, 4095, 128, 1, 0), (4, 4096, 128, 0, 0),
+                 (2, 7679, 529, 2, 1), (2, 8190, 128, 1, 0), (2, 8192, 128, 1, 1),
+                 (2, 16256, 128, 1, 2))
+        for kv, pos, m, nfirst, nnext in cases:
+            with self.subTest(kv=kv, pos=pos, m=m), cp.cuda.Stream(non_blocking=True):
+                q = cp.asarray(rng.standard_normal((m, 6*kv*256), dtype=np.float32))
+                gate = cp.asarray(rng.standard_normal((m, 6*kv*512), dtype=np.float32))
+                shape = (pos + m, kv, 256)
+                k, v = (cp.asarray(rng.standard_normal(shape, dtype=np.float32).astype(np.float16))
+                        for _ in range(2))
+                kernels = q38_bulk._kernels()
+                first = Mock(wraps=kernels['full_first'])
+                onward = Mock(wraps=kernels['full_next'])
+                with patch.dict(kernels, full_first=first, full_next=onward):
+                    with patch.object(q38_bulk, 'FULL_SOFTMAX', False):
+                        expected = q38_bulk.attention(q, k, v, pos, gate)
+                    first.assert_not_called()
+                    onward.assert_not_called()
+                    with patch.object(q38_bulk, 'FULL_SOFTMAX', True):
+                        got = q38_bulk.attention(q, k, v, pos, gate)
+                self.assertEqual((first.call_count, onward.call_count), (nfirst, nnext))
+                cp.testing.assert_array_equal(got.view(cp.uint32), expected.view(cp.uint32))
+
     def test_running_max_and_fully_masked_last_tile(self):
         # Some rows cannot see any key in tile three. Others see one or two
         # new record logits. Even the first record would overflow naive expf.
@@ -90,7 +141,8 @@ class BulkTests(unittest.TestCase):
         for i, score, value in zip(loc, logits, values):
             k[int(i), :, 0] = score
             v[int(i)] = value
-        got = q38_bulk.attention(q, k, v, pos, qg).get()
+        with patch.object(q38_bulk, 'FULL_SOFTMAX', True):
+            got = q38_bulk.attention(q, k, v, pos, qg).get()
         # Non-record keys have zero values and negligible mass (<1e-34).
         p = np.exp(logits - logits.max()) * (loc <= pos + np.arange(m)[:, None])
         expected = .5 * (p @ values) / p.sum(axis=1)

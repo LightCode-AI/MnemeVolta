@@ -109,6 +109,83 @@ class PairPrefillTests(unittest.TestCase):
                 self.assertEqual([len(c.args[0]) for c in linear.call_args_list], [512, 512])
             cp.testing.assert_array_equal(actual.view(cp.uint32), expected.view(cp.uint32))
 
+    def test_gate_up_matches_both_fp32_projections_and_rounding(self):
+        # Only the 1024x17408 joint layout is a candidate. Check both halves
+        # before activation, including reusing weights on new activations.
+        for rank in (0, 1):
+            with (self.subTest(rank=rank), cp.cuda.Device(rank), cp.cuda.Stream(non_blocking=True),
+                  patch.object(pair.pp, 'ALGO', -1), patch.object(pair.pp, 'OVERLAP', False),
+                  patch.object(pair.pp, '_SCRATCH_BYTES', 96 << 20)):
+                rng = np.random.default_rng(681 + rank)
+                weights = [(cp.asarray(_packed(rng, 8704, 5120), blocking=True), 8) for _ in range(2)]
+                x = cp.asarray(rng.standard_normal((1024, 5120), dtype=np.float32).astype(np.float16),
+                               blocking=True)
+                project = pair._Project()
+                self.assertIsNone(project.gate_up(x[:512], *weights))
+                with patch.object(pair.pp, '_SCRATCH_BYTES', 8 << 20):
+                    self.assertIsNone(project.gate_up(x, *weights))
+                for data in (x, -x):
+                    result = project.gate_up(data, *weights)
+                    self.assertIsNotNone(result)
+                    reference = pair._Project()
+                    gate, up = [reference(data, w) for w in weights]
+                    for actual, expected in ((result[:, :8704], gate), (result[:, 8704:], up)):
+                        cp.testing.assert_array_equal(actual.view(cp.uint32), expected.view(cp.uint32))
+                    fused, separate = (cp.empty(gate.shape, cp.float16) for _ in range(2))
+                    grid = (gate.size // 512,)
+                    pair._kernels()[5](grid, (256,), (result, fused))
+                    pair._kernels()[1](grid, (256,), (gate, up, separate))
+                    cp.testing.assert_array_equal(fused.view(cp.uint16), separate.view(cp.uint16))
+                del project, reference, weights, x, result, gate, up, fused, separate
+
+    def test_striped_pages_reuse_and_handoff(self):
+        from q38_pipe import Buffers
+        devs = [cp.cuda.Device(i) for i in (0, 1)]
+        boxes, xs, streams = [], [], []
+        for dev in devs:
+            with dev, cp.cuda.Stream(non_blocking=True) as stream:
+                first = Buffers(1024, 512)
+                boxes.append([first, Buffers(1024, 512, queues=first)])
+                streams.append(stream)
+                xs.append(cp.zeros((2, 1024, 5120), cp.float32))
+        # Switch between ring and normal transfer on each slot. No barrier
+        # on the host until all iterations have reused each of the pages.
+        expected = np.zeros((2, 1024, 1), np.float32)
+        for rep in range(7):
+            for i in (0, 1):
+                start = 512 * i
+                for slot in (0, 1):
+                    ring = (rep + slot) % 3 != 0
+                    for rank, dev in enumerate(devs):
+                        with dev, streams[rank]:
+                            local = boxes[rank][slot]
+                            val = 1000*slot + 100*rep + 10*rank + 5*i
+                            partial = cp.empty((512, 5120), cp.float32)
+                            for stripe in range(4):
+                                partial[stripe*128:(stripe+1)*128].fill(val + stripe)
+                                expected[slot, start+stripe*128:start+(stripe+1)*128] += val + stripe
+                            if ring:
+                                local.pack_tile(partial, start, i)
+                            else:
+                                local.send(boxes[1-rank][slot], partial, start, i)
+                    for rank, dev in enumerate(devs):
+                        with dev, streams[rank]:
+                            local, peer = boxes[rank][slot], boxes[1-rank][slot]
+                            if ring:
+                                local.receive_striped(peer, start, i)
+                            else:
+                                local.receive(peer, start, 512, i)
+                    for rank, dev in enumerate(devs):
+                        with dev, streams[rank]:
+                            boxes[rank][slot].finish(xs[rank][slot, start:start+512], start, i, rank)
+        for rank, dev in enumerate(devs):
+            with dev, streams[rank]:
+                left, right = boxes[rank]
+                self.assertNotEqual(left._ring.pages.ptr, right._ring.pages.ptr)
+                np.testing.assert_array_equal(xs[rank].get(), np.broadcast_to(expected, xs[rank].shape))
+                with self.assertRaises(ValueError):
+                    left.receive_striped(boxes[1-rank][0], 512, 0)
+
     def test_independent_states_and_hidden_chunks(self):
         from q38_pair import _new_slot
         rng = np.random.default_rng(3812)
@@ -137,7 +214,8 @@ class PairPrefillTests(unittest.TestCase):
                                         (513, 513, 512, True), (2048, 2048, 1024, True),
                                         (512, 512, 512, False), (1, 1, 512, False)):
                 with (self.subTest(m0=m0, m1=m1, rows=rows, early=early),
-                      patch.object(pair, '_ROWS', rows), patch.object(pair, '_EARLY_SEND', early)):
+                      patch.object(pair, '_ROWS', rows), patch.object(pair, '_EARLY_SEND', early),
+                      patch.object(pair, '_STRIPED', early)):
                     ids = (rng.integers(0, 31, m0).tolist(), rng.integers(31, 62, m1).tolist())
                     want = tuple(t.greedy(0, x, 'prefill') for t, x in zip(refs, ids))
                     got = pair.prefill_pair(*slots, *ids)

@@ -73,17 +73,15 @@ _SCALAR6 = {
 _USE_SIX = os.environ.get('Q38_VERIFY_SIX') == '1'
 _IQ6 = {(5120, 8704): 8, (8704, 5120): 4, (3072, 5120): 2,
         (5120, 5120): 8, (5120, 3072): 8}
-# (Q, N, K) -> (blocks per iteration, static K/256 or 0, pack X, PRMT, warps).
+# (Q, N, K) -> (blocks per iteration, static K/256 or 0, PRMT, warps).
+# Q4_K at K=5120 stays on the original wide path. Staging the input
+# there lost time on both ranks in the integrated graph differential.
 _QK6 = {
-    (12, 3072, 5120): (1, 20, True, False, 4),
-    (12, 5120, 5120): (2, 20, True, False, 4),
-    (12, 6144, 5120): (1, 20, True, False, 4),
-    (12, 8704, 5120): (1, 20, True, False, 4),
-    (12, 5120, 8704): (1, 0, False, False, 1),
-    (12, 5120, 3072): (2, 0, False, False, 2),
-    (13, 3072, 5120): (1, 20, False, False, 4),
-    (13, 5120, 5120): (2, 20, False, True, 4),
-    (13, 8704, 5120): (2, 20, False, True, 1),
+    (12, 5120, 8704): (1, 0, False, 1),
+    (12, 5120, 3072): (2, 0, False, 2),
+    (13, 3072, 5120): (1, 20, False, 4),
+    (13, 5120, 5120): (2, 20, True, 4),
+    (13, 8704, 5120): (2, 20, True, 1),
 }
 
 
@@ -92,12 +90,11 @@ def _six_kernels():
     cpp = Path(__file__).resolve().parents[1] / 'cpp/qwen38'
     code = '\n'.join((cpp / name).read_text(encoding='utf-8') for name in
                      ('vector.cu', 'quant.cu', 'verify_dot.cu', 'verify_six.cu'))
-    names = {'pack': 'verify_pack_six'}
+    names = {}
     for _, k in _IQ6:
         names[23, k] = f'verify_iq_six<{k//256}>'
-    for (q, _, _), (u, nb, staged, permute, _) in _QK6.items():
-        names[q, u, nb, staged, permute] = (
-            f'verify_qk_six<{q},{u},{nb},{str(staged).lower()},{str(permute).lower()}>')
+    for (q, _, _), (u, nb, permute, _) in _QK6.items():
+        names[q, u, nb, permute] = f'verify_qk_six<{q},{u},{nb},{str(permute).lower()}>'
     mod = cp.RawModule(code=code, backend='nvrtc', options=('--std=c++17',),
                        name_expressions=tuple(names.values()))
     return {key: mod.get_function(symbol) for key, symbol in names.items()}
@@ -113,19 +110,12 @@ def _launch_six(x, packed, qtype, out, n, k, blocks):
     plan = _QK6.get((qtype, n, k))
     if plan is None:
         return False
-    unroll, nb, staged, permute, warps = plan
-    if n % 2 or blocks % unroll or (nb and blocks != nb) or (staged and blocks != 20):
+    unroll, nb, permute, warps = plan
+    if n % 2 or blocks % unroll or (nb and blocks != nb):
         return False
-    ops = _six_kernels()
-    aux = np.uint64(0)
-    if staged:
-        # 150 KiB, allocated in the owning graph's private pool. No live
-        # references to these scratch entries survive the consuming kernel.
-        aux = cp.empty((blocks * 96 * 5, 4), cp.float32)
-        ops['pack']((blocks, 3), (32,), (x, aux))
     tile = 2 * warps
-    ops[qtype, unroll, nb, staged, permute](((n + tile - 1) // tile,), (32, warps),
-                                            (x, packed, out, np.int32(n), np.int32(blocks), aux))
+    op = _six_kernels()[qtype, unroll, nb, permute]
+    op(((n + tile - 1) // tile,), (32, warps), (x, packed, out, np.int32(n), np.int32(blocks)))
     return True
 
 

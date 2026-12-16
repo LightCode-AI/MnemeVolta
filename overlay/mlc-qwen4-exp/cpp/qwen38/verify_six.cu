@@ -65,27 +65,6 @@ __global__ void verify_iq_six(const float4* __restrict__ x, const Byte* __restri
     }
 }
 
-// Q4_K, K=5120. Each warp packs a token pair at a single K block.
-// Per block: 3*32 float4 sums followed (after ALL sums) by 12*32 float4s.
-extern "C" __global__ void verify_pack_six(const float4* __restrict__ x,
-                                            float4* __restrict__ dst) {
-    constexpr int blocks = 20;
-    const int b = blockIdx.x, pair = blockIdx.y, lane = threadIdx.x;
-    const int col = (lane / 8) * 16 + lane % 8;
-    float sums[4];
-    #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int t = 2 * pair + j;
-        #pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const F32 a{x[(t * blocks + b) * 64 + col + 8*p]};
-            sums[2*j+p] = a.sum();
-            dst[blocks * 96 + (b * 12 + p * 6 + t) * 32 + lane] = a.v;
-        }
-    }
-    dst[(b * 3 + pair) * 32 + lane] = make_float4(sums[0], sums[1], sums[2], sums[3]);
-}
-
 // All four unsigned bytes are <=31. Their FP32 conversions are exact;
 // in the PRMT version the high bytes encode 2^23, with a unit ULP.
 template<bool Permute>
@@ -100,12 +79,10 @@ __device__ __forceinline__ float4 six_codes(unsigned v) {
 
 // Two channels per warp. K runs in its original order, including both
 // asymmetric corrections. U=2 shares a header instruction over 2x2 blocks.
-template<int Q, int U, int Fixed, bool Staged, bool Permute>
+template<int Q, int U, int Fixed, bool Permute>
 __global__ void verify_qk_six(const float4* __restrict__ x, const Byte* __restrict__ packed,
-                              float* __restrict__ out, int n, int blocks,
-                              const float4* __restrict__ aux) {
+                              float* __restrict__ out, int n, int blocks) {
     static_assert((Q == 12 || Q == 13) && (U == 1 || U == 2));
-    static_assert(!Staged || (Fixed == 20 && Q == 12));
     constexpr int bytes = Q == 12 ? 144 : 176;
     const int nb = Fixed ? Fixed : blocks;
     const int row = (blockIdx.x * blockDim.y + threadIdx.y) * 2;
@@ -147,16 +124,8 @@ __global__ void verify_qk_six(const float4* __restrict__ x, const Byte* __restri
             for (int plane = 0; plane < 2; ++plane) {
                 #pragma unroll
                 for (int t = 0; t < 6; ++t) {
-                    F32 a;
-                    float sx;
-                    if constexpr (Staged) {
-                        a.v = aux[nb*96 + ((b+u)*12 + plane*6 + t)*32 + lane];
-                        const float4 z = aux[((b+u)*3 + t/2)*32 + lane];
-                        sx = t & 1 ? (plane ? z.w : z.z) : (plane ? z.y : z.x);
-                    } else {
-                        a.v = x[(t*nb + b+u)*64 + (g + plane)*8 + (lane & 7)];
-                        sx = a.sum();
-                    }
+                    const F32 a{x[(t*nb + b+u)*64 + (g + plane)*8 + (lane & 7)]};
+                    const float sx = a.sum();
                     #pragma unroll
                     for (int c = 0; c < 2; ++c) {
                         const auto& v = weights[c];

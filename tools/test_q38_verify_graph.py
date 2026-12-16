@@ -3,6 +3,7 @@
 
 from contextlib import contextmanager
 from copy import copy
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -94,7 +95,9 @@ class VerifyGraphTests(unittest.TestCase):
         with self._targets() as (rng, ref, candidate):
             for obj in (ref, candidate):
                 obj.greedy(0, [2, 3, 4], 'prefill')
-            graph = VerifyGraph(candidate)
+            with patch.dict(os.environ, Q38_VERIFY_TRIPLE='1'):
+                graph = VerifyGraph(candidate)
+            self.assertFalse(graph.triple)  # B4 stays compact
             self._check_state(candidate, ref)
             for count in (1, 2, 4, 3, 0, 4, 1):
                 if count == 0:
@@ -118,7 +121,70 @@ class VerifyGraphTests(unittest.TestCase):
                 self.assertEqual(candidate.greedy(0, [0], 'decode'), ref.greedy(0, [0], 'decode'))
                 self._check_state(candidate, ref)
 
+    def test_triple_incomplete_mail_and_wrap_are_sticky(self):
+        from q38_verify_graph import _Exchange, _mailbox
+
+        for previous in (0, 65535, 0xffffffff):
+            with self.subTest(previous=previous), cp.cuda.Device(0):
+                mail = _mailbox(3, triple=True)
+                link = _Exchange(0, mail, 3, triple=True)
+                link.state[:, 0].fill(np.uint32(previous))
+                if previous == 0:
+                    # Exactly one of each lane's two words is ready. Neither
+                    # plane may certify the other, even in the same thread.
+                    peer = mail.reshape(2, 2, 2, -1)[1, 1]
+                    peer[0, ::2] = peer[1, 1::2] = np.uint64(1 << 48)
+                # At 65536, zero-filled peer mail must *not* match. Full
+                # counter overflow must not publish or consume anything.
+                x = cp.ones((3, 5120), cp.float32)
+                local = x.copy()
+                link.residual(x, local, timeout=1024)
+                self.assertTrue(np.isnan(x.get()).all())
+                epoch = (previous + 1) & 0xffffffff
+                state = link.state.get()
+                self.assertTrue((state == (epoch, epoch or 1)).all())
+                if not epoch:
+                    self.assertFalse(mail.any())
+                sent = mail.copy()
+                x.fill(1)
+                link.residual(x, local, timeout=1024)
+                self.assertTrue(np.isnan(x.get()).all())
+                np.testing.assert_array_equal(link.state.get(), state)
+                np.testing.assert_array_equal(mail, sent)
+
+    def _prepare_exchange(self, graph, tiles, triple):
+        self.assertIs(graph.triple, triple)
+        mail = graph._ranks[0]._link._mail
+        self.assertFalse(mail.any())  # unpaired warmup is a no-op
+        for rank in graph._ranks:
+            link = rank._link
+            self.assertIs(link._mail, mail)
+            self.assertEqual(link.tiles, tiles)
+            with rank.device, rank.stream:
+                self.assertFalse(link.state.get().any())
+                if triple:
+                    link.state[:, 0].fill(np.uint32(65534))
+                    rank.stream.synchronize()
+        if triple:
+            # Simulate two completed pages. The very first captured step
+            # now crosses the low-tag rollover without a 65k-epoch loop.
+            even, odd = mail.reshape(2, -1)
+            even.fill(np.uint64(65534 << 48))
+            odd.fill(np.uint64(65533 << 48))
+
+    def _check_epoch(self, graph, steps):
+        for rank in graph._ranks:
+            with rank.device, rank.stream:
+                epoch = (65534 if graph.triple else 0) + steps * 2 * len(rank._layers)
+                self.assertTrue((rank._link.state.get() == (epoch, 0)).all())
+
     def test_two_slots_independent_cursors_hidden_and_rollback(self):
+        for triple in (False, True):
+            with (self.subTest(triple=triple),
+                  patch.dict(os.environ, Q38_VERIFY_TRIPLE='1' if triple else '0')):
+                self._two_slots(triple)
+
+    def _two_slots(self, triple):
         from q38_verify_graph import VerifyGraph
 
         with self._targets() as (rng, ref, candidate):
@@ -130,12 +196,12 @@ class VerifyGraphTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 VerifyGraph(candidate, copy(candidate))  # aliases live caches
             graph = VerifyGraph(*live)
+            self._prepare_exchange(graph, 80 if triple else 60, triple)
             views = [graph.hidden(r) for r in (0, 1)]
             for r, view in enumerate(views):
                 self.assertEqual((view.shape, view.device.id), ((6, 5120), r))
-                self.assertEqual(graph._ranks[r]._link.tiles, 60)
 
-            for counts in ((1, 3), (3, 2), (2, 1), (3, 3)):
+            for step, counts in enumerate(((1, 3), (3, 2), (2, 1), (3, 3)), 1):
                 if counts == (2, 1):
                     live[0].reset(0)  # reset just one slot, reuse the captured graph
                     refs[0].reset(0)
@@ -146,6 +212,7 @@ class VerifyGraphTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     graph.step(x, (pos[0], pos[1] + 1))
                 pred = graph.step(x, pos)
+                self._check_epoch(graph, step)
                 self.assertEqual(len(pred), 6)
                 with self.assertRaises(RuntimeError):
                     graph.step(x, pos)
@@ -174,6 +241,7 @@ class VerifyGraphTests(unittest.TestCase):
             # Both smaller graph shapes must be able to take over live caches
             # without changing the other slot or inheriting a stale cursor.
             pair = VerifyGraph(*live, rows=1)
+            self.assertFalse(pair.triple)  # B2 stays compact
             with candidate.devices[0]:
                 x, _ = candidate._embed([17, 19])
             pred = pair.step(x, tuple(t.position for t in live))
@@ -184,9 +252,11 @@ class VerifyGraphTests(unittest.TestCase):
                 self._check_state(a, b)
 
             single = VerifyGraph(candidate, rows=3)
+            self._prepare_exchange(single, 40 if triple else 30, triple)
             with candidate.devices[0]:
                 x, _ = candidate._embed([47, 48, 49])
             pred = single.step(x, candidate.position)
+            self._check_epoch(single, 1)
             single.commit(2)
             candidate.position += 2
             self.assertEqual(pred[:2], [ref.greedy(0, [i], 'decode') for i in (47, 48)])

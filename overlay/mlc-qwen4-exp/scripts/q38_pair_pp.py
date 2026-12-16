@@ -3,7 +3,8 @@
 
 Each rank runs on its ordinary ordered compute stream. Q38_PAIR_ROWS=512
 (default) or 1024 selects rows *per slot* in each joint group. Share
-unpacking but retain the 512-row cuBLAS geometry of single-slot prefill.
+unpacking but retain the 512-row cuBLAS geometry of single-slot prefill
+unless explicitly testing the combined gate/up output-channel layout.
 """
 
 import operator
@@ -23,6 +24,8 @@ if _ROWS not in (512, 1024):
     raise ValueError('Expected Q38_PAIR_ROWS = 512 or 1024')
 _TILE = 512
 _EARLY_SEND = os.environ.get('Q38_PAIR_EARLY_SEND') == '1'
+_STRIPED = os.environ.get('Q38_PAIR_STRIPED') == '1'
+_JOIN_FFN = os.environ.get('Q38_PAIR_JOIN_FFN') == '1'
 
 
 @cp.memoize(for_each_device=True)
@@ -32,7 +35,7 @@ def _kernels():
     mod = cp.RawModule(code=source, backend='nvrtc',
                        options=('--std=c++17', '-DQ38_SHARDS=2', '-DTILE=4'))
     return tuple(mod.get_function(f) for f in ('pair_norm', 'pair_swiglu', 'gdn_prepare_long',
-                                              'pair_scan', 'pair_finish'))
+                                              'pair_scan', 'pair_finish', 'pair_joined_swiglu'))
 
 
 class _Project:
@@ -40,6 +43,7 @@ class _Project:
 
     def __init__(self):
         self.weights = {}
+        self._joined = None
         self.stream = cp.cuda.get_current_stream()
         self.handle = cp.cuda.device.get_cublas_handle()
         cp.cuda.cublas.setStream(self.handle, self.stream.ptr)
@@ -50,6 +54,31 @@ class _Project:
         # recombine both slots into a GEMM with a different reduction shape.
         return cp.concatenate([pp.linear(x[start:start+_TILE].astype(cp.float32), packed, kind)
                                for start in range(0, len(x), _TILE)])
+
+    def gate_up(self, x, gate, up):
+        # Only this combined M,N geometry matched the two 512-row FP32
+        # GEMMs on SM70. A larger M alone or a wider N alone did not.
+        if (x.shape != (1024, HIDDEN) or x.dtype != cp.float16 or not x.flags.c_contiguous
+                or pp.OVERLAP or pp.ALGO != -1
+                or 2 * 8704 * HIDDEN > pp._SCRATCH_BYTES or gate[1] == 1 or up[1] == 1):
+            return None
+        key = (id(gate[0]), gate[1], id(up[0]), up[1])
+        if self._joined is None or self._joined[0] != key:
+            layouts = [quant._layout(*m) for m in (gate, up)]
+            if any((n, k) != (8704, HIDDEN) for n, k, _ in layouts):
+                return None
+            # Unpack directly into adjacent views, one 85 MiB slice per
+            # matrix. No concatenation copy and no duplicate weight cache.
+            try:
+                both = cp.empty((2 * 8704, HIDDEN), cp.float16)
+            except cp.cuda.memory.OutOfMemoryError:
+                return None
+            for i, ((packed, kind), (_, _, blocks)) in enumerate(zip((gate, up), layouts)):
+                pp._unpack(packed, kind, both[i*8704:(i+1)*8704], 8704*blocks, self.stream)
+            self._joined = key, both
+        out = cp.empty((1024, 2 * 8704), cp.float32)
+        pp._gemm(self.handle, x, self._joined[1], out, 0, 2 * 8704)
+        return out
 
     def __call__(self, x, matrix):
         packed, kind = matrix
@@ -83,7 +112,7 @@ class _Project:
 
 
 def _gdn(h, layers, w, project, kernels):
-    _, _, prepare, scan, finish = kernels
+    prepare, scan, finish = kernels[2:5]
     m = len(h) // 2
     a = project(h, w['ssm_alpha.weight'])
     b = project(h, w['ssm_beta.weight'])
@@ -129,6 +158,12 @@ def _output_input(h, layers, attention, project, kernels):
         if layers[0].full:
             return _gqa(h, layers, w, project), w['attn_output.weight']
         return _gdn(h, layers, w, project, kernels), w['ssm_out.weight']
+    if _JOIN_FFN:
+        both = project.gate_up(h, w['ffn_gate.weight'], w['ffn_up.weight'])
+        if both is not None:
+            mid = cp.empty((len(h), 8704), cp.float16)
+            kernels[5]((mid.size // 512,), (256,), (both, mid))
+            return mid, w['ffn_down.weight']
     gate = project(h, w['ffn_gate.weight'])
     up = project(h, w['ffn_up.weight'])
     mid = cp.empty(gate.shape, cp.float16)
@@ -178,15 +213,19 @@ def _pipe(targets, xs):
                                        layers[0].params[norm], h[slot*rows:], np.int32(not init)))
                         operand, weight = _output_input(h, layers, attention, projects[r], kernels)
                         # There is no dependence between slots in the final GEMM.
-                        # Post the first tile's DMA while computing the second.
-                        # Keep all GEMMs at 512 rows and the old TX/RX fences.
+                        # Pack the first tile before computing the second. The
+                        # striped path starts DMA after both ranks have packed;
+                        # the original path can issue the D2H immediately.
                         part = None if _EARLY_SEND else projects[r](operand, weight)
                         for p in offsets:
                             for slot, t in enumerate(targets):
                                 j = slot*rows + p - start
                                 block = (projects[r](operand[j:j+_TILE], weight) if part is None
                                          else part[j:j+_TILE])
-                                t.buffers[r].send(t.buffers[1-r], block, p, p // _TILE)
+                                if _STRIPED:
+                                    t.buffers[r].pack_tile(block, p, p // _TILE)
+                                else:
+                                    t.buffers[r].send(t.buffers[1-r], block, p, p // _TILE)
                                 del block
                         del h, part, operand
                 # Submit both ranks' sends before either waits on a peer event.
@@ -194,7 +233,10 @@ def _pipe(targets, xs):
                     with device:
                         for p in offsets:
                             for t in targets:
-                                t.buffers[r].receive(t.buffers[1-r], p, _TILE, p // _TILE)
+                                if _STRIPED:
+                                    t.buffers[r].receive_striped(t.buffers[1-r], p, p // _TILE)
+                                else:
+                                    t.buffers[r].receive(t.buffers[1-r], p, _TILE, p // _TILE)
             init = False
     for r, device in enumerate(devices):
         with device:

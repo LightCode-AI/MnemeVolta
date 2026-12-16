@@ -62,7 +62,7 @@ class CudaTests(unittest.TestCase):
         except cp.cuda.runtime.CUDARuntimeError as exc:
             raise unittest.SkipTest(str(exc)) from exc
 
-    def _target(self, rng, *, dual=False):
+    def _target(self, rng, *, dual=False, repair=False):
         def make(name, shape, kind):
             t = tensor(shape, kind, rng)
             t.name = name
@@ -85,8 +85,15 @@ class CudaTests(unittest.TestCase):
                                  embedding=model._weights(embedding, stage=True),
                                  heads=[model._weights(tp._shard(output, output.name, 0))])
         reader = SimpleNamespace(tensors=tensors + [output, embedding])
-        with patch.dict(os.environ, Q38_NEXTN_TP_HEAD='0'):
+        with patch.dict(os.environ, Q38_NEXTN_TP_HEAD='0', Q38_NEXTN_REPAIR='0'):
             draft = nextn.NextN(target, reader)
+            if repair:
+                # Independent KV and carry; the reference never proposes.
+                with patch.dict(os.environ, Q38_NEXTN_REPAIR='1'):
+                    candidate = nextn.NextN(target, reader)
+                self.assertFalse(draft.repair_enabled)
+                self.assertTrue(candidate.repair_enabled)
+                return target, draft, candidate
         self.assertIs(draft._heads[0], target.heads[0])
         self.assertIs(draft.embedding, target.embedding)
         if dual:
@@ -104,6 +111,99 @@ class CudaTests(unittest.TestCase):
                     self.assertIs(split._heads[rank], target.heads[rank])
                 return target, draft, split
         return target, draft
+
+    def test_verified_suffix_graph_and_fallback(self):
+        import q38_dyn
+        import q38_quant
+        import q38_vector
+
+        rng = np.random.default_rng(1538)
+        with (cp.cuda.Device(0), cp.cuda.Stream(non_blocking=True), patch.object(model, 'FFN', 512),
+              patch.object(q38_quant, 'VECTOR', True), patch.object(q38_vector, 'DP4A', False),
+              patch.object(q38_dyn, 'SHARE_KV', True)):
+            target, ref, draft = self._target(rng, repair=True)
+
+            def hidden(n):
+                return cp.asarray(rng.standard_normal((n, 5120), dtype=np.float32), blocking=True)
+
+            def check():
+                self.assertEqual(draft.pos, ref.pos)
+                cp.testing.assert_array_equal(draft._pending.view(cp.uint32), ref._pending.view(cp.uint32))
+                for s, end in enumerate(ref.pos):
+                    for name in ('k_cache', 'v_cache'):
+                        actual = getattr(draft._kv[s], name)[:end]
+                        expected = getattr(ref._kv[s], name)[:end]
+                        cp.testing.assert_array_equal(actual.view(cp.uint16), expected.view(cp.uint16))
+
+            def propose(slots):
+                anchors = rng.integers(0, target.active_vocab, len(slots)).tolist()
+                for s in slots:
+                    for cache in (draft._kv[s].k_cache, draft._kv[s].v_cache):
+                        cache[draft.pos[s]:draft.pos[s]+3].fill(cp.nan)
+                guesses = (draft.propose_pair(anchors) if len(slots) == 2 else
+                           [draft.propose(slots[0], anchors[0])])
+                check()  # even the first lazy capture must not publish
+                return [[a, *pair] for a, pair in zip(anchors, guesses, strict=True)]
+
+            def verify(slots, rows, counts, raw, *, repair):
+                for i, (s, n) in enumerate(zip(slots, counts, strict=True)):
+                    raw[3*i+n:3*i+3].fill(cp.nan)  # rejected verifier scratch
+                    for cache in (draft._kv[s].k_cache, draft._kv[s].v_cache):
+                        cache[draft.pos[s]+1:draft.pos[s]+3].fill(-123)  # never trust d1 KV
+                    ref.commit(s, rows[i][:n], raw[3*i:3*i+n])
+                self.assertEqual(draft.try_repair(slots, rows, counts, raw), repair)
+                if not repair:
+                    for i, (s, n) in enumerate(zip(slots, counts, strict=True)):
+                        draft.commit(s, rows[i][:n], raw[3*i:3*i+n])
+                raw.fill(cp.nan)  # target storage can now be reused
+                check()
+                for s, n in zip(slots, counts, strict=True):
+                    for cache in (draft._kv[s].k_cache, draft._kv[s].v_cache):
+                        self.assertTrue(bool((cache[draft.pos[s]:draft.pos[s]+3-n] == -123).all()))
+
+            for s, ids in enumerate(([7, 8, 9], [5])):
+                raw = hidden(len(ids))
+                for d in (ref, draft):
+                    d.prefill(s, ids, raw)
+            for slots in ((0,), (1,), (0, 1)):
+                for a in (1, 2, 3):
+                    for counts in ([(a, b) for b in (1, 2, 3)] if len(slots) == 2 else [(a,)]):
+                        with self.subTest(slots=slots, counts=counts):
+                            verify(slots, propose(slots), counts, hidden(3 * len(slots)), repair=True)
+
+            # Even changing only a rejected id invalidates the entire pair.
+            rows = propose((0, 1))
+            changed = [row[:] for row in rows]
+            changed[1][2] = (changed[1][2] + 1) % target.active_vocab
+            raw = hidden(6)
+            self.assertFalse(draft.try_repair((0, 1), changed, (3, 1), raw))
+            verify((0, 1), rows, (3, 1), raw, repair=False)  # cannot retry a miss
+            rows = propose((1,))
+            rows[0][0] = (rows[0][0] + 1) % target.active_vocab
+            verify((1,), rows, (2,), hidden(3), repair=False)
+            padded = hidden(4).reshape(-1)[1:3*5120+1].reshape(3, 5120)
+            for raw in (padded, hidden(6)[::2]):
+                verify((0,), propose((0,)), (3,), raw, repair=False)
+            for mod, name, value in ((q38_quant, 'VECTOR', False), (q38_vector, 'DP4A', True)):
+                rows = propose((1,))
+                with patch.object(mod, name, value):
+                    verify((1,), rows, (1,), hidden(3), repair=False)
+
+            # A failed intervening operation must consume the fast path even
+            # though neither cursor changed and the original ids still match.
+            for op in (lambda: draft.commit(1, [], hidden(1)), lambda: draft.propose(2, 0),
+                       lambda: draft.prefill(0, [0], hidden(2))):
+                rows = propose((0,))
+                with self.assertRaises(ValueError):
+                    op()
+                verify((0,), rows, (2,), hidden(3), repair=False)
+            rows = propose((1,))
+            propose((0,))
+            verify((1,), rows, (3,), hidden(3), repair=False)
+            rows = propose((1,))
+            for d in (ref, draft):
+                d.reset(0)
+            verify((1,), rows, (1,), hidden(3), repair=False)
 
     def test_tp_head_two_steps_stream_switch_and_commit(self):
         if cp.cuda.runtime.getDeviceCount() < 2:

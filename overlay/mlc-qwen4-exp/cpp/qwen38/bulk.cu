@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// NVRTC, SM70. Each grid is [6, query tokens in tile, KV heads]. Reorder
+// NVRTC, SM70. Packed rows are [KV head, query token in tile, 6]. Reorder
 // only the queries, never replicate K/V over their six dependent heads.
 #include <cuda_fp16.h>
 
@@ -87,6 +87,53 @@ __global__ void bulk_softmax(const float *scores, half2 *weights, float4 *stats,
     mass = reduce<false, Threads>(mass, sums);
     if (!threadIdx.x) {
         const float scale = first ? 0.f : __expf(old.x - peak);
+        mass += scale * old.y;
+        stats[row] = make_float4(peak, mass, scale, 1.f / mass);
+    }
+}
+
+// Fully visible 4096-key tiles have no padding or masking. Flatten the grid
+// and store four weights at once, keeping bulk_softmax<256,4>'s reduction order.
+template<bool First>
+__global__ void __launch_bounds__(256, 2) bulk_softmax_full(
+        const float4 *__restrict__ scores, uint2 *__restrict__ weights,
+        float4 *__restrict__ stats) {
+    __shared__ float peaks[8], sums[8];
+    const int row = blockIdx.x;
+    const int offset = row * 1024 + threadIdx.x;
+    const float4 old = First ? make_float4(-3.402823466e38f, 0.f, 0.f, 0.f) : stats[row];
+    float4 x[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) x[i] = scores[offset + i * 256];
+    float peak = old.x;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 a = x[i];
+        peak = fmaxf(peak, fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w)));
+    }
+    peak = reduce<true, 256>(peak, peaks);
+    float mass = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float4 a = x[i];
+        a.x = __expf(a.x - peak); a.y = __expf(a.y - peak);
+        a.z = __expf(a.z - peak); a.w = __expf(a.w - peak);
+        mass += (a.x + a.y) + (a.z + a.w);
+        x[i] = a;
+    }
+    mass = reduce<false, 256>(mass, sums);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 a = x[i];
+        constexpr float s = 16384.f;
+        const half2 lo = __floats2half2_rn(a.x*s, a.y*s);
+        const half2 hi = __floats2half2_rn(a.z*s, a.w*s);
+        weights[offset + i * 256] = make_uint2(
+            __half_as_ushort(lo.x) | (unsigned(__half_as_ushort(lo.y)) << 16),
+            __half_as_ushort(hi.x) | (unsigned(__half_as_ushort(hi.y)) << 16));
+    }
+    if (!threadIdx.x) {
+        const float scale = First ? 0.f : __expf(old.x - peak);
         mass += scale * old.y;
         stats[row] = make_float4(peak, mass, scale, 1.f / mass);
     }

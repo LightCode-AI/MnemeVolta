@@ -3,10 +3,12 @@
 
 Use one worker and one ordered caller stream. At position p the predictor
 consumes (token[p], h[p-1]); the first h is zero. The target supplies raw
-residuals, not h. Only prefill/commit publish new positions and target h.
+residuals, not h. Only prefill/commit/try_repair publish positions and target h.
 Draft steps may overwrite the invisible suffix, never the committed prefix.
 Q38_NEXTN_TP_HEAD=1 shares both target vocabulary shards in place. Only the
 normalized predictor rows cross to GPU 1; the predictor and its KV stay on 0.
+Q38_NEXTN_REPAIR=1 reuses a matching proposal's anchor after verification.
+Keep weights, caches and projection settings fixed for the life of the graphs.
 """
 
 import operator
@@ -38,7 +40,7 @@ def _layout(reader):
     return weights
 
 
-def _append_kernel():
+def _append_kernels():
     import cupy as cp
 
     cpp = Path(__file__).resolve().parents[1] / 'cpp/qwen38'
@@ -46,7 +48,22 @@ def _append_kernel():
         'extern "C" __global__ void gqa_prepare(', '__device__ __forceinline__ void gqa_prepare(')
     code += '\n' + (cpp / 'nextn.cu').read_text(encoding='utf-8')
     mod = cp.RawModule(code=code, options=('--std=c++17', '-DQ38_SHARDS=1'))
-    return mod.get_function('nextn_append')
+    return mod.get_function('nextn_append'), mod.get_function('nextn_repair')
+
+
+def _fp32_vector():
+    # Only this singleton mode has the dot order used by linear_rows.
+    import q38_quant
+    import q38_vector
+
+    return q38_quant.VECTOR and not q38_vector.DP4A
+
+
+def _aligned_fp32(a, shape):
+    import cupy as cp
+
+    return (isinstance(a, cp.ndarray) and a.device.id == 0 and a.shape == shape
+            and a.dtype == cp.float32 and a.flags.c_contiguous and not a.data.ptr % 16)
 
 
 def _linear(x, matrix):
@@ -94,9 +111,16 @@ class NextN:
         self._kv = [GQA(self.context) for _ in range(2)]
         self._pending = cp.zeros((2, HIDDEN), cp.float32)
         self.pos = [0, 0]
-        self._append_kv = _append_kernel()
+        self._append_kv, self._repair_kv = _append_kernels()
         self._graph = target.use_graph
         self._steps = {}
+        self._proposal = None
+        # Repacking an unaligned row could switch q38_fuse.norm's reduction.
+        self.repair_enabled = (os.environ.get('Q38_NEXTN_REPAIR') == '1' and self._graph
+                               and HIDDEN == 5120 and _aligned_fp32(self._pending, (2, HIDDEN))
+                               and all(_aligned_fp32(w, (HIDDEN,)) for w in (
+                                   self._output_norm, self._w['nextn.enorm.weight'],
+                                   self._w['nextn.hnorm.weight'], self._w['attn_norm.weight'])))
 
     def _slot(self, slot):
         import cupy as cp
@@ -113,6 +137,7 @@ class NextN:
         return ids
 
     def reset(self, slot):
+        self._proposal = None
         slot = self._slot(slot)
         self._pending[slot].fill(0)
         self.pos[slot] = 0  # stale KV will be overwritten before any causal read
@@ -132,6 +157,7 @@ class NextN:
 
     def prefill(self, slot, ids, raw_hidden):
         """Append prompt rows; h is output-normalized *before* shifting by one."""
+        self._proposal = None
         import cupy as cp
         import numpy as np
         from q38_fuse import norm
@@ -160,25 +186,58 @@ class NextN:
 
     def commit(self, slot, ids, raw_hidden):
         """Rebuild anchor + 0..2 accepted rows with real h, even without propose."""
+        self._proposal = None
         if not 1 <= len(ids) <= 3:
             raise ValueError('NextN commit requires 1..3 rows')
         self.prefill(slot, ids, raw_hidden)
 
     def _propose(self, slots, tokens):
+        self._proposal = None
+        slots = tuple(map(self._slot, slots))
         tokens = self._ids(tokens)
         if len(tokens) != len(slots) or any(not 1 <= self.pos[s] <= self.context - 2 for s in slots):
             raise ValueError('Need one anchor, a committed prefix and two free KV rows per slot')
         if slots not in self._steps:
             self._steps[slots] = _Step(self, slots)
-        return self._steps[slots].propose(self, tokens)
+        step = self._steps[slots]
+        proposals = step.propose(self, tokens)
+        if (step.repair is not None and _fp32_vector()
+                and all(self.pos[s] <= self.context - 3 for s in slots)):
+            rows = tuple((t, *pair) for t, pair in zip(tokens, proposals, strict=True))
+            self._proposal = slots, tuple(self.pos), rows
+        return proposals
 
     def propose(self, slot, token):
         """Return two greedy proposals, retaining the committed cursor and h."""
-        return self._propose((self._slot(slot),), [token])[0]
+        return self._propose((slot,), [token])[0]
 
     def propose_pair(self, tokens):
         """Predict [(d1, d2), (d1, d2)] in slot order, even at unequal positions."""
-        return self._propose((self._slot(0), self._slot(1)), tokens)
+        return self._propose((0, 1), tokens)
+
+    def try_repair(self, slots, ids, counts, raw_hidden):
+        """After verifier commit only: consume the immediately preceding proposal.
+
+        Supply all three input ids and raw target rows per slot, in slot order.
+        False means nothing published; rebuild the accepted prefixes with commit.
+        A launch error is fatal, not a reason to retry a possibly partial write.
+        """
+        proposal, self._proposal = self._proposal, None
+        if proposal is None:
+            return False
+        import cupy as cp
+
+        slots = tuple(map(operator.index, slots))
+        rows = tuple(tuple(map(operator.index, row)) for row in ids)
+        counts = tuple(map(operator.index, counts))
+        if (proposal != (slots, tuple(self.pos), rows) or len(counts) != len(slots)
+                or any(not 1 <= n <= 3 for n in counts) or not _fp32_vector()
+                or cp.cuda.runtime.getDevice() != 0 or not _aligned_fp32(raw_hidden, (3 * len(slots), HIDDEN))):
+            return False
+        self._steps[slots].repair.launch(self, rows, counts, raw_hidden)
+        for slot, n in zip(slots, counts, strict=True):
+            self.pos[slot] += n
+        return True
 
 
 def _capture(run):
@@ -199,6 +258,47 @@ def _capture(run):
         graph.upload(stream)
         stream.synchronize()
     return graph, pool
+
+
+class _Repair:
+    """One fixed slot tuple; the suffix is private until the final masked stores."""
+
+    def __init__(self, model, slots):
+        import cupy as cp
+
+        self.slots = slots
+        n = len(slots)
+        self._packed = cp.zeros((2 * n, model.embedding[0].shape[1]), cp.uint8)
+        self._hidden = cp.zeros((3 * n, HIDDEN), cp.float32)
+        # Lazy capture can occur with live prefixes. Zero count disables both
+        # the KV stores and the carry copy during _capture's warmup run.
+        self._info = cp.zeros((n, 2), cp.int32)
+        self._graph, self._pool = _capture(lambda: self._body(model))
+
+    def _body(self, model):
+        import cupy as cp
+        import numpy as np
+        from q38_fuse import norm
+
+        main = norm(self._hidden, model._output_norm)
+        # Suffix inputs d1 and d2 take h(anchor) and h(d1), respectively.
+        previous = main[:2] if len(self.slots) == 1 else cp.concatenate((main[:2], main[3:5]))
+        _, _, k, v = model._prefix(self._packed, previous)
+        for i, slot in enumerate(self.slots):
+            cache = model._kv[slot]
+            model._repair_kv((28, 2), (128,),
+                (k[2*i:], v[2*i:], model._w['attn_k_norm.weight'], cache.k_cache, cache.v_cache,
+                 self._info[i], main[3*i:], model._pending[slot], np.int32(model.context)))
+
+    def launch(self, model, rows, counts, raw_hidden):
+        import cupy as cp
+        import numpy as np
+
+        info = [(model.pos[s], n) for s, n in zip(self.slots, counts, strict=True)]
+        self._info.set(np.asarray(info, dtype=np.int32))
+        self._packed.set(model.embedding[0][[t for row in rows for t in row[1:]]])
+        cp.copyto(self._hidden, raw_hidden)
+        self._graph.launch(cp.cuda.get_current_stream())
 
 
 class _Head:
@@ -321,9 +421,14 @@ class _Step:
         self._head = (_TPHead(model, self._h) if model._tp_head
                       else _Head(self._h, model._heads, model.active_vocab))
         self._graph = None
+        self.repair = None
         if model._graph:
             # At pos=-1 the warmup cannot touch either live KV prefix.
             self._graph, self._pool = _capture(lambda: self._body(model))
+            # Never reuse an anchor captured under a different dot mode, even
+            # if a caller later restores the singleton projection settings.
+            if model.repair_enabled and _fp32_vector():
+                self.repair = _Repair(model, slots)
 
     def _body(self, model):
         import cupy as cp

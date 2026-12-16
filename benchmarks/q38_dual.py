@@ -13,6 +13,7 @@ from pathlib import Path
 from statistics import median
 import sys
 from time import perf_counter
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'overlay/mlc-qwen4-exp/scripts'))
@@ -38,6 +39,8 @@ def instrumentation(target):
         setattr(obj, name, invoke)
     trace(target.draft, 'propose_pair', 'proposal')
     trace(target.draft, 'commit', 'repair')
+    if getattr(target.draft, 'repair_enabled', False):
+        trace(target.draft, 'try_repair', 'verified_repair')
     trace(target.verifier, 'step', 'verify')
     trace(target.verifier, 'commit', 'publish')
     return counters
@@ -121,13 +124,18 @@ class DirectPair:
 
 
 def independent(target, prompts, steps):
+    import q38_bulk
+
     refs = []
     for i, (seq, ids) in enumerate(zip(target.targets, prompts, strict=True)):
         target.reset(i)
         # Only main model rows, no candidates and no shared prompt state.
         seq.retain_hidden = False
         try:
-            chain, stat = measure(seq, ids, steps, False, stop_at_eos=True)
+            # The one-step reference always uses the original masked softmax,
+            # including on fully visible prefixes. Do not tune the oracle.
+            with patch.object(q38_bulk, 'FULL_SOFTMAX', False):
+                chain, stat = measure(seq, ids, steps, False, stop_at_eos=True)
         finally:
             seq.retain_hidden = True
             seq.reset(0)
@@ -265,6 +273,11 @@ def main():
          verify_six=os.environ.get('Q38_VERIFY_SIX') == '1',
          verify_short=os.environ.get('Q38_VERIFY_SHORT') == '1',
          early_send=os.environ.get('Q38_PAIR_EARLY_SEND') == '1',
+         striped=os.environ.get('Q38_PAIR_STRIPED') == '1',
+         joined_ffn=os.environ.get('Q38_PAIR_JOIN_FFN') == '1',
+         full_softmax=os.environ.get('Q38_FULL_SOFTMAX') == '1',
+         triple=target.verifier.triple,
+         nextn_repair=target.draft.repair_enabled,
          kv_bytes=target.cache_bytes_by_gpu, task=args.task, steps=args.steps,
          rounds=args.rounds, serial_prefill=args.serial_prefill, breakdown=args.breakdown, ablate=args.ablate)
     failed = False
