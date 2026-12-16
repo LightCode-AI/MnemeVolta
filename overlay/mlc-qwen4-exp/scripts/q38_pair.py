@@ -54,6 +54,7 @@ class PairedTP:
     slots = (0, 1)
     active_vocab = ACTIVE_VOCAB
     mtp_width = 2
+    _snapshot_arena = None
 
     def __init__(self, tensors, reader, *, context):
         from q38_nextn import NextN
@@ -61,10 +62,15 @@ class PairedTP:
         if context not in PAIR_CONTEXTS:
             raise ValueError('Unsupported two-slot context')
         first = AcceleratedTP(tensors, context=context)
-        first.retain_hidden = True
-        first.last_hidden = None
-        self.targets = (first, _new_slot(first))
-        self.context, self.chunk = context, first.chunk
+        self._bind((first, _new_slot(first)), reader, NextN)
+
+    def _bind(self, targets, reader, draft_factory):
+        self.targets = targets
+        for target in targets:
+            target.retain_hidden = True
+            target.last_hidden = None
+        first = targets[0]
+        self.context, self.chunk = first.context, first.chunk
         self.devices = first.devices
         self.verifier = None
         # A three-row verification graph must bind the correct slot's live
@@ -76,11 +82,11 @@ class PairedTP:
         self.hist = [[0] * 4 for _ in self.slots]
         self.single_steps = [0, 0]
         with self.devices[0]:
-            self.draft = NextN(first, reader)
+            self.draft = draft_factory(first, reader)
 
     @property
     def cache_bytes_by_gpu(self):
-        """Sum of the main model's two independent FP16 caches on each rank."""
+        """Sum of the main model's two independent caches on each rank."""
         return [a + b for a, b in zip(*(t.cache_bytes_by_gpu for t in self.targets), strict=True)]
 
     def _check(self, slot):
@@ -141,7 +147,7 @@ class PairedTP:
     def prepare(self):
         if self.verifier is None:
             from q38_verify_graph import VerifyGraph
-            self.verifier = VerifyGraph(*self.targets)
+            self.verifier = VerifyGraph(*self.targets, _arena=self._snapshot_arena)
 
     def decode_one(self, slot, anchor, remaining, eos):
         """Run native MTP for a lone slot, including an uneven pair's tail."""
@@ -155,7 +161,7 @@ class PairedTP:
         with self.devices[0]:
             if self._solo[slot] is None:
                 from q38_verify_graph import VerifyGraph
-                self._solo[slot] = VerifyGraph(t, rows=3)
+                self._solo[slot] = VerifyGraph(t, rows=3, _arena=self._snapshot_arena)
             graph = self._solo[slot]
             ids = [anchor, *self.draft.propose(slot, anchor)]
             if len(ids) != 3 or any(not 0 <= token < self.active_vocab for token in ids):

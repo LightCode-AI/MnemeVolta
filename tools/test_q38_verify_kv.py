@@ -242,6 +242,27 @@ class VerifyKVTests(unittest.TestCase):
                             self._bits(out[row:row+1], ref.forward(*_row(args, 4, row)))
                 check_live()
 
+    def test_shared_snapshot_arena_alternates_b3_and_b6_commits(self):
+        with cp.cuda.Stream(non_blocking=True):
+            slots = [[q38_attn.GDN(2) for _ in range(2)] for _ in range(2)]
+            arena = {}
+            pair = GDNBank(*slots, rows=3, arena=arena)
+            solo = [GDNBank(s, rows=3, arena=arena) for s in slots]
+            for bank in solo:
+                self.assertEqual(bank._snapshots.data.ptr, pair._snapshots.data.ptr)
+                self.assertTrue(bank._snapshots.flags.c_contiguous)
+            for bank, selected, counts in ((pair, (0, 1), (1, 3)), (solo[1], (1,), (2,)),
+                                          (solo[0], (0,), (3,)), (pair, (0, 1), (3, 2))):
+                for layer in range(2):
+                    for row in range(3 * len(selected)):
+                        bank._snapshots[layer, row].fill(10 * layer + row + 1)
+                bank.commit(counts if len(counts) == 2 else counts[0])
+                for i, slot in enumerate(selected):
+                    for layer, gdn in enumerate(slots[slot]):
+                        want = 10 * layer + 3 * i + counts[i]
+                        self.assertTrue(bool(cp.all(gdn.state == want)))
+                        self.assertTrue(bool(cp.all(gdn.history == want)))
+
     def test_validation(self):
         rng = np.random.default_rng(38)
         step = cp.zeros(4, cp.int32)

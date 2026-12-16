@@ -134,7 +134,7 @@ class GDNBank:
     independent banks. Use view(first_layer) for the combined projection.
     """
 
-    def __init__(self, layers, second=None, *, rows=4):
+    def __init__(self, layers, second=None, *, rows=4, arena=None):
         self._device = cp.cuda.runtime.getDevice()
         self._views = {}
         self._rows = rows = operator.index(rows)
@@ -161,7 +161,20 @@ class GDNBank:
             raise ValueError('GDN commit requires distinct, 16-byte aligned cache arrays')
         self._dest = cp.asarray(np.asarray(addresses, dtype=np.uint64), blocking=True)
         m = rows * self._slots
-        self._snapshots = cp.empty((len(pairs), m, heads * 128 * 128 + 3 * c), cp.float32)
+        shape = (len(pairs), m, heads * 128 * 128 + 3 * c)
+        if arena is None:
+            self._snapshots = cp.empty(shape, cp.float32)
+        else:
+            # Private to one serial PairedTP worker. B3 and B6 never have a
+            # live transaction at the same time. Use a flat prefix, not a
+            # strided slice of B6: commit reads consecutive layer snapshots.
+            if rows != 3:
+                raise ValueError('Shared snapshot arena requires a three-row verifier')
+            if self._device not in arena:
+                arena[self._device] = cp.empty((shape[0], 6, shape[2]), cp.float32)
+            slab = arena[self._device]
+            q38_attn._array(self._device, 'snapshot arena', slab, (shape[0], 6, shape[2]))
+            self._snapshots = slab.reshape(-1)[:shape[0] * m * shape[2]].reshape(shape)
         work = (cp.empty((m, c), cp.float32), cp.empty((m, heads, 2), cp.float32),
                 cp.empty((m, heads * 128), cp.float32))
         ops = _kernels(shards)

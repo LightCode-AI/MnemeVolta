@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import sys
+from itertools import product
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -158,6 +159,8 @@ class CudaTests(unittest.TestCase):
                 raw.fill(cp.nan)  # target storage can now be reused
                 check()
                 for s, n in zip(slots, counts, strict=True):
+                    if n == 3:
+                        continue
                     for cache in (draft._kv[s].k_cache, draft._kv[s].v_cache):
                         self.assertTrue(bool((cache[draft.pos[s]:draft.pos[s]+3-n] == -123).all()))
 
@@ -166,10 +169,9 @@ class CudaTests(unittest.TestCase):
                 for d in (ref, draft):
                     d.prefill(s, ids, raw)
             for slots in ((0,), (1,), (0, 1)):
-                for a in (1, 2, 3):
-                    for counts in ([(a, b) for b in (1, 2, 3)] if len(slots) == 2 else [(a,)]):
-                        with self.subTest(slots=slots, counts=counts):
-                            verify(slots, propose(slots), counts, hidden(3 * len(slots)), repair=True)
+                for counts in product((1, 2, 3), repeat=len(slots)):
+                    with self.subTest(slots=slots, counts=counts):
+                        verify(slots, propose(slots), counts, hidden(3 * len(slots)), repair=True)
 
             # Even changing only a rejected id invalidates the entire pair.
             rows = propose((0, 1))
@@ -188,6 +190,12 @@ class CudaTests(unittest.TestCase):
                 rows = propose((1,))
                 with patch.object(mod, name, value):
                     verify((1,), rows, (1,), hidden(3), repair=False)
+            # The lazy proposal graph itself may have captured the wrong
+            # singleton reduction. Restoring VECTOR does not fix that graph.
+            with patch.dict(draft._steps, clear=True):
+                with patch.object(q38_quant, 'VECTOR', False):
+                    propose((0,))
+                verify((0,), propose((0,)), (2,), hidden(3), repair=False)
 
             # A failed intervening operation must consume the fast path even
             # though neither cursor changed and the original ids still match.
@@ -200,6 +208,10 @@ class CudaTests(unittest.TestCase):
             rows = propose((1,))
             propose((0,))
             verify((1,), rows, (3,), hidden(3), repair=False)
+            rows = propose((0, 1))
+            self.assertFalse(draft.try_repair((0, 1), rows, (3, 0), hidden(6)))
+            check()
+            verify((0, 1), rows, (1, 3), hidden(6), repair=False)
             rows = propose((1,))
             for d in (ref, draft):
                 d.reset(0)

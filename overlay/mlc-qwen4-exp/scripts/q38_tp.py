@@ -171,8 +171,8 @@ class TPTarget(Target):
 
         self.context = operator.index(context)
         self.chunk = operator.index(chunk)
-        if self.chunk not in (128, 256, 512, 1024, 2048) or (graph and kv != 'fp16'):
-            raise ValueError('Invalid prefill chunk or unsupported decode graph cache')
+        if self.chunk not in (128, 256, 512, 1024, 2048):
+            raise ValueError('Invalid prefill chunk')
         self.use_graph = graph
         self.decode_graph = None
         self.tile = operator.index(tile)

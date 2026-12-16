@@ -14,10 +14,12 @@ import cupy as cp
 import numpy as np
 
 import q38_fuse
-from q38_graph import _pinned, _THREADS, _TIMEOUT
+from q38_graph import _pinned, _seal_depth, _THREADS, _TIMEOUT
 from q38_model import HIDDEN, _norm
+from q38_seal import SealGQA, _WINDOW
 from q38_verify_dot import linear, linear_rows
 from q38_verify_kv import GDNBank, VerifyGQA
+from q38_verify_seal import SealVerifyPositions, VerifySealGQA
 
 
 @cp.memoize(for_each_device=True)
@@ -136,7 +138,7 @@ def _ffn(x, w):
 
 
 class _Rank:
-    def __init__(self, targets, rank, mail, inputs, rows, triple):
+    def __init__(self, targets, rank, mail, inputs, io, rows, triple, depths, arena):
         target = targets[0]
         slots = len(targets)
         m = slots * rows
@@ -159,24 +161,38 @@ class _Rank:
         with self.stream:
             self._link = _Exchange(rank, mail, m, triple)
             self._ops = _kernels()
-            self._io = cp.empty(inputs.shape, cp.float32)
+            self._io = io
             self._pos = self._io[:4 * slots].view(cp.int32).reshape(slots, 4)
             self.x = self._io[4 * slots:].reshape(m, HIDDEN)
             self._result = cp.zeros((m, 3), cp.uint32)
             self._partial = cp.empty((m, _THREADS, 2), cp.uint32)
             groups = [t.groups[rank] for t in targets]
             recurrent = [[l.attention for l in group if not l.full] for group in groups]
-            self.bank = GDNBank(*recurrent, rows=rows)
+            self.bank = GDNBank(*recurrent, rows=rows, arena=arena)
             self._layers = []
             shared = None
+            shared_seal = {}
+            self._seal_positions = tuple(None if depth is None else
+                                         SealVerifyPositions(self._pos[slot], rows, depth)
+                                         for slot, depth in enumerate(depths))
             for layers in zip(*groups, strict=True):
                 layer = layers[0]
                 if layer.full:
                     view = []
                     for slot, original in enumerate(layers):
-                        shared = VerifyGQA(original.attention, self._pos[slot],
-                                           shared=shared, rows=rows)
-                        view.append(shared)
+                        if isinstance(original.attention, SealGQA):
+                            pos = self._seal_positions[slot]
+                            size = min(pos.depth, _WINDOW)
+                            # Share fixed-window scratch across serial layers
+                            # and slots even if their depth buckets differ.
+                            seal = VerifySealGQA(original.attention, pos,
+                                                 shared=shared_seal.get(size))
+                            shared_seal[size] = seal
+                            view.append(seal)
+                        else:
+                            shared = VerifyGQA(original.attention, self._pos[slot],
+                                               shared=shared, rows=rows)
+                            view.append(shared)
                 else:
                     view = self.bank.view(layer.attention)
                 self._layers.append((layer, view))
@@ -200,6 +216,9 @@ class _Rank:
         rt = cp.cuda.runtime
         rt.memcpyAsync(self._io.data.ptr, self._inputs.ctypes.data, self._io.nbytes,
                        rt.memcpyHostToDevice, self.stream.ptr)
+        for pos in self._seal_positions:
+            if pos is not None:
+                pos.prepare()
         for layer, view in self._layers:
             self._link.residual(self.x, _attn(self.x, layer, view), timeout)
             self._link.residual(self.x, _ffn(self.x, layer.params), timeout)
@@ -246,7 +265,10 @@ def _validate_pair(first, second):
                 raise ValueError('Paired targets must share layer weights')
             if a.full:
                 for layer in (a, b):
-                    for cache in (layer.attention.k_cache, layer.attention.v_cache):
+                    attn = layer.attention
+                    caches = ((attn._raw, attn._codes, attn._scales, attn._means)
+                              if isinstance(attn, SealGQA) else (attn.k_cache, attn.v_cache))
+                    for cache in caches:
                         if cache.data.ptr in kv:
                             raise ValueError('Paired targets require independent KV caches')
                         kv.add(cache.data.ptr)
@@ -254,19 +276,22 @@ def _validate_pair(first, second):
 
 
 class VerifyGraph:
-    """Replay, then commit a nonempty prefix per slot and advance each target.position.
+    """Replay, then commit a nonempty prefix per slot; caller advances target.position.
 
     One slot takes 4 rows (or rows=3), integer position and count. Two slots
     take 3 rows each (or rows=1), slot-major embeddings and predictions, and
     separate (first, second) positions and counts. Keep both targets alive.
     Set Q38_VERIFY_TRIPLE=1 before capture for three-half packets on B3/B6.
+    Seal4 supports 3 rows per slot, plus paired single-row decode. Seal4
+    captures only the depth buckets needed for the last row in each slot.
 
     Never reset or otherwise mutate the target between these calls. A failed
     replay/commit poisons this graph: discard it and reset the target instead.
     """
 
-    def __init__(self, target, second=None, *, rows=None):
+    def __init__(self, target, second=None, *, rows=None, _arena=None):
         targets = (target,) if second is None else (target, second)
+        self._arena = _arena
         slots = len(targets)
         if rows is None:
             rows = 4 if slots == 1 else 3
@@ -286,21 +311,47 @@ class VerifyGraph:
         self._contexts = tuple(t.context for t in targets)
         self._states = tuple(tuple(layer.attention for group in t.groups for layer in group)
                              for t in targets)
+        self._seal = tuple(any(isinstance(state, SealGQA) for state in states)
+                           for states in self._states)
+        if any(self._seal) and rows not in (1, 3):
+            raise ValueError('Seal4 verification requires rows=3 (or paired rows=1)')
         self._failed = False
         self._pending = None
         # Freeze the wire format once for the allocation and both captures.
         self.triple = self._batch in (3, 6) and os.environ.get('Q38_VERIFY_TRIPLE') == '1'
         with target.devices[0]:
-            mail = _mailbox(self._batch, self.triple)
             self._inputs = _pinned(4 * slots + self._batch * HIDDEN, np.float32)
             self._inputs.fill(0)
             self._pos = self._inputs[:4 * slots].view(np.int32).reshape(slots, 4)
-            self._pos.fill(-1)
+        # Owned outside rank captures: hidden() keeps its documented address
+        # across bucket changes, including callers that bind it before step.
+        self._io = []
+        for device in target.devices:
+            with device:
+                self._io.append(cp.empty(self._inputs.shape, cp.float32))
         self._ranks = []
-        for r, device in enumerate(target.devices):
+        depths = self._depths_for(tuple(t.position for t in targets))
+        self._capture(targets, depths)
+
+    def _depths_for(self, positions):
+        return tuple(_seal_depth(p + self._rows - 1, context) if seal else None
+                     for p, context, seal in zip(positions, self._contexts, self._seal, strict=True))
+
+    def _capture(self, targets, depths):
+        # Captures are replaced only between transactions, after draining
+        # the last replay/commit. Fresh mail pairs with the fresh counters.
+        while self._ranks:
+            with self._ranks[-1].device:
+                self._ranks.pop()
+        self._pos.fill(-1)
+        with targets[0].devices[0]:
+            mail = _mailbox(self._batch, self.triple)
+        for r, device in enumerate(targets[0].devices):
             with device:
                 cp.cuda.get_current_stream().synchronize()
-                self._ranks.append(_Rank(targets, r, mail, self._inputs, rows, self.triple))
+                self._ranks.append(_Rank(targets, r, mail, self._inputs, self._io[r],
+                                         self._rows, self.triple, depths, self._arena))
+        self._depths = depths
 
     def _per_slot(self, values):
         if len(self._targets) == 1:
@@ -347,6 +398,18 @@ class VerifyGraph:
         if (not isinstance(x0, cp.ndarray) or x0.device.id != 0 or x0.shape != (self._batch, HIDDEN)
                 or x0.dtype != cp.float32 or not x0.flags.c_contiguous):
             raise ValueError(f'Expected {self._batch} contiguous FP32 embeddings on device 0')
+        if any(self._seal):
+            depths = self._depths_for(pos)
+            if depths != self._depths:
+                targets = tuple(t() for t in self._targets)
+                if any(t is None for t in targets):
+                    raise RuntimeError('Seal4 verification target was released')
+                self._failed = True
+                self._capture(targets, depths)
+                self._failed = False
+            if any(depth is not None and p + self._rows > depth
+                   for p, depth in zip(pos, self._depths, strict=True)):
+                raise ValueError('Seal4 verification exceeds captured replay depth')
         for step, p in zip(self._pos, pos):
             step.fill(p)
         left, right = self._ranks

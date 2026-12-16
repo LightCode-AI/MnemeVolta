@@ -1,6 +1,6 @@
 # Qwen3.8-27B：双 V100 单槽与双流复测
 
-对照 [llama.cpp 原生库](../benchmarks/q38_llama.cpp) 与 MnemeVolta [按层切分](../overlay/mlc-qwen4-exp/scripts/q38_model.py) 或 [TP2](../overlay/mlc-qwen4-exp/scripts/q38_tp.py)。基准直接调用推理接口，不走 HTTP。第一节是 **8,192 个位置的容量，实际填入 512 个 token，再做 32 次单步解码**；另见 [8K / 32K 实际输入](#加速模式长输入)。只有 FP16 对 FP16 属于同缓存格式比较。
+对照 [llama.cpp 原生库](../benchmarks/q38_llama.cpp) 与 MnemeVolta [按层切分](../overlay/mlc-qwen4-exp/scripts/q38_model.py) 或 [TP2](../overlay/mlc-qwen4-exp/scripts/q38_tp.py)。基准直接调用推理接口，不走 HTTP。第一节是 **8,192 个位置的容量，实际填入 512 个 token，再做 32 次单步解码**；另见 [8K / 32K 实际输入](#加速模式长输入)及[双槽 256K 对照](#双槽-256k-对照-llamacpp)。只有 FP16 对 FP16 属于同缓存格式比较。
 
 ## 双 V100 实测
 
@@ -159,6 +159,161 @@ python3 benchmarks/q38_validate.py work/candidate.jsonl --baseline work/baseline
 | 256K | TP2 | 2,369,781,760 | 8,156 | 8,160 | 21.16 s | 385.42 | 正确 |
 
 **这组 Seal4 检索最长实际输入为 32,732 个 token。** 128K、256K 两档验证了缓存分配及较短请求，不是满深度验收。[Seal4 算子测试](../tools/test_q38_seal.py)另以已知历史检查末位置计算，不替代整模型读入。三个长度和并行模式不同，不能据此推算压缩加速比或通用长文本质量。
+
+## 双槽 256K 对照 llama.cpp
+
+2026-12-16，`ctx256a/ctx256test1`，同一台双 V100-SXM2 16 GB 主机、同一窗口先跑 llama.cpp 再跑 MnemeVolta。两边使用同一份 Qwen3.8-27B `UD-Q4_K_M` GGUF 和相同的两组代码评审输入 ID，**实际分配 2 × 262,144 个位置**。单流只用第一槽；双流按两路总 token 数除以墙钟。每个活跃槽实际输入 8,192 token，分成 128-token 块，首个预测算入预填充计时；随后固定解码 128 步，不因 EOS 提前结束。活跃槽最终占用 8,320 个位置，单流的第二槽始终为空但保留分配。不含加载、分词、预热、重置和 HTTP。各阶段独立取三轮中位数，单位 tok/s。
+
+| 引擎 | 负载 | Prefill 三轮 | 中位数 | Decode 三轮 | 中位数 |
+|---|---|---:|---:|---:|---:|
+| MnemeVolta | 单流 | 386.51 / 382.54 / 387.37 | **386.51** | 8.09 / 8.66 / 8.71 | **8.66** |
+| llama.cpp | 单流 | 351.02 / 351.23 / 351.70 | **351.23** | 35.03 / 35.01 / 35.02 | **35.02** |
+| MnemeVolta | 双流合计 | 385.24 / 384.27 / 385.49 | **385.24** | 8.35 / 8.47 / 8.67 | **8.47** |
+| llama.cpp | 双流合计 | 350.46 / 350.43 / 350.29 | **350.43** | 59.42 / 59.41 / 59.38 | **59.41** |
+
+按未舍入的中位数计算，MnemeVolta 单流 / 双流预填充分别快 **10.04% / 9.94%**，解码分别慢 **75.28% / 85.75%**。**预填充有优势，但固定 128 步生成的解码明显落后。**
+
+- **MnemeVolta：** 实验驱动在双卡 TP2 eager 路径上共享权重，独立分配两套 Seal4 KV 和 GDN 状态。两路轮转预填充和解码，不合批、不用 CUDA 解码图、不开 MTP。每卡每槽实分配 2,369,781,760 字节 KV（两槽每卡 4,739,563,520 字节，不含 GDN）。GPU 0 / 1 整卡采样峰值 **13,371 / 13,373 MiB**（150 ms）。三轮单流与双流的槽 0 输出摘要一致，槽 1 在双流三轮自身一致，每条链含首个预测及随后 128 步。
+- **llama.cpp：** `c0bdc415ba4e845d6d26dc952148a2be50bd4201`，按层 1:1 切分，日志确认 66/66 层卸载到 GPU；K/V 均 `Q4_0`，关闭统一 KV，回读总容量 524,288、每槽 262,144、槽数 2。每卡 KV 4,608 MiB，GPU 0 / 1 整卡采样峰值 **14,539 / 15,559 MiB**（150 ms）。双流按槽轮转预填充，每次解码合批推进两个序列，不开 MTP。核对两槽实际位置，未验证跨引擎输出链一致。
+
+这是同容量的**两套引擎配置**对照，不是同 KV 格式、同调度的消融。未测 32K 实际输入或 256K 满深度，也未把这组实验驱动作为部署支持；上文每槽 36,864 的 MTP=2 路径不参与计算。实验快照清单 SHA-256 为 `56f5bc9c0bb6b080515d1865f8cdf5353148eb7adedf4825d98b142cd9b3cede`。维护结束后原服务恢复，文本与图像冒烟均通过，`NRestarts=0`。
+
+## 双槽 256K Seal4 流水线
+
+`ctx256pipe1/ctx256pipebench` 在同一台双 V100 上复用上节两路输入 ID，分别预留两个 262,144 位置的 Seal4 槽，每路实际输入 8,192 token、解码 128 步，各三轮。迁入第 17 轮的 512 行投影分块、权重复用、合并 gate/up 与双流条带交换；外层输入块为 2,048 token。完整注意力仍走 Seal4 解压与扫描，解码仍为 eager 逐槽执行，启用向量投影与半精度部分和交换；不使用解码图或 MTP。
+
+| 负载 | Prefill 三轮 | 中位数 | Decode 三轮 | 中位数 |
+|---|---:|---:|---:|---:|
+| 单流 | 942.09 / 944.99 / 944.61 | **944.61** | 17.43 / 17.28 / 17.29 | **17.29** |
+| 双流合计 | 1,036.98 / 1,031.91 / 1,027.01 | **1,031.91** | 17.07 / 17.16 / 17.14 | **17.14** |
+
+相对上节旧 Seal4 路径，单流 / 双流 Prefill 快 **144.40% / 167.86%**，Decode 快 **99.68% / 102.45%**。相对同容量历史 llama.cpp，Prefill 快 **168.94% / 194.47%**，Decode 仍慢 **50.63% / 71.15%**。这里是跨窗口、组合配置比较，不是同窗口复测或单个优化的消融。
+
+9 条实测链共 1,161 个预测位置，均与同配置各槽独立预填充、单步解码参考一致。与上节旧 eager Seal4 摘要相比，槽 0 不同，槽 1 一致；不声称旧路径或 llama.cpp 的输出等价。两卡采样峰值均为 13,959 MiB（150 ms）；原服务恢复，文本与图像冒烟通过，`NRestarts=0`。
+
+### Seal4 单步解码图
+
+`ctx256graph1/ctx256graphbench` 同容量同输入，再加入分桶 CUDA 图和按查询边界复用的 Seal4 尾部解压；仍不启用 MTP，双流解码仍逐槽，没有合批。图按实际位置捕获有限 8K 窗口，跨桶重建，直接绑定独立的 Seal4 池和 GDN 状态，无 FP16 历史镜像。预建当前工作深度的图，捕获不计入吞吐。
+
+| 负载 | Prefill 三轮 | 中位数 | Decode 三轮 | 中位数 |
+|---|---:|---:|---:|---:|
+| 单流 | 893.51 / 920.86 / 919.59 | **919.59** | 44.93 / 42.29 / 41.76 | **42.29** |
+| 双流合计 | 1,030.55 / 1,019.57 / 1,003.25 | **1,019.57** | 43.87 / 42.84 / 41.87 | **42.84** |
+
+同窗口的 9 条实测输出链（1,161 个预测位置）均匹配各槽独立的 eager Seal4 参考。七项测试通过，覆盖窗口边界、最后一个缓存位置、跨桶重建、槽隔离和复位。两卡采样峰值 **14,015 / 14,055 MiB**。相对历史 llama.cpp，单流 / 双流 Prefill 快 **161.82% / 190.95%**，单流 Decode 快 **20.76%**，双流 Decode 仍慢 **27.88%**。这是跨窗口参考；同窗口原服务恢复，文本与图像冒烟通过，`NRestarts=0`。
+
+### Seal4 Prefill 1,800 目标复测
+
+`ctx256fast3/ctx256fastbench` 在同一双 V100、同样 2 × 262,144 Seal4 容量和两路 8,192-token 输入上，开启 4096-key Tensor Core common-prefix、四个 128-row band 的历史 tile 复用、512-row 提前编码、融合 raw/decoded suffix 扫描，以及 512-row TP2 投影、joined FFN、striped exchange 和分桶 decode graph。
+
+| 负载 | Prefill 三轮 | 中位数 | Decode 三轮 | 中位数 |
+|---|---:|---:|---:|---:|
+| 单流 | 1,716.64 / 1,625.36 / 1,608.76 | **1,625.36** | 45.31 / 40.84 / 40.53 | **40.84** |
+| 双流合计 | 1,979.71 / 1,890.57 / 1,810.04 | **1,890.57** | 58.49 / 56.88 / 56.19 | **56.88** |
+
+双流 Prefill 首次超过 **1,800 tok/s**，单流尚未达到。相对历史 llama.cpp，单流 / 双流 Prefill 快 **362.76% / 439.50%**；Decode 分别快 **16.63%**、慢 **4.26%**。13 项候选测试通过，服务恢复和图文冒烟通过，`NRestarts=0`。阶段同步诊断显示 bulk GEMM/softmax 仍约占 1.10 s；完整诊断含同步为 10.52 s，不用于吞吐表。
+
+候选输出与当次独立 Seal4 参考链一致，但两个槽摘要都不等于早期 `graph1` 的归档摘要。本轮同时改变了 Tensor Core 前缀和缓存调度，不能把差异归因于某个单项，也不宣称与旧 eager Seal4 或 FP16 MTP 链逐 token 等价。后续 MTP 对照以本轮的独立链为参考；单流 Prefill 离 1,800 tok/s 仍差约 10.7%。
+
+### 双槽 256K Seal4 原生 MTP=2
+
+`ctx256mtp1/ctx256mtpbench`：同一双 V100、相同 8K 代码评审输入，双槽各实分配 262,144 位置、每路实际解码 128 步。复用第 17 轮的三行 / 六行主干验证投影和三 FP16 交换。每行验证读取自己因果可见的 Seal4 / FP16 尾部，拒绝的行不推进游标；草稿也使用两套 Seal4 KV（GPU 0 合计 565 MiB），关闭第 17 轮的草稿修复图，由主干确认后的隐藏状态重算接受前缀。
+
+| 负载 | Prefill 三轮 | 中位数 | Decode 三轮 | 中位数 |
+|---|---:|---:|---:|---:|
+| 单流 | 950.32 / 941.09 / 927.13 | **941.09** | 62.68 / 60.26 / 60.16 | **60.26** |
+| 双流合计 | 1,015.61 / 1,005.53 / 1,000.05 | **1,005.53** | 81.48 / 79.65 / 77.63 | **79.65** |
+
+与独立、无草稿的 Seal4 单步图参考逐一核对，9 条链的 **1,161 / 1,161** 个预测位置一致，两路独立参考摘要也与上一窗口相同。12 项测试均通过（含压缩边界、拒绝后重放、缓存桶切换及草稿回填）。两卡采样峰值 **15,957 / 15,795 MiB**，不宜加挂其他模型。相对历史 llama.cpp，单流 Prefill / Decode **+167.94% / +72.09%**，双流 **+186.94% / +34.07%**，不是同窗口配对；两套引擎的 KV 和草稿配置不同。未测双槽填满或 32K 实际输入，吞吐仍低于第 17 轮的双槽短 FP16 配置。源码清单 SHA-256 为 `30732dc77c2b719073c8a9ec11743370755daa3fb8df273cf14319972bd00c6a`，原服务恢复且图文冒烟通过，`NRestarts=0`。
+
+### 运行双槽 Seal4 基准
+
+[隔离驱动](../benchmarks/q38_seal_pair.py)不改服务默认配置。下例复用 `review` 的两路输入生成器；输入文件两行分别是两个槽的十进制 token ID，仅留在本地。按 [构建说明](BUILD.md#qwen38-27b)准备权重、分词器及 Python 环境，确保两卡独占。
+
+```bash
+py=work/venv-q38/bin/python
+export CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=4
+export PYTHONPATH="$PWD/benchmarks${PYTHONPATH:+:$PYTHONPATH}"
+run=$(mktemp -d work/seal-pair.XXXXXX)
+umask 077
+"$py" -B - >"$run/ids.txt" <<'PY'
+from tokenizers import Tokenizer
+from q38_long import code_prompt
+tok = Tokenizer.from_file('work/qwen38/tokenizer.json')
+for slot in (0, 1):
+    print(*code_prompt(tok, 8192, 'review', variant=slot))
+PY
+unset Q38_PAIR_ROWS Q38_PP_OVERLAP Q38_PP_ALGO Q38_PP_MIB Q38_SEAL_BULK CUDA_LAUNCH_BLOCKING
+export Q38_PAIR_EARLY_SEND=1 Q38_PAIR_STRIPED=1 Q38_PAIR_JOIN_FFN=1 Q38_SEAL_SUFFIX_REUSE=1
+flock -n work/inference.lock "$py" -Bu benchmarks/q38_seal_pair.py \
+  "$run/ids.txt" 128 3 both 2048 --pipelined --decode-graph >"$run/seal.jsonl"
+```
+
+此命令测非 MTP 单步图，对照仍由同一 Seal4 配置独立生成。没有 `--decode-graph` 时使用 eager 解码；如需重现最早逐槽轮转基线，移除 `--pipelined --decode-graph`，分块改为 `128` 并关闭 `Q38_SEAL_SUFFIX_REUSE`。
+
+复测 `ctx256mtp1` 的原生 MTP=2 时，沿用 CUDA 环境和流水线开关，使用同一输入生成器的双流驱动（不需传 `ids.txt`）：
+
+```bash
+unset Q38_NEXTN_REPAIR Q38_SEAL_BULK Q38_SEAL_NEXTN_GRAPH Q38_VERIFY_SEAL_BATCH
+unset Q38_SEAL_SHARE_GDN Q38_SEAL_NEXTN_REUSE_ANCHOR Q38_VERIFY_SEAL_IO Q38_VERIFY_SEAL_HOT
+export Q38_MTP_SINGLE=1 Q38_NEXTN_TP_HEAD=1 Q38_VERIFY_SIX=1 Q38_VERIFY_SHORT=1 Q38_VERIFY_TRIPLE=1
+flock -n work/inference.lock "$py" -Bu benchmarks/q38_dual.py \
+  --seal4 --context 262144 --depth 8192 --steps 128 --rounds 3 --include-single >"$run/seal-mtp.jsonl"
+```
+
+### Seal4 Decode 对照与当前结论
+
+之前约 **80/100 tok/s** 的路径来自 `dual17` 的 FP16、36K 槽原生 MTP=2：单流 77.42、双流 102.60。每路 NextN 连续提出两个候选，再由三行/六行 TP2 验证图一次确认最多三行；还使用了双卡 NextN 词表头、`4W-64-4` 并行验证扫描、每包三个 FP16 的跨卡交换，以及已确认锚点的草稿回填。单步参考约 49 tok/s；102.60 是两路确认输出之和，不是单步内核速度。
+
+双 256K Seal4 的原生 MTP=2 在关闭 Tensor Core 前缀时复测（`ctx256mtp3`）为单流 **60.25**、双流合计 **78.93 tok/s**。三轮的 1,161 个预测位置均与独立 Seal4 参考一致。该组与 `dual17` 的缓存格式、扫描核、草稿回填乃至接受计数不同：8K 双流联合验证分别是 53 轮和 51 轮，不能把全部延迟差归给某一项。
+
+`ctx256decode1` 在同一窗口组合了快速 Prefill 和 MTP=2。候选启用按深度重建的草稿图、槽内三行共用历史解压；对照关闭这两项。两边均共用串行 B3/B6 的 GDN 快照缓冲，但不共享请求状态，使用同一输入、同一预填充路径。各档三轮中位数：
+
+| 路径 | 单流 Prefill | 单流 Decode | 双流 Prefill | 双流 Decode |
+|---|---:|---:|---:|---:|
+| 逐行解压、eager 草稿 | 1,587.12 | 54.99 | 1,815.82 | 73.65 |
+| 共用解压、草稿图 | **1,616.61** | **59.49** | **1,870.16** | **80.60** |
+
+同窗口 Decode 分别提升 **8.19% / 9.43%**；组合单独跑两次进程，未交叉轮换，不按单项归因。两边各 **1,161/1,161** 个预测位置对齐独立单步链，链摘要也与此前同数值路径的 `ctx256fast3` 一致，候选接受计数不变。候选显存峰值 **15,567 / 14,687 MiB**，20 项测试全部通过，原服务文本与图像冒烟通过、`NRestarts=0`。候选仍未达到 80 / 100；继续优化时应保持每行自身的 scan 边界和归约顺序，不借用完整 FP16 历史镜像。源码传输清单 SHA-256：`a326150027566f354379b26fc3d61bc3e17501853bf43b70de37edd2331eda1f`。
+
+- **`ctx256decodetile2`：** 将 `4W-64-4` 改为扫描 Seal4 解压后的局部窗口，未通过拒绝重放及窗口边界的逐位对照。移出运行路径，不进入整模计时。
+- **`ctx256decodeanchor1`：** 保持草稿图和共用解压，只切换 `Q38_SEAL_NEXTN_REUSE_ANCHOR`。开启后复用立即前一轮的锚点 KV；接受的后续行仍用主模型的真实隐藏状态重算。单流 Decode **57.51 → 58.71 tok/s（+2.09%）**，双流 **78.16 → 80.22 tok/s（+2.63%）**。两组各 1,161 个预测位置和接受计数均一致。25 项测试通过（包括草稿回填逐位对照），1 项跳过。独立的阶段诊断超时，不计入这两组成对计时；原服务恢复，图文冒烟均通过。
+
+**`ctx256decodeio1`：** 保留上述草稿图、锚点、共用解压与 GDN 快照，候选再合并三行 KV 准备／编码收尾，并复用每槽每层从位置 128 起最多 2,048 个已经提交且封存的位置。复用缓存不含未确认行；每槽重置会清除有效标记。仍分配两个 256K Seal4 槽，无全长 FP16 镜像。8K 实际输入、每路 128 步、三轮中位数如下（tok/s）：
+
+| 路径 | 单流 Prefill | 单流 Decode | 双流 Prefill | 双流 Decode |
+|---|---:|---:|---:|---:|
+| 关闭三行合并和有限复用 | 1,565.70 | 57.56 | 1,785.21 | 79.11 |
+| 开启两项 | **1,566.36** | **59.34** | **1,847.99** | **81.92** |
+
+候选单流 Decode 三轮为 **59.70 / 59.34 / 58.43**，双流为 **82.77 / 81.68 / 81.92**。相对同窗口对照分别 **+3.10% / +3.56%**；未拆分两个开关的单项收益，也不将连续两次进程的 Prefill 波动归因于 Decode 改动。两组各 **1,161/1,161** 个预测位置匹配同数值路径的 `ctx256fast3` 独立链，接受计数一致。候选峰值 **15,699 / 14,819 MiB**，比对照每卡多 132 MiB；28 项测试通过、1 项跳过。另行阶段诊断超时，不计入吞吐。原服务恢复，图文冒烟均通过，`NRestarts=0`。传输清单 SHA-256：`359bb3f7f171e95292fb0dbd7bfabc917592068a220ac9c24c37ed1d12b6f893`。
+
+相对[同容量、同输入的历史 llama.cpp](#双槽-256k-对照-llamacpp)，候选单流 Prefill / Decode 分别快 **345.96% / 69.47%**，双流合计分别快 **427.35% / 37.91%**。这不是同窗口比较，且 llama.cpp 用 `Q4_0`、不开 MTP。256K 是预留容量；本组未测 32K 实际输入或双槽填满，也不是 HTTP 服务基准。
+
+#### 复现双槽 Seal4 MTP 解码对照
+
+沿用上文的 CUDA 环境，确保两张卡独占。`ctx256decodeio1` 的候选和对照按以下顺序在两个进程分别运行；两组只切换三行准备／收尾合并和有限历史复用。
+
+```bash
+set -euo pipefail
+umask 077
+py=work/venv-q38/bin/python
+run=$(mktemp -d work/seal-mtp.XXXXXX)
+unset Q38_PAIR_ROWS Q38_PP_OVERLAP Q38_PP_ALGO Q38_PP_MIB CUDA_LAUNCH_BLOCKING Q38_NEXTN_REPAIR
+export Q38_PAIR_EARLY_SEND=1 Q38_PAIR_STRIPED=1 Q38_PAIR_JOIN_FFN=1 Q38_SEAL_SUFFIX_REUSE=1
+export Q38_MTP_SINGLE=1 Q38_NEXTN_TP_HEAD=1 Q38_VERIFY_SIX=1 Q38_VERIFY_SHORT=1 Q38_VERIFY_TRIPLE=1
+export Q38_SEAL_BULK=1 Q38_FULL_SOFTMAX=1 Q38_SEAL_BATCH_PREFIX=1
+export Q38_SEAL_EARLY_CODEC=1 Q38_SEAL_SUFFIX_FUSED=1
+export Q38_SEAL_NEXTN_GRAPH=1 Q38_VERIFY_SEAL_BATCH=1 Q38_SEAL_SHARE_GDN=1
+export Q38_SEAL_NEXTN_REUSE_ANCHOR=1
+args=(--seal4 --context 262144 --depth 8192 --steps 128 --rounds 3 --include-single)
+Q38_VERIFY_SEAL_IO=1 Q38_VERIFY_SEAL_HOT=2048 \
+  flock -n work/inference.lock "$py" -Bu benchmarks/q38_dual.py "${args[@]}" >"$run/candidate.jsonl"
+Q38_VERIFY_SEAL_IO=0 Q38_VERIFY_SEAL_HOT=0 \
+  flock -n work/inference.lock "$py" -Bu benchmarks/q38_dual.py "${args[@]}" >"$run/control.jsonl"
+```
+
+两份输出各包含输入摘要、两条独立单步参考、三轮单流和双流结果。核对输入与参考摘要相同、`first_mismatch` 均为 `null`、每路 `decoded=128`，再比较 `single_median` 和 `median`。复测 `ctx256decode1` 时两边都关闭锚点复用、三行准备／收尾合并和有限历史复用，对照再关掉 `Q38_SEAL_NEXTN_GRAPH` 与 `Q38_VERIFY_SEAL_BATCH`。
 
 ## 编译基线
 

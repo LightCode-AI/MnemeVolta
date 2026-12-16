@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in Tensor Core prefill over the dense Qwen3.8 FP16 KV cache.
+"""Opt-in Tensor Core prefill over Qwen3.8 FP16 KV tiles.
 
 Use the current device and ordered stream, as in q38_attn. This is not a
 bitwise replacement for gqa_scan: Q and the unnormalized weights are rounded
@@ -29,11 +29,60 @@ def _kernels():
     source = Path(__file__).resolve().parents[1] / 'cpp/qwen38/bulk.cu'
     names = {threads * vectors * 4: f'bulk_softmax<{threads},{vectors}>'
              for threads, vectors in ((128, 1), (128, 2), (128, 4), (256, 4))}
-    names.update(pack='bulk_pack', merge='bulk_merge',
+    names.update(pack='bulk_pack', merge='bulk_merge', merge_prefix='bulk_merge_prefix',
                  full_first='bulk_softmax_full<true>', full_next='bulk_softmax_full<false>')
     module = cp.RawModule(code=source.read_text(encoding='utf-8'), backend='nvrtc',
                           options=('--std=c++17',), name_expressions=tuple(names.values()))
     return {key: module.get_function(name) for key, name in names.items()}
+
+
+class _Tiles:
+    def __init__(self, rows, keys):
+        # Bucket short prefixes so successive appends reuse CuPy pool allocations.
+        capacity = min(_KEYS, 1 << (max(128, keys) - 1).bit_length())
+        self.kernels = _kernels()
+        self.packed = cp.empty((rows, 256), cp.float16)
+        self.scores = cp.empty((rows, capacity), cp.float32)
+        self.weights = cp.empty((rows, capacity), cp.float16)
+        self.partial = cp.empty((rows, 256), cp.float32)
+        self.stats = cp.empty((rows, 4), cp.float32)
+        self.handle = cp.cuda.device.get_cublas_handle()
+        cp.cuda.cublas.setStream(self.handle, cp.cuda.get_current_stream().ptr)
+
+    def pack(self, grid, q):
+        self.kernels['pack'](grid, (128,), (q, self.packed))
+
+    def tile(self, grid, k, v, offset, width, relative, first):
+        _, count, kv = grid
+        group = count * 6
+        pitch = (width + 7) // 8 * 8
+        blas, rt = cp.cuda.cublas, cp.cuda.runtime
+        op_n, op_t = blas.CUBLAS_OP_N, blas.CUBLAS_OP_T
+        f16, f32 = rt.CUDA_R_16F, rt.CUDA_R_32F
+        # CUDA 12 selects Tensor Core kernels for these FP16 x FP16 -> FP32
+        # GEMMs in default math mode, without mutating the shared handle's mode.
+        compute, algo = blas.CUBLAS_COMPUTE_32F, blas.CUBLAS_GEMM_DEFAULT
+        # Column-major S^T = K Q^T / sqrt(256). One batch per KV head, with
+        # all six query heads folded into its free dimension.
+        blas.gemmStridedBatchedEx(
+            self.handle, op_t, op_n, width, group, 256, _SCALE.ctypes.data,
+            k.data.ptr + offset, f16, kv * 256, 256,
+            self.packed.data.ptr, f16, 256, group * 256, _ZERO.ctypes.data,
+            self.scores.data.ptr, f32, pitch, group * pitch, kv, compute, algo)
+        if FULL_SOFTMAX and kv == 2 and width == _KEYS and relative + 1 >= width:
+            softmax = self.kernels['full_first' if first else 'full_next']
+            softmax((group * kv,), (256,), (self.scores, self.weights, self.stats))
+        else:
+            size = 1 << (max(512, width) - 1).bit_length()
+            self.kernels[size](grid, (256 if size == 4096 else 128,),
+                               (self.scores, self.weights, self.stats, np.int32(pitch),
+                                np.int32(width), np.int32(relative), np.int32(first)))
+        # Partial^T = V^T P^T. Never round the weighted sum to half.
+        blas.gemmStridedBatchedEx(
+            self.handle, op_n, op_n, 256, group, width, _UNSCALE.ctypes.data,
+            v.data.ptr + offset, f16, kv * 256, 256,
+            self.weights.data.ptr, f16, pitch, group * pitch, _ZERO.ctypes.data,
+            self.partial.data.ptr, f32, 256, group * 256, kv, compute, algo)
 
 
 def attention(q, k, v, pos, qg):
@@ -59,62 +108,43 @@ def attention(q, k, v, pos, qg):
     if pos < 0 or pos + m != len(k):
         raise ValueError('pass only the written KV prefix of length pos + M')
 
-    kernels = _kernels()
     queries = min(_ROWS // heads, m)
-    rows = queries * heads
-    # Bucket short prefixes so successive appends reuse CuPy pool allocations.
-    capacity = min(_KEYS, 1 << (max(128, len(k)) - 1).bit_length())
-    packed = cp.empty((rows, 256), cp.float16)
-    scores = cp.empty((rows, capacity), cp.float32)
-    weights = cp.empty((rows, capacity), cp.float16)
-    partial = cp.empty((rows, 256), cp.float32)
-    stats = cp.empty((rows, 4), cp.float32)
+    tiles = _Tiles(queries * heads, len(k))
     out = cp.empty_like(q)
 
-    blas, rt = cp.cuda.cublas, cp.cuda.runtime
-    handle = cp.cuda.device.get_cublas_handle()
-    blas.setStream(handle, cp.cuda.get_current_stream().ptr)
-    op_n, op_t = blas.CUBLAS_OP_N, blas.CUBLAS_OP_T
-    f16, f32 = rt.CUDA_R_16F, rt.CUDA_R_32F
-    # CUDA 12 selects Tensor Core kernels for these FP16 x FP16 -> FP32
-    # GEMMs in default math mode, without mutating the shared handle's mode.
-    compute, algo = blas.CUBLAS_COMPUTE_32F, blas.CUBLAS_GEMM_DEFAULT
     for begin in range(0, m, queries):
         count = min(queries, m - begin)
         grid = (6, count, kv)
-        group = count * 6
-        kernels['pack'](grid, (128,), (q[begin:], packed))
+        tiles.pack(grid, q[begin:])
         visible = pos + begin + count
         for first in range(0, visible, _KEYS):
             width = min(_KEYS, visible - first)
-            pitch = (width + 7) // 8 * 8
             offset = first * kv * 256 * k.itemsize
-            # Column-major S^T = K Q^T / sqrt(256). One batch per KV head,
-            # with all six query heads folded into its free dimension. Cache
-            # tokens are kv*256 elements apart, adjacent KV heads only 256.
-            blas.gemmStridedBatchedEx(
-                handle, op_t, op_n, width, group, 256, _SCALE.ctypes.data,
-                k.data.ptr + offset, f16, kv * 256, 256,
-                packed.data.ptr, f16, 256, group * 256, _ZERO.ctypes.data,
-                scores.data.ptr, f32, pitch, group * pitch, kv, compute, algo)
             # Even a full-width tile can contain future keys. The earliest
             # query in this group must see the last key, inclusive.
-            relative = pos + begin - first
-            if FULL_SOFTMAX and kv == 2 and width == _KEYS and relative + 1 >= width:
-                softmax = kernels['full_first' if first == 0 else 'full_next']
-                softmax((count * heads,), (256,), (scores, weights, stats))
-            else:
-                size = 1 << (max(512, width) - 1).bit_length()
-                kernels[size](grid, (256 if size == 4096 else 128,),
-                              (scores, weights, stats, np.int32(pitch), np.int32(width),
-                               np.int32(relative), np.int32(first == 0)))
-            # Partial^T = V^T P^T. Never round the weighted sum or the running
-            # accumulator to half. The last merge also normalizes and gates.
-            blas.gemmStridedBatchedEx(
-                handle, op_n, op_n, 256, group, width, _UNSCALE.ctypes.data,
-                v.data.ptr + offset, f16, kv * 256, 256,
-                weights.data.ptr, f16, pitch, group * pitch, _ZERO.ctypes.data,
-                partial.data.ptr, f32, 256, group * 256, kv, compute, algo)
-            kernels['merge'](grid, (128,), (partial, stats, qg[begin:], out[begin:],
-                                           np.int32(first == 0), np.int32(first + width == visible)))
+            tiles.tile(grid, k, v, offset, width, pos + begin - first, first == 0)
+            # The last merge also normalizes and gates.
+            tiles.kernels['merge'](grid, (128,), (tiles.partial, tiles.stats, qg[begin:], out[begin:],
+                                                 np.int32(first == 0), np.int32(first + width == visible)))
     return out
+
+
+def _prefix(q, length, gather, partial, stats):
+    """Seed the Seal4 suffix scan; caller supplies 128 Q rows with splits=1.
+
+    `gather(first, until)` produces contiguous FP16 K/V views of only those
+    keys, each visible to every query. A single tile buffer may be reused on
+    the current stream. Output is unnormalized, including FP32 peak and mass.
+    """
+    m, channels = q.shape
+    heads = channels // 256
+    grid = (6, m, heads // 6)
+    tiles = _Tiles(m * heads, length)
+    tiles.pack(grid, q)
+    for first in range(0, length, _KEYS):
+        until = min(first + _KEYS, length)
+        width = until - first
+        k, v = gather(first, until)
+        tiles.tile(grid, k, v, 0, width, width - 1, first == 0)
+        tiles.kernels['merge_prefix'](grid, (128,), (tiles.partial, tiles.stats, partial, stats,
+                                                    np.int32(first == 0), np.int32(until == length)))

@@ -157,3 +157,19 @@ extern "C" __global__ void bulk_merge(const float *partial, const float4 *stats,
         out[idx] = y;
     }
 }
+
+// Hand off a single partition to gqa_scan(resume=true). Keep the numerator
+// unnormalized and translate packed rows to [query token, query head].
+extern "C" __global__ void bulk_merge_prefix(const float *partial, const float4 *stats,
+                                             float *out, float2 *scan_stats, int first, int last) {
+    const int src = packed_row(), dst = token_row();
+    const float4 stat = stats[src];
+    if (last && !threadIdx.x) scan_stats[dst] = make_float2(stat.x, stat.y);
+    #pragma unroll
+    for (int d = threadIdx.x; d < 256; d += 128) {
+        const int idx = dst * 256 + d;
+        float y = partial[src * 256 + d];
+        if (!first) y += stat.z * out[idx];
+        out[idx] = y;
+    }
+}

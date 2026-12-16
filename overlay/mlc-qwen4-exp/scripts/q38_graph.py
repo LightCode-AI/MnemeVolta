@@ -11,12 +11,15 @@ from copy import copy
 import operator
 import os
 from pathlib import Path
+from weakref import ref
 
 import cupy as cp
 import numpy as np
 
 from q38_dyn import DynamicGQA
+from q38_dyn_seal import DynamicSealGQA, SealGQA
 from q38_model import HIDDEN, _norm, _project
+from q38_seal import _WINDOW as _SEAL_WINDOW
 
 
 COMPACT = False
@@ -78,7 +81,7 @@ class _Exchange:
 
 
 class _Rank:
-    def __init__(self, target, rank, mail, inputs, compact):
+    def __init__(self, target, rank, mail, inputs, compact, seal_depth=None):
         self.device = target.devices[rank]
         self.ready = cp.cuda.Event(disable_timing=True)
         self.stream = cp.cuda.Stream(non_blocking=True)
@@ -107,7 +110,11 @@ class _Rank:
             for original in target.groups[rank]:
                 layer = copy(original)
                 if layer.full:
-                    shared = DynamicGQA(original.attention, self._pos, shared=shared)
+                    if isinstance(original.attention, SealGQA):
+                        shared = DynamicSealGQA(original.attention, self._pos,
+                                                shared=shared, depth=seal_depth)
+                    else:
+                        shared = DynamicGQA(original.attention, self._pos, shared=shared)
                     layer.attention = shared
                 else:
                     # Keep live GDN state pointers for capture but not its Python
@@ -118,8 +125,8 @@ class _Rank:
 
     def _capture(self):
         # Warmup can run in the middle of a sequence. The position sentinel
-        # disables all DynamicGQA cache reads/writes. One throwaway GDN stands
-        # in for all recurrent layers. Neither rank waits for a peer here.
+        # disables dynamic attention cache reads/writes. One throwaway GDN
+        # stands in for all recurrent layers. Neither rank waits for a peer here.
         warm = []
         dummy = None
         for layer in self._layers:
@@ -159,12 +166,20 @@ class _Rank:
                        rt.memcpyDeviceToHost, self.stream.ptr)
 
 
+def _seal_depth(pos, context):
+    """Exclusive replay depth: grow 8K, 16K, ... up to actual capacity."""
+    windows = pos // _SEAL_WINDOW
+    return min(context, _SEAL_WINDOW << windows.bit_length())
+
+
 class DecodeGraph:
-    """Capture once, even after prefill. Reset the target normally, not the mail.
+    """Capture even after prefill. Reset the target normally, not the mail.
 
     step updates the original layers' .pos fields; the caller advances the
     target's position only after a successful return. A failed replay must not
     fall back to eager execution: the recurrent state may already have changed.
+    Seal4 keeps only one depth bucket's graphs alive; changing buckets on a
+    synchronized step boundary replaces both graphs, not the live KV or GDN.
     """
 
     def __init__(self, target):
@@ -175,19 +190,32 @@ class DecodeGraph:
             raise RuntimeError('TP2 graphs require asynchronous CUDA launches')
         self._context = target.context
         self._states = tuple(layer.attention for group in target.groups for layer in group)
+        self._seal = any(isinstance(state, SealGQA) for state in self._states)
+        self._target = ref(target) if self._seal else None
         self._failed = False
         self.compact = bool(COMPACT)  # both ranks must capture the same wire format
         with target.devices[0]:
-            mail = _mailbox(self.compact)
             self._inputs = _pinned(HIDDEN + 4, np.float32)
             self._inputs.fill(0)
             self._pos = self._inputs[:4].view(np.int32)
-            self._pos.fill(-1)
         self._ranks = []
+        self._depth = None
+        self._capture(target, _seal_depth(target.position, self._context) if self._seal else None)
+
+    def _capture(self, target, depth):
+        # Previous replays drain both streams before returning. Drop their
+        # graph/pool owners first, and use a fresh mailbox for fresh epochs.
+        while self._ranks:
+            with self._ranks[-1].device:
+                self._ranks.pop()
+        self._pos.fill(-1)
+        with target.devices[0]:
+            mail = _mailbox(self.compact)
         for r, device in enumerate(target.devices):
             with device:
                 cp.cuda.get_current_stream().synchronize()  # pending weight uploads, reset, etc.
-                self._ranks.append(_Rank(target, r, mail, self._inputs, self.compact))
+                self._ranks.append(_Rank(target, r, mail, self._inputs, self.compact, depth))
+        self._depth = depth
 
     def hidden(self, rank):
         """Live post-FFN residual before output normalization, until the next replay."""
@@ -204,11 +232,21 @@ class DecodeGraph:
         if (not isinstance(x0, cp.ndarray) or x0.device.id != 0 or x0.shape != (1, HIDDEN)
                 or x0.dtype != cp.float32 or not x0.flags.c_contiguous):
             raise ValueError('Expected one contiguous FP32 embedding on device 0')
-        self._pos.fill(pos)
         if positions is not None:
             if (not isinstance(positions, np.ndarray) or positions.shape != (1, 3)
                     or positions.dtype != np.int32):
                 raise ValueError('Expected one host int32 RoPE triple')
+        if self._seal:
+            depth = _seal_depth(pos, self._context)
+            if depth != self._depth:
+                target = self._target()
+                if target is None:
+                    raise RuntimeError('Seal4 graph owner was released')
+                self._failed = True
+                self._capture(target, depth)
+                self._failed = False
+        self._pos.fill(pos)
+        if positions is not None:
             self._pos[1:] = positions[0]
 
         left, right = self._ranks

@@ -63,7 +63,7 @@ def _aligned_fp32(a, shape):
     import cupy as cp
 
     return (isinstance(a, cp.ndarray) and a.device.id == 0 and a.shape == shape
-            and a.dtype == cp.float32 and a.flags.c_contiguous and not a.data.ptr % 16)
+            and a.dtype == cp.float32 and a.flags.c_contiguous and a.data.ptr % 16 == 0)
 
 
 def _linear(x, matrix):
@@ -81,7 +81,6 @@ class NextN:
 
     def __init__(self, target, reader):
         import cupy as cp
-        from q38_attn import GQA
 
         block = _layout(reader)
         self.context = operator.index(target.context)
@@ -108,19 +107,42 @@ class NextN:
             self._heads = left, _weights(_shard(output, 'output.weight', 1))
         self._w = {name: _weights(t)[0] if t.tensor_type.name == 'F32' else _weights(t)
                    for name, t in block.items()}
-        self._kv = [GQA(self.context) for _ in range(2)]
+        self._kv = self._make_kv()
         self._pending = cp.zeros((2, HIDDEN), cp.float32)
         self.pos = [0, 0]
         self._append_kv, self._repair_kv = _append_kernels()
-        self._graph = target.use_graph
+        self._graph = self._use_graph(target)
         self._steps = {}
         self._proposal = None
         # Repacking an unaligned row could switch q38_fuse.norm's reduction.
-        self.repair_enabled = (os.environ.get('Q38_NEXTN_REPAIR') == '1' and self._graph
-                               and HIDDEN == 5120 and _aligned_fp32(self._pending, (2, HIDDEN))
-                               and all(_aligned_fp32(w, (HIDDEN,)) for w in (
-                                   self._output_norm, self._w['nextn.enorm.weight'],
-                                   self._w['nextn.hnorm.weight'], self._w['attn_norm.weight'])))
+        self.repair_enabled = (
+            os.environ.get('Q38_NEXTN_REPAIR') == '1' and self._graph and _fp32_vector()
+            and HIDDEN == 5120 and _aligned_fp32(self._pending, (2, HIDDEN))
+            and all(_aligned_fp32(w, (HIDDEN,)) for w in (
+                self._output_norm, self._w['nextn.enorm.weight'], self._w['nextn.hnorm.weight'],
+                 self._w['attn_norm.weight'])))
+
+    def _make_kv(self):
+        from q38_attn import GQA
+
+        return [GQA(self.context) for _ in range(2)]
+
+    def _use_graph(self, target):
+        return target.use_graph
+
+    def _append_prefill(self, kv, k, v, pos):
+        import numpy as np
+
+        self._append_kv((28, len(k)), (128,),
+                        (k, v, self._w['attn_k_norm.weight'], kv.k_cache, kv.v_cache, np.int32(pos)))
+
+    def _make_step(self, slots):
+        return _Step(self, slots)
+
+    def _get_step(self, slots):
+        if slots not in self._steps:
+            self._steps[slots] = self._make_step(slots)
+        return self._steps[slots]
 
     def _slot(self, slot):
         import cupy as cp
@@ -159,7 +181,6 @@ class NextN:
         """Append prompt rows; h is output-normalized *before* shifting by one."""
         self._proposal = None
         import cupy as cp
-        import numpy as np
         from q38_fuse import norm
 
         slot, ids = self._slot(slot), self._ids(ids)
@@ -178,8 +199,7 @@ class NextN:
             prev = carry if len(part) == 1 else cp.concatenate((carry, main[:-1]))
             packed = cp.asarray(self.embedding[0][part], blocking=True)
             _, _, k, v = self._prefix(packed, prev)
-            self._append_kv((28, len(part)), (128,),
-                (k, v, self._w['attn_k_norm.weight'], kv.k_cache, kv.v_cache, np.int32(pos + first)))
+            self._append_prefill(kv, k, v, pos + first)
             carry = main[-1:]
         self._pending[slot] = carry[0]  # own the row even if target storage is reused
         self.pos[slot] = pos + len(ids)
@@ -197,9 +217,7 @@ class NextN:
         tokens = self._ids(tokens)
         if len(tokens) != len(slots) or any(not 1 <= self.pos[s] <= self.context - 2 for s in slots):
             raise ValueError('Need one anchor, a committed prefix and two free KV rows per slot')
-        if slots not in self._steps:
-            self._steps[slots] = _Step(self, slots)
-        step = self._steps[slots]
+        step = self._get_step(slots)
         proposals = step.propose(self, tokens)
         if (step.repair is not None and _fp32_vector()
                 and all(self.pos[s] <= self.context - 3 for s in slots)):
@@ -232,7 +250,8 @@ class NextN:
         counts = tuple(map(operator.index, counts))
         if (proposal != (slots, tuple(self.pos), rows) or len(counts) != len(slots)
                 or any(not 1 <= n <= 3 for n in counts) or not _fp32_vector()
-                or cp.cuda.runtime.getDevice() != 0 or not _aligned_fp32(raw_hidden, (3 * len(slots), HIDDEN))):
+                or cp.cuda.runtime.getDevice() != 0
+                or not _aligned_fp32(raw_hidden, (3 * len(slots), HIDDEN))):
             return False
         self._steps[slots].repair.launch(self, rows, counts, raw_hidden)
         for slot, n in zip(slots, counts, strict=True):
@@ -410,14 +429,13 @@ class _Step:
 
     def __init__(self, model, slots):
         import cupy as cp
-        from q38_dyn import DynamicGQA
 
         self.slots = slots
         n = len(slots)
         self._packed = cp.zeros((n, model.embedding[0].shape[1]), cp.uint8)
         self._h = cp.zeros((n, HIDDEN), cp.float32)
         self._pos = cp.full((n, 4), -1, cp.int32)
-        self._views = [DynamicGQA(model._kv[s], self._pos[i]) for i, s in enumerate(slots)]
+        self._views = self._make_views(model, slots)
         self._head = (_TPHead(model, self._h) if model._tp_head
                       else _Head(self._h, model._heads, model.active_vocab))
         self._graph = None
@@ -428,7 +446,15 @@ class _Step:
             # Never reuse an anchor captured under a different dot mode, even
             # if a caller later restores the singleton projection settings.
             if model.repair_enabled and _fp32_vector():
-                self.repair = _Repair(model, slots)
+                self.repair = self._make_repair(model)
+
+    def _make_repair(self, model):
+        return _Repair(model, self.slots)
+
+    def _make_views(self, model, slots):
+        from q38_dyn import DynamicGQA
+
+        return [DynamicGQA(model._kv[s], self._pos[i]) for i, s in enumerate(slots)]
 
     def _body(self, model):
         import cupy as cp
@@ -452,6 +478,10 @@ class _Step:
         if not model._tp_head:
             self._head.run()  # keep the serial fallback in the predictor graph
 
+    def _set_positions(self, model, step):
+        for i, slot in enumerate(self.slots):
+            self._pos[i].fill(model.pos[slot] + step)
+
     def propose(self, model, tokens):
         import cupy as cp
         import numpy as np
@@ -461,8 +491,7 @@ class _Step:
         predictions = []
         for step in range(2):
             self._packed.set(model.embedding[0][tokens])
-            for i, slot in enumerate(self.slots):
-                self._pos[i].fill(model.pos[slot] + step)
+            self._set_positions(model, step)
             if self._graph is None:
                 self._body(model)
             else:

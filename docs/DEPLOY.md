@@ -93,6 +93,8 @@ QV_PORT=8092 python3 deploy/check.py --profile qwen38-tp --execution mtp2 --cont
 
 可在启动前设置 `Q38_MTP_SINGLE=1`。这仍是双槽服务，但当另一槽空闲且剩余输出预算至少为三个 token 时，当前请求也能用原生 MTP=2。两个槽各自预热一张三行验证图，会占用额外显存。若另一槽仍在预填充，或预算不足，则回退到逐步解码。`Q38_NEXTN_TP_HEAD=1` 让 NextN 使用两张卡上已有的输出头分片，不再把第二个分片额外复制到 GPU 0。两项均默认关闭，回退时取消对应环境变量并重启该服务。
 
+**双槽 256K Seal4 + MTP=2 是[命令行实验基准](Q38_COMPARE.md#seal4-decode-对照与当前结论)，不是服务配置。** HTTP `mtp2` 仍只接受上文的 FP16 容量；HTTP 的 256K Seal4 仍是下文的单槽模式。
+
 ### 27B 长缓存和单图
 
 先停下旧实例，沿用终端 A 的 CUDA 环境。下例同时开启 256K Seal4 和单图，需先下载 [27B 专用 F16 投影器](BUILD.md#27b-单图权重)。不需要图片时同时去掉 `QV_VISION=1` 和 `--image`；按层运行时两端都把 `qwen38-tp` 换成 `qwen38`。

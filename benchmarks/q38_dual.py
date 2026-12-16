@@ -231,7 +231,8 @@ def paired(target, prompts, steps, *, serial_prefill=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', type=Path, default=ROOT / 'work/qwen38')
-    parser.add_argument('--context', type=int, choices=PAIR_CONTEXTS, default=36864)
+    parser.add_argument('--context', type=int, choices=(*PAIR_CONTEXTS, 262144), default=36864)
+    parser.add_argument('--seal4', action='store_true', help='experimental two-slot 256K Seal4 target and draft')
     parser.add_argument('--depth', type=int, nargs='+', default=[8192, 32768])
     parser.add_argument('--steps', type=int, default=128)
     parser.add_argument('--rounds', type=int, default=3)
@@ -242,6 +243,8 @@ def main():
     parser.add_argument('--include-single', action='store_true',
                         help='also measure native MTP=2 with just the first slot active')
     args = parser.parse_args()
+    if args.seal4 != (args.context == 262144) or (args.seal4 and args.ablate):
+        parser.error('256K requires --seal4; Seal4 does not support ablation here')
     if args.include_single and (os.environ.get('Q38_MTP_SINGLE') != '1' or args.ablate or args.breakdown):
         parser.error('--include-single requires Q38_MTP_SINGLE=1 without ablation or instrumentation')
     if args.ablate and args.breakdown:
@@ -254,7 +257,11 @@ def main():
             'V100' in str(cp.cuda.runtime.getDeviceProperties(i)['name']) for i in (0, 1)):
         parser.error('Requires two dedicated V100s')
     tok, tensors, reader = inputs(args.model, with_reader=True)
-    target = PairedTP(tensors, reader, context=args.context)
+    if args.seal4:
+        from q38_seal_pair import PairedSealTP
+        target = PairedSealTP(tensors, reader, context=args.context)
+    else:
+        target = PairedTP(tensors, reader, context=args.context)
     del reader, tensors
     target.warmup()
     engines = [target]
@@ -266,7 +273,7 @@ def main():
             control.reset(i)
         engines.append(control)
     counters = instrumentation(target) if args.breakdown else {}
-    emit(event='ready', context=args.context, kv='fp16', slots=2, tp=2, mtp=2,
+    emit(event='ready', context=args.context, kv='seal4' if args.seal4 else 'fp16', slots=2, tp=2, mtp=2,
          chunk=target.chunk, tile=int(os.environ.get('Q38_PAIR_ROWS', '512')),
          solo_mtp=target.single_mtp, tp_head=target.draft._tp_head,
          verify_scan=os.environ.get('Q38_VERIFY_SCAN') or 'default',
@@ -277,7 +284,16 @@ def main():
          joined_ffn=os.environ.get('Q38_PAIR_JOIN_FFN') == '1',
          full_softmax=os.environ.get('Q38_FULL_SOFTMAX') == '1',
          triple=target.verifier.triple,
-         nextn_repair=target.draft.repair_enabled,
+          nextn_repair=target.draft.repair_enabled,
+          nextn_graph=target.draft._graph,
+          seal_verify_batch=args.seal4 and os.environ.get('Q38_VERIFY_SEAL_BATCH') == '1',
+          seal_verify_io=args.seal4 and all(os.environ.get(key) == '1' for key in
+                                           ('Q38_VERIFY_SEAL_BATCH', 'Q38_VERIFY_SEAL_IO')),
+          seal_verify_hot=int(os.environ.get('Q38_VERIFY_SEAL_HOT', '0'))
+          if args.seal4 and os.environ.get('Q38_VERIFY_SEAL_BATCH') == '1' else 0,
+          seal_shared_snapshots=target._snapshot_arena is not None,
+          seal_prefill={name: os.environ.get('Q38_SEAL_' + name) == '1' for name in
+                        ('BULK', 'BATCH_PREFIX', 'EARLY_CODEC', 'SUFFIX_FUSED', 'SUFFIX_REUSE')} if args.seal4 else None,
          kv_bytes=target.cache_bytes_by_gpu, task=args.task, steps=args.steps,
          rounds=args.rounds, serial_prefill=args.serial_prefill, breakdown=args.breakdown, ablate=args.ablate)
     failed = False
@@ -287,6 +303,12 @@ def main():
             raise RuntimeError('The two prompts must be different')
         emit(event='input', depth=depth, input_sha256=list(map(digest, prompts)))
         refs = independent(target, prompts, args.steps)
+        if args.seal4:
+            # Prime depth-dependent captures outside timing. Three steps are
+            # enough to invoke the graph once even if both proposals match.
+            if args.include_single:
+                single(target, prompts[0], 3)
+            paired(target, prompts, 3, serial_prefill=args.serial_prefill)
         results = {e.mtp_width: [] for e in engines}
         solo_results = []
         for trial in range(args.rounds):
