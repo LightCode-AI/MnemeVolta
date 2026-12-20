@@ -7,7 +7,7 @@
 <p align="center"><strong>让老显卡跑好新模型。</strong></p>
 
 <p align="center">
-  <a href="#性能对比">性能对比</a> · <a href="#快速开始">快速开始</a> · <a href="#单图对话">单图对话</a> · <a href="docs/BUILD.md">构建指南</a> · <a href="docs/DEPLOY.md">部署与 API</a> · <a href="docs/ROADMAP.md#模型适配">模型路线图</a>
+  <a href="#性能对比">性能对比</a> · <a href="docs/PERFORMANCE.md#双路完整-512k">双路 512K</a> · <a href="docs/DECODE8.md">八路解码</a> · <a href="#快速开始">快速开始</a> · <a href="#单图对话">单图对话</a> · <a href="docs/BUILD.md">构建指南</a> · <a href="docs/DEPLOY.md">部署与 API</a>
 </p>
 
 MnemeVolta 是面向老一代 GPU 的本地推理引擎。我们希望你用手里的显卡和今天的小模型，就能完成几个月前还需要旗舰大模型的任务。
@@ -17,6 +17,29 @@ MnemeVolta 是面向老一代 GPU 的本地推理引擎。我们希望你用手�
 接下来，我们计划适配 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) 等稠密模型，并持续跟进新一代小模型。
 
 ## 性能对比
+
+### 双路长文本与八路生成
+
+两张 V100-SXM2 16 GB 使用 Unsloth UD-Q4_K_M，读完两份各 **524,288 个 token** 的不同文本，双路预填充合计 **2,791.27 tok/s**。三轮中位耗时 **375.66 秒**，比同机未分片单轮（2,435.97 tok/s）节省 **54.79 秒**，吞吐提升 **14.59%**。
+
+三轮合计吞吐范围为 2,754.75–2,917.55 tok/s，每轮 2,048 个块末预测均与对照一致。两个槽按 512 个 token 交替读入，双卡从每路 64K 开始分担稀疏注意力选组。填满时只测预填充，继续生成需要提前留出位置。
+
+八路文本引擎支持请求换序、暂停、退出与补位。下表为各路实际输入后再生成 128 步的解码中位数，单位 tok/s。每个请求都有自己的 KV 与循环状态。
+
+| 权重 | 每路输入 | 八路合计 | 平均每路 | 出字间隔 P95 |
+|---|---:|---:|---:|---:|
+| Unsloth UD-Q4_K_M | 512 | **505.93** | 63.24 | 16.65 ms |
+| AtomicChat v6 AD-Q4_K_M | 512 | **505.33** | 63.17 | 16.68 ms |
+| Unsloth UD-Q4_K_M | 8K | 463.03 | 57.88 | 18.02 ms |
+| AtomicChat v6 AD-Q4_K_M | 8K | 467.05 | 58.38 | 17.89 ms |
+
+同一套 Unsloth 权重，八路各 8K / 32K 的合计预填充三轮中位数为 **3,183 / 3,089 tok/s**。八路各 128K 实测一轮 **2,839 tok/s**。八路逐槽预填充，生成阶段合批。以上是 v2 文本引擎测量，默认 HTTP 服务仍使用原双槽图文配置。
+
+[性能报告与逐轮数据](docs/PERFORMANCE.md#双路完整-512k) · [准备 v2 权重](docs/BUILD.md#可选的-v2-双分片文本构建) · [双槽预填充复测](docs/BUILD.md#双槽分片预填充) · [八路解码复测](docs/DECODE8.md)
+
+### 双槽图文配置的历史 8K 对照
+
+以下沿用 2026-12-16 的 8K 基准。两套引擎的预留容量不同，表中没有用新版长输入速度与 llama.cpp 的短输入速度混算。
 
 - **硬件**：2 × Tesla V100-SXM2 16 GB，64 GiB 主存
 - **权重**：[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [Unsloth GGUF `UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M)
@@ -31,7 +54,7 @@ MnemeVolta 是面向老一代 GPU 的本地推理引擎。我们希望你用手�
 | [llama.cpp `c0bdc41`](docs/LLAMA.md) | 2 × 256K | 1,763.25 | 70.33 | 1,756.26 | 112.17 |
 | **吞吐提升** | — | **+82.19%** | **+116.74%** | **+81.39%** | **+115.41%** |
 
-MnemeVolta 的四列来自同一次[公开基准驱动](docs/PERFORMANCE.md#运行自己的输入)运行。同窗口用独立驱动复测，单流 Prefill 为 3,156.96 tok/s；以上是中位数，不是每轮的速度下限。
+本表 MnemeVolta 的四列来自同一次[公开基准驱动](docs/PERFORMANCE.md#运行自己的输入)运行。同窗口用独立驱动复测，单流 Prefill 为 3,156.96 tok/s。
 
 [测试方法与 32K 结果](docs/PERFORMANCE.md#双槽-512k-引擎性能) · [带图测试](docs/PERFORMANCE.md#带图如何计时) · [同容量对照](docs/LLAMA.md)
 

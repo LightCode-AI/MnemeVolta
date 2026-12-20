@@ -58,7 +58,7 @@ def validate_private_content(data: dict) -> None:
 
     allowed = {
         "schema_version", "measurement_scope", "legacy_deployment", "runs", "http_check", "quality_evaluation",
-        "paired_decode", "volta_boost", "volta_boost2", "volta_boost3",
+        "paired_decode", "volta_boost", "volta_boost2", "volta_boost3", "text_tp2",
     }
     exact_keys(data, allowed, "root")
     require(data["schema_version"] == 2, "expected results schema 2")
@@ -289,6 +289,65 @@ def validate_volta_boost(data: dict, section: str) -> None:
             "volta_boost: expected one prefill prediction and 128 decode steps per chain")
 
 
+def validate_text_tp2(run: dict) -> None:
+    """Only numeric trial evidence, never prompts, predictions, fingerprints or logs."""
+    def vector(values, n, label):
+        require(isinstance(values, list) and len(values) == n, label)
+        require(all(0 < finite_number(v, label) < 2000 for v in values), label)
+
+    def rate(times, tokens, expected, label):
+        require(round(statistics.median(tokens / x for x in times), 2) == finite_number(expected, label),
+                label + " stale median")
+
+    exact_keys(run, {"dual512", "decode8", "prefill8", "dynamic"}, "text_tp2")
+    dual = run["dual512"]
+    exact_keys(dual, {"inputs_per_slot", "baseline_s", "sharded_s", "baseline_tok_s", "sharded_tok_s",
+                      "shards_per_rank", "witnessed_tiles_per_rank", "checked_blocks", "peak_mib",
+                      "prefix_tokens", "mailbox_bytes", "q8_bytes", "baseline_segments_s",
+                      "sharded_segments_s", "excluded_progress_per_slot"}, "dual512")
+    require(dual["excluded_progress_per_slot"] == [491520], "excluded partial trial")
+    require(dual["inputs_per_slot"] == 524288 and dual["prefix_tokens"] == 65536 and
+            dual["mailbox_bytes"] == 13242368 and dual["q8_bytes"] == 581427200, "dual512 layout")
+    require(dual["shards_per_rank"] == 2 * 10 * 3 * (524288 - 65536) // 512 and
+            dual["witnessed_tiles_per_rank"] == 26880 and dual["checked_blocks"] == 2048,
+            "dual512 coverage")
+    require(type(dual["peak_mib"]) is int and 15000 <= dual["peak_mib"] <= 16384, "peak memory")
+    for key in ("baseline", "sharded"):
+        n = 1 if key == "baseline" else 3
+        vector(dual[key + "_s"], n, key)
+        rate(dual[key + "_s"], 1048576, dual[key + "_tok_s"], key)
+        segments = dual[key + "_segments_s"]
+        require(isinstance(segments, list) and len(segments) == n, key + " missing trials")
+        for parts, total in zip(segments, dual[key + "_s"]):
+            vector(parts, 4, key + " 128K intervals")
+            require(math.isclose(sum(parts), total, abs_tol=1e-6), key + " inconsistent split times")
+    dec = run["decode8"]
+    profiles = {"unsloth_512": 5, "unsloth_8192": 5, "atomic_512": 5, "atomic_8192": 3}
+    exact_keys(dec, set(profiles), "eight-way cases")
+    for key, n in profiles.items():
+        case = dec[key]
+        exact_keys(case, {"base_s", "optimized_s", "base_tok_s", "optimized_tok_s",
+                          "p95_ms", "steps_each", "checked_per_round"}, key)
+        require(case["steps_each"] == 128 and case["checked_per_round"] == 8 * 128, key)
+        for tag in ("base", "optimized"):
+            vector(case[tag + "_s"], n, tag)
+            rate(case[tag + "_s"], 1024, case[tag + "_tok_s"], key)
+        vector(case["p95_ms"], n, key)
+    pp = run["prefill8"]
+    exact_keys(pp, {"short", "continuous", "split", "long"}, "prefill8")
+    for key, depth in {"short": 8192, "continuous": 32768, "split": 32768, "long": 131072}.items():
+        item = pp[key]
+        exact_keys(item, {"input_per_slot", "seconds", "tok_s"}, key)
+        require(item["input_per_slot"] == depth, key)
+        vector(item["seconds"], 1 if key == "long" else 3, key)
+        rate(item["seconds"], 8 * depth, item["tok_s"], key)
+    exact_keys(run["dynamic"], {"unsloth", "atomic"}, "dynamic")
+    for item in run["dynamic"].values():
+        exact_keys(item, {"anchors", "decode_positions", "logit_positions", "active_vocab"}, "dynamic")
+        require(item == {"anchors": 16, "decode_positions": 869, "logit_positions": 144,
+                         "active_vocab": 248077}, "dynamic test coverage")
+
+
 def main() -> int:
     try:
         data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
@@ -298,6 +357,7 @@ def main() -> int:
         validate_runs(data["runs"])
         validate_http(data)
         validate_paired(data)
+        validate_text_tp2(data["text_tp2"])
         for section in ('volta_boost', 'volta_boost2', 'volta_boost3'):
             validate_volta_boost(data, section)
         quality = data["quality_evaluation"]

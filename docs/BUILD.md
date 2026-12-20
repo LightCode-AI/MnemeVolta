@@ -74,6 +74,8 @@ printf '%s\n' "${HF_REV:?请先确认官方配置的提交号}" > work/input/hf-
 ln work/input/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-0000{1,2}-of-00002.gguf work/input/gguf/
 ```
 
+**打包流程二选一。** 复测双路 512K 分片或八路解码请直接跳到 [v2 双分片文本构建](#可选的-v2-双分片文本构建)。默认图文服务使用下方命令。两种流程都会创建 `work/model/`，并拒绝覆盖已有模型。
+
 已有输入时，确认 `work/input/hf/` 内保留 `tokenizer-compat/` 子目录，`work/input/gguf/` 内的两个文件名与 [gguf.sha256](../build/gguf.sha256) 一致即可。让 PLE 分片和 `work/` 在同一文件系统上。下列命令从本地读取，不再从 Hub 下载：
 
 ```bash
@@ -85,6 +87,23 @@ bash build/pack.sh
 `--check` 检查输入大小、tokenizer、GGUF 头、TP2 词表分片和 FP32 缓存写入，不读完整载荷或校验文件摘要。正式打包由 `scripts/qwen4_native_gguf_pack.py` 按 [gguf.sha256](../build/gguf.sha256) 核验两份输入后写出新目录 `work/model/`。配置生成阶段的 `q4f16_1` 仅是打包器需要的临时标签；没有运行常规 `convert_weight`。主量化矩阵保留 GGML 块，按秩重排并附加行、列索引；非量化参数按图的数据类型转换，GDN 的 `A_log`、`dt_bias` 为 FP32。排除 MTP 头。第二份 GGUF 是 IQ4_NL PLE 主机表，以硬链接保留，**不要原地修改任一链接**。
 
 检查点包含 `gguf-native-layout.json`、`mlc-chat-config.json`、`mlc-disk-tables.json`、`tokenizer.json`、PLE 及 `shard-0/`、`shard-1/`。每秩缓存预期 11,969,606,916 字节；embedding 和 LM head 均为每秩 124,160 行。编图必须使用这次正式打包的布局，不能使用预检布局。
+
+### 可选的 v2 双分片文本构建
+
+默认的无参数打包流程仍供原双槽服务和视觉测试使用。以下 v2 流程用于独立的双槽预填充和八路解码基准。它不启动 HTTP 服务。每套权重单独准备一个新的构建目录，并保留前面相同的 Qwen 官方配置和 tokenizer。不要把一套模型的 PLE、缓存或计算图交给另一套。
+
+在 `work/input/gguf/` 放入所选清单中标明的两份完整 GGUF。支持 [Unsloth UD-Q4_K_M](../build/weights/unsloth.json) 和 [AtomicChat v6 AD-Q4_K_M](../build/weights/atomic-v6.json)。清单包含仓库、固定修订号、文件名和 SHA-256。相同的整包量化标签并不保证各层类型相同。Unsloth 的 PLE 用 IQ4_NL，每行 72 字节。AtomicChat 的 PLE 用 Q5_0，每行 88 字节。
+
+```bash
+# 二选一。以下示例沿用前面下载的 Unsloth 分片。
+manifest=build/weights/unsloth.json
+# manifest=build/weights/atomic-v6.json
+bash build/pack.sh --weights "$manifest" --check
+bash build/pack.sh --weights "$manifest"
+.venv/bin/python build/prepare.py --verify-model
+```
+
+检查阶段会验证头、张量形状和主机查表布局。正式打包还会核对两份完整文件的摘要。接着按[第 5 节](#5-在双卡上编图并核验)编图，图中包含打包后的布局摘要。v2 默认不预排 Q8，下面的独立基准脚本会显式请求预排，最终选择取决于两卡中较小的空闲量。
 
 ### 可选的 F16 视觉权重
 
@@ -107,11 +126,27 @@ bash build/graph.sh
 sha256sum -c work/graph/BUILD.sha256
 ```
 
-[graph.sh](../build/graph.sh) 检查两张可见卡都是 SM70，再以逻辑 `cuda:1` 推导编译目标。默认 `optimized` 导出单行和双行解码入口，检查 GDN、共享专家、路由、MoE 输出以及跨卡求和与残差写回的融合符号。贪心选词仍使用完整词表归约，不走分卡局部 top-1，也不加载草稿模型。关闭通用 IPC all-reduce、FlashInfer 和 CUTLASS；`cublas_gemm=0` 不禁用原生运行库里的 cuBLAS 路径。
+[graph.sh](../build/graph.sh) 检查两张可见卡都是 SM70，再以逻辑 `cuda:1` 推导编译目标。组合版 `optimized` 生成单行、双行、四行和八行解码入口，另含八路局部词表入口。默认保留完整词表归约，八槽调度和可选开关见[八路文本解码](DECODE8.md)。关闭通用 IPC all-reduce、FlashInfer 和 CUTLASS；`cublas_gemm=0` 不禁用原生运行库里的 cuBLAS 路径。
 
 在独立构建目录可改用 `QV_OFFLINE_SM70=1 bash build/graph.sh`，指定 SM70 目标并隐藏编图进程可见的 GPU。此时跳过双卡探测，部署前仍须在目标机确认两张空闲 V100 和足够显存。
 
-**升级必须重建**：模型分片格式不变，运行库、图和服务脚本需要配套更新。默认优化配置的两个进程共享一个仅所有者可读写的 `/dev/shm` 文件：解码层间求和与输入嵌入各用独立的 64 KiB，预填充另用 8 MiB 双缓冲和 4 KiB 就绪标记。两秩映射后立即移除文件名。请在独立目录重新准备 overlay、编译运行库和图。新图目录包含 `qwen4-v100-native.so`、`kernels`、`runtime-abi` 和 `compile.log`。`runtime-abi` 由脚本生成，值为 `paired-tp2-boost3`，请勿手工修改。
+**升级时重建运行库和图。** 默认优化配置的两个工作进程共享一个仅所有者可读写的 `/dev/shm` 文件。解码求和与输入嵌入各占 64 KiB，预填充双缓冲占 8 MiB 和 4 KiB 就绪标记，宽图通信再预留 4 MiB。启用双槽分片后，在文件尾部单独追加 512 KiB。两个工作进程都映射后立即移除文件名。在独立目录重新准备 overlay、编译运行库和图。图目录中的 `runtime-abi` 由脚本生成，请勿手动更改或混用旧版库。
+
+### 双槽分片预填充
+
+在已完成 v2 打包和编图的构建目录中，用两个不同的输入文件测试。每个文件包含用空白分隔的十进制 token ID，使用构建时的分词器生成。512K 需要每份至少 524,288 个有效词号。完整槽没有后续生成空间。仅比较预填充时不加载视觉编码器，不读前缀快照，不启动服务。
+
+```bash
+args=(--input work/a.ids work/b.ids --depth 524288)
+bash deploy/prefill_bench.sh "${args[@]}" --check
+QV_TP2_PREFILL=off bash deploy/prefill_bench.sh "${args[@]}" --out work/base.json
+QV_TP2_PREFILL=mapped bash deploy/prefill_bench.sh "${args[@]}" --reference work/base.json --out work/tp2.json
+QV_TP2_PREFILL=mapped-witness bash deploy/prefill_bench.sh "${args[@]}" --reference work/base.json --out work/witness.json
+```
+
+`off` 为原始未切分路径。`mapped` 是该基准脚本的默认选项，在 65,536 个已提交位置之后以查询行为单位分工。每卡仍读自己完整的历史，交换的只有选中的组号。`mapped-witness` 在每个参与分片的注意力层独立重算所有候选位置，开销不计入正式速度。可先用 `--depth 81920` 验证穿过阈值的行为。每份报告应使用新的输出路径，参数和参考必须对应相同的输入、深度、布局和图。本地报告包含输入和预测链摘要，公开分享时只摘录汇总数字。
+
+如需从自定义驱动启用，在 `source deploy/profile.sh` 后执行 `source deploy/prefill_tp2.sh`，再创建两个工作进程和两个 512K 槽。该配置只用于独占的双槽文本引擎。八槽基准和服务入口不会自动采用它。
 
 **回退构建**：如需逐槽轮转或 DFlash2 目标函数，在另一份独立工作区把上面的编图命令换成 `QV_KERNELS=baseline bash build/graph.sh`。默认优化图不导出草稿验证及中间层采集函数。两种构建都使用本版运行库、相同的原生 GGUF 打包布局、上下文缓存和 HTTP 接口。部署与基准脚本从 `work/graph/kernels` 读取模式；启动时指定不同的 `QV_KERNELS` 会报错。
 
