@@ -26,6 +26,8 @@
 #include "mhc_pair.h"
 #include "gguf_kernels.h"
 #include <cuda_runtime.h>
+#include <cstdlib>
+#include <cstring>
 
 namespace mlc::llm::gguf_native {
 namespace mhc_pair_impl {
@@ -385,6 +387,9 @@ __device__ __noinline__ void cold_pair(const __half* x, const uint8_t* packed, i
 
 __global__ void DownPrefetch(const __half* __restrict__ x, const uint8_t* __restrict__ packed,
                              const int2* __restrict__ rows, __half* act, __half* raw) {
+  x += blockIdx.y * 2 * 8192;
+  act += blockIdx.y * 2 * 256;
+  if (raw) raw += blockIdx.y * 2 * 4;
   __shared__ PairTile tiles[2];
   const int first = blockIdx.x * kPairRows, warp = threadIdx.x / 32;
   const uint8_t* row[kPairRows];
@@ -424,6 +429,7 @@ __global__ void DownPrefetch(const __half* __restrict__ x, const uint8_t* __rest
   }
 }
 
+#include "prefetch8.cuh"
 }  // namespace mhc_pair_impl
 
 cudaError_t mhc_pair_up(const __half* act, const __half* normed, const uint8_t* packed,
@@ -435,6 +441,26 @@ cudaError_t mhc_pair_up(const __half* act, const __half* normed, const uint8_t* 
   } else {
     mhc_pair_impl::UpPrefetch<<<1024, 64, 0, stream>>>(act, normed, packed, rows, out);
   }
+  return cudaGetLastError();
+}
+
+cudaError_t mhc_down56(const __half* x, const uint8_t* packed, const int32_t* rows,
+                        int n, __half* act, __half* raw, cudaStream_t stream, int b) {
+  if (!x || !packed || !rows || !act || (n != 256 && n != 260) || (n == 260 && !raw) ||
+      b < 2 || b > 128 || (b & 1) || (uintptr_t(rows)&7) || (uintptr_t(x)&3))
+    return cudaErrorInvalidValue;
+  static const bool down8=[] {
+    const auto* s=std::getenv("MLC_DECODE8_MHC");
+    return !s || std::strcmp(s,"0");
+  }();
+  if (b==8 && down8) {
+    mhc_pair_impl::DownEight<4,4,16,8,2><<<dim3(n/4,2),512,0,stream>>>(
+        x,packed,reinterpret_cast<const int2*>(rows),act,raw);
+    return cudaGetLastError();
+  }
+  constexpr int nt = 32 * (mhc_pair_impl::kProducers + 2 * mhc_pair_impl::kPairRows);
+  mhc_pair_impl::DownPrefetch<<<dim3(n / mhc_pair_impl::kPairRows, b/2), nt, 0, stream>>>(
+      x, packed, reinterpret_cast<const int2*>(rows), act, raw);
   return cudaGetLastError();
 }
 

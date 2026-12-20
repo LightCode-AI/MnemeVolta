@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline release lint for this curated source tree, not a general secret scanner."""
 import ast
+import hashlib
 from pathlib import Path
 import re
 import sys
@@ -9,6 +10,17 @@ from xml.etree import ElementTree
 ROOT = Path(__file__).resolve().parents[1]
 OVERLAY = ROOT / 'overlay/mlc-qwen4-exp'
 TOP = {'.gitignore', '.gitattributes', 'README.md', 'LICENSE', 'NOTICE', 'CONTRIBUTING.md', 'SECURITY.md'}
+# The CUDA includes are compiled inside the two Seal4 translation units.
+# Only the two reviewed model manifests are allowed under build/weights.
+SEAL_INCLUDES = {
+    'overlay/mlc-qwen4-exp/cpp/sealkv/' + name
+    for name in ('bounded_attention.inc', 'bounded_stage.inc', 'pair51.inc',
+                 'push_attention.inc', 'push_stage.inc')
+}
+MANIFESTS = {
+    'build/weights/atomic-v6.json': 'aeaf83aedeb739f21cf7b2c4fef8eba53f524ba65608674bbc8e980d8b4bf9e5',
+    'build/weights/unsloth.json': 'd455df80818b527f851f161742fa3ee3220bbb87ff2b814f261ab812bb968f82',
+}
 ALLOWED = {
     'build': {'.sh', '.py', '.txt', '.sha256'}, 'deploy': {'.sh', '.py', '.service'},
     'docs': {'.md'}, 'tools': {'.py'}, 'benchmarks': {'.py', '.json', '.cpp'},
@@ -49,16 +61,20 @@ def check():
                     or 'url(' in value.lower() for node in svg.iter() for key, value in node.attrib.items())):
                 errors.append('expected a self-contained, path-only logo')
             continue
-        if rel.as_posix() not in TOP and path.suffix not in ALLOWED.get(rel.parts[0], set()):
+        approved = rel.as_posix() in MANIFESTS
+        if (rel.as_posix() not in TOP and rel.as_posix() not in SEAL_INCLUDES and not approved
+                and path.suffix not in ALLOWED.get(rel.parts[0], set())):
             errors.append(f'{rel}: unreviewed path or type')
         if path.suffix == '.cpp' and rel.as_posix() != 'benchmarks/llama_dual.cpp':
             errors.append(f'{rel}: unreviewed C++ driver')
-        if path.suffix == '.json' and rel.as_posix() != 'benchmarks/results.json':
+        if path.suffix == '.json' and rel.as_posix() != 'benchmarks/results.json' and not approved:
             errors.append(f'{rel}: unreviewed data file')
         if path.stat().st_size > 800_000:
             errors.append(f'{rel}: unexpected size')
             continue
         text = path.read_text(encoding='utf-8')
+        if approved and hashlib.sha256(text.encode()).hexdigest() != MANIFESTS[rel.as_posix()]:
+            errors.append(f'{rel}: changed weight manifest requires review')
         if '\x00' in text:
             errors.append(f'{rel}: binary')
         if path.suffix == '.py':
@@ -72,7 +88,7 @@ def check():
             for link in links:
                 if '://' not in link and not (path.parent / link.split('#')[0]).exists():
                     errors.append(f'{rel}: missing link {link}')
-    for name in TOP:
+    for name in TOP | SEAL_INCLUDES | set(MANIFESTS):
         if not (ROOT / name).is_file():
             errors.append(f'missing {name}')
     for name in re.findall(r'cpp/(?:gguf_native|sealkv)/[\w.]+\.cu\b',

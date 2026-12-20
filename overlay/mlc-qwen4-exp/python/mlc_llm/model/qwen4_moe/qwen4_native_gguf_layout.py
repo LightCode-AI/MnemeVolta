@@ -39,14 +39,19 @@ def type_id(tensor):
     return int(tensor.type_id if hasattr(tensor, "type_id") else tensor.tensor_type)
 
 
-def open_q4_k_m(adapter, paths, *, header_only):
-    """Open the UD-Q4_K_M main/PLE pair, without changing the IQ4_XS importer."""
+def open_q4_k_m(adapter, paths, *, header_only, ple_types=(20,), headers=None):
+    """The legacy entry point accepts only IQ4_NL. Other codecs require a verified plan."""
     if len(paths) != 2 or len({p.resolve() for p in paths}) != 2:
-        raise ValueError("Need distinct UD-Q4_K_M main and PLE GGUF shards")
+        raise ValueError("Need distinct Q4_K_M main and PLE GGUF shards")
+    if headers is not None and (not header_only or len(headers) != len(paths)):
+        raise ValueError("Cached GGUF headers are only valid for a complete preflight pair")
     gguf = None if header_only else adapter.gguf_api()
     by_split = {}
-    for path in paths:
-        reader = adapter.read_header(path) if header_only else gguf.GGUFReader(path)
+    for index, path in enumerate(paths):
+        if header_only:
+            reader = adapter.read_header(path) if headers is None else headers[index]
+        else:
+            reader = gguf.GGUFReader(path)
         if not header_only and reader.endianess != gguf.GGUFEndian.LITTLE:
             raise ValueError(f"{path}: only little-endian GGUF is supported")
         split = adapter.metadata(reader, "split.no")
@@ -57,11 +62,12 @@ def open_q4_k_m(adapter, paths, *, header_only):
     if adapter.metadata(first, "general.architecture") != adapter.ARCH or adapter.metadata(
         first, "general.file_type"
     ) != SOURCE_FILE_TYPE:
-        raise ValueError(f"Expected {adapter.ARCH} UD-Q4_K_M (GGUF file type {SOURCE_FILE_TYPE})")
+        raise ValueError(f"Expected {adapter.ARCH} Q4_K_M (GGUF file type {SOURCE_FILE_TYPE})")
     if adapter.metadata(last, "general.architecture", adapter.ARCH) != adapter.ARCH:
         raise ValueError("Conflicting architecture in second GGUF shard")
-    if len(last.tensors) != 1 or last.tensors[0].name != adapter.PLE_TENSOR or type_id(last.tensors[0]) != 20:
-        raise ValueError("Expected IQ4_NL PLE-only second shard")
+    if (len(last.tensors) != 1 or last.tensors[0].name != adapter.PLE_TENSOR or
+            type_id(last.tensors[0]) not in ple_types or type_id(last.tensors[0]) not in (20, 6)):
+        raise ValueError(f"Expected IQ4_NL or enabled Q5_0 PLE-only second shard; allowed IDs: {ple_types}")
     tensors = {t.name: t for t in first.tensors}
     if len(tensors) != len(first.tensors) or adapter.PLE_TENSOR in tensors:
         raise ValueError("Duplicate GGUF tensor name")

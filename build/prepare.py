@@ -2,6 +2,7 @@
 """为原生 GGUF 打包器生成临时 TP2 配置；不运行浮点转换或再量化。"""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -40,13 +41,30 @@ def check_model():
     for part in (chat, chat["model_config"]):
         if any(part.get(k) != v for k, v in OPTIONS.items()):
             raise ValueError("模型配置与 c512-step 不匹配")
-    validate_layout(read(MODEL / "gguf-native-layout.json"))
+    layout = read(MODEL / "gguf-native-layout.json")
+    validate_layout(layout)
+    v2 = layout['schema_version'] == 2
+    if not v2 and layout['schema_version'] != 1:
+        raise ValueError('unknown native layout version')
+    if v2:
+        info = layout['compatibility']
+        source = layout['provenance']
+        if (info['profile'] != 'qwen4-tp2-sm70-text' or info['id'] != chat.get('native_weight_id') or
+                source['id'] != info['id'] or len(layout.get('rank_index_sha256',[])) != 2 or
+                hashlib.sha256((MODEL/'tokenizer.json').read_bytes()).hexdigest() != source['tokenizer_sha256']):
+            raise ValueError('incomplete v2 layout, tokenizer or model identity mismatch')
     table, = read(MODEL / "mlc-disk-tables.json")["tables"]
+    if v2 and (table['file'] != source['shards'][1]['file'] or table['ggml_type'] != info['ple_type_id'] or
+               table['row_bytes'] != info['ple_row_bytes'] or table['rows']!=160003584 or table['dim']!=128):
+        raise ValueError('PLE layout does not match source')
     if (not chat["model_config"]["ngram_table_on_disk"] or table["source_format"] != "gguf"
-            or (MODEL / table["file"]).stat().st_size != 11_520_258_240):
-        raise ValueError("缺少完整的 IQ4_NL PLE 分片")
+            or Path(table['file']).name != table['file'] or (MODEL / table["file"]).stat().st_size !=
+            (info['ple_file_bytes'] if v2 else 11_520_258_240)):
+        raise ValueError("缺少完整的 PLE 分片")
     for rank in range(2):
         folder = MODEL / f"shard-{rank}"
+        if v2 and hashlib.sha256((folder/'tensor-cache.json').read_bytes()).hexdigest() != layout['rank_index_sha256'][rank]:
+            raise ValueError(f'rank {rank}: cache index digest mismatch')
         cache = read(folder / "tensor-cache.json")
         total = 0
         for record in cache["records"]:
@@ -54,8 +72,9 @@ def check_model():
             if path.parent != folder or path.stat().st_size != record["nbytes"]:
                 raise ValueError(f"无效的 rank 文件：{path}")
             total += record["nbytes"]
-        if total != cache["metadata"]["ParamBytes"] or total != RANK_BYTES:
-            raise ValueError(f"rank {rank}: 预期 {RANK_BYTES} 字节，实际 {total}")
+        expected = info['rank_bytes'][rank] if v2 else RANK_BYTES
+        if total != cache["metadata"]["ParamBytes"] or total != expected:
+            raise ValueError(f"rank {rank}: 预期 {expected} 字节，实际 {total}")
         print(f"rank {rank}: {total} bytes")
 
 
@@ -91,12 +110,18 @@ def make_config(hf, stage):
     return path
 
 
-def pack(check_only):
+def pack(check_only, weights=None):
     if not check_only and (MODEL.exists() or MODEL.is_symlink()):
         raise FileExistsError(f"拒绝覆盖 {MODEL}")
     gguf = WORK / "input/gguf"
-    files = [gguf / line.split()[1] for line in SUMS.read_text().splitlines() if line.strip()]
-    for path, size in zip(files, (23_664_328_800, 11_520_258_240), strict=True):
+    if weights:
+        import qwen4_weight_plan as plan
+        source, files = plan.source_paths(ROOT, weights)
+        sizes = [p['nbytes'] for p in source['shards']]
+    else:
+        files = [gguf / line.split()[1] for line in SUMS.read_text().splitlines() if line.strip()]
+        sizes = (23_664_328_800, 11_520_258_240)
+    for path, size in zip(files, sizes, strict=True):
         if not path.is_file() or path.stat().st_size != size:
             raise ValueError(f"缺少完整分片：{path}")
     if files[1].stat().st_dev != WORK.stat().st_dev:
@@ -109,7 +134,8 @@ def pack(check_only):
         packer._write_cache(stage / "probe", [("A_log", np.zeros(1, dtype=np.float32))],
                             {"ParamSize": 1, "ParamBytes": 4})
         chat = make_config(WORK / "input/hf", stage)
-        args = [*map(str, files), "--chat-config", str(chat), "--source-sha256", str(SUMS),
+        args = [*map(str, files), "--chat-config", str(chat)]
+        args += ["--weights", str(weights)] if weights else ["--source-sha256", str(SUMS),
                 "--source-repository", "unsloth/Qwen4-35B-A3B-GGUF",
                 "--source-revision", "3260a77d6f04ad2a5b227b1915b6a1d148140fad"]
         provisional = stage / "layout.json"
@@ -118,14 +144,13 @@ def pack(check_only):
         if check_only:
             print("仅预检配置、文件大小和 GGUF 头，未验证分片 SHA-256，也未打包。")
             return
-        if shutil.disk_usage(WORK).free < 2 * RANK_BYTES + 2**30:
-            raise OSError("打包需约 24 GB 新空间，另需给元数据预留余量")
         packer.main([*args, "--output", str(MODEL)])
     check_model()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--weights', type=Path, help='固定版本双分片清单；省略时仍使用原发行版摘要')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="只检查输入和预估布局")
     mode.add_argument("--verify-model", action="store_true", help="只检查已打包的模型")
@@ -133,8 +158,10 @@ if __name__ == "__main__":
     if WORK.is_symlink() or not WORK.is_dir():
         parser.error("请先在仓库内准备 work 目录，不接受符号链接")
     if args.verify_model:
+        if args.weights:
+            parser.error('--verify-model uses the finalized model, not an input manifest')
         check_model()
     else:
         if not os.environ.get("QV_MLC"):
             parser.error("请使用 bash build/pack.sh")
-        pack(args.check)
+        pack(args.check, args.weights)

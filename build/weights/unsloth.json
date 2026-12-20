@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "unsloth-qwen4-35b-a3b-ud-q4-k-m",
+  "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+  "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+  "flavor": "UD-Q4_K_M",
+  "embedded_template_sha256": "270f72c23380aaad9983ea2fbaa3e2bb8961e03faec59f1fd5596611a6641939",
+  "tokenizer_sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+  "shards": [
+    {"role":"main","file":"Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf","nbytes":23664328800,"sha256":"d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433","header_sha256":"b6bf8b4290f9d9dc7cfb120349aea34d7b10e136def849cd04461dbb7c0b8c64"},
+    {"role":"ple","file":"Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf","nbytes":11520258240,"sha256":"419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4","header_sha256":"32f2c96b5a92756a497112459f901baf16d8f3d27729c412b6cbd9b8dfd114ad"}
+  ]
+}

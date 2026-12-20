@@ -101,7 +101,7 @@ def main():
     host_ple = os.environ.get("MLC_HOST_PLE_DECODE") == "1"
     rank_top1 = os.environ.get("MLC_NATIVE_LOCAL_TOP1") == "1"
     if args.paired_decode and (not args.audit_dual512 or args.chunk != 512 or not args.runtime_greedy or host_ple or
-                               rank_top1 or os.environ.get('MLC_NATIVE_Q8_PLANES') != '1'):
+                               rank_top1):
         p.error('--paired-decode requires optimized dual512 greedy profile and --chunk 512')
     if args.worker_decode_block and not (1 <= args.worker_decode_block <= 128 and args.runtime_greedy):
         p.error("worker decode blocks need --runtime-greedy and a width between 1 and 128")
@@ -384,8 +384,12 @@ def main():
             target.call("mlc.qwen4_long_cache.abort")(target.cache)
         report['q8_plane_bytes_per_rank'] = target.prepare_decode()
         report['kernels'] = 'optimized' if target.optimized else 'baseline'
-        if args.paired_decode and target.plane_bytes != 581427200:
-            raise RuntimeError('paired benchmarks require complete Q8 reservation')
+        report['q8_status'] = target.q8_status
+        report['native_weight_id'] = target.config.get('native_weight_id', 'legacy')
+        if args.paired_decode and not target.optimized:
+            raise RuntimeError('paired benchmarks require a paired graph')
+        if target.native_layout.get('schema_version') == 2 and args.vision is not None:
+            raise RuntimeError('new weight layouts are text-only until independent vision acceptance')
         if args.vision is not None:
             from mneme_vision import Vision
             markers = ('<|vision_start|>', '<|vision_end|>', '<|image_pad|>')

@@ -117,7 +117,7 @@ __global__ void RouterTopK(const __half* logits, float* scores, int32_t* indices
 }  // namespace
 
 cudaError_t router_weights(const __half* logits,int count,__half* probs,int32_t* indices,cudaStream_t stream) {
-  if (!logits || !probs || !indices || (count != 1 && count != 2)) return cudaErrorInvalidValue;
+  if (!logits || !probs || !indices || (count < 1 || count > 128)) return cudaErrorInvalidValue;
   MergeRouter<true><<<count,256,0,stream>>>(logits,nullptr,indices,probs);
   return cudaGetLastError();
 }

@@ -74,17 +74,41 @@ class LongTarget:
         self.globals = {}
         self.plane_bytes = 0
         self._prepared = False
-        self.optimized = os.environ.get('MLC_NATIVE_Q8_PLANES') == '1'
+        # batch_decode_pair belongs to the compiled graph, not the optional slab.
+        marker = Path(lib).with_name('kernels')
+        profile = marker.read_text().strip() if marker.is_file() else os.getenv('QV_COMPILED_KERNELS')
+        if profile not in (None, 'optimized', 'baseline'):
+            raise ValueError('unknown compiled kernel profile')
+        self.optimized = profile == 'optimized' if profile else os.getenv('MLC_NATIVE_Q8_PLANES') == '1'
         bulk = os.environ.get('MLC_TP2_BULK') == '3'
         self.exchange_bytes = 65536 + (8 * 1024**2 + 4096 if bulk else 0)
         self.direct_embed = os.environ.get('MV_DIRECT_EMBED') == '1'
         if self.direct_embed:
             self.exchange_bytes += 65536
+        self.exchange_bytes += 128 * 32768
+        if os.getenv("MLC_QSA_PREFILL_TP2") in ("mapped", "mapped-witness"):
+            if slots != 2:
+                raise ValueError("mapped QSA requires exactly two reserved slots")
+            self.exchange_bytes += 512 * 1024
         self.bulk_exchange = bulk
         self.host_ple = os.environ.get("MLC_HOST_PLE_DECODE") == "1"
         self.rank_top1 = os.environ.get("MLC_NATIVE_LOCAL_TOP1") == "1"
         if self.host_ple and self.rank_top1:
             raise ValueError("test host PLE and rank-local top-1 separately")
+        self.native_layout = {}
+        if self.config['quantization'] == 'gguf_q4_k_m':
+            layout = (model/'gguf-native-layout.json').read_bytes()
+            self.native_layout = json.loads(layout)
+            if self.native_layout['schema_version'] == 2:
+                if not self.optimized or not profile:
+                    raise RuntimeError('v2 requires an explicitly identified optimized graph')
+                if any(os.getenv(k)!='1' for k in ('MLC_NATIVE_MAP_EMBED','MLC_NATIVE_PARAM_ARENA',
+                                                  'MLC_NATIVE_IDENTITY_COLUMNS','MLC_NATIVE_SHARE_MAPS')):
+                    raise RuntimeError('v2 requires mapped embeddings, native arena and identity/shared maps')
+                for rank in range(2):
+                    index = (model/f'shard-{rank}/tensor-cache.json').read_bytes()
+                    if hashlib.sha256(index).hexdigest() != self.native_layout['rank_index_sha256'][rank]:
+                        raise ValueError(f'cache index does not match rank {rank} of the compiled layout')
         opened = self.call("mlc.disk_table.open_for_model")(str(model))
         for rank in range(2):
             if opened.debug_get_from_remote(rank) != 1:
@@ -100,7 +124,14 @@ class LongTarget:
         for i in range(slots):
             self.call("vm.builtin.kv_state_add_sequence")(self.rnn, i)
         if self.config["quantization"] == "gguf_q4_k_m":
-            layout = (model / "gguf-native-layout.json").read_bytes()
+            if self.native_layout['schema_version'] == 2:
+                info = self.native_layout['compatibility']
+                stats = self.call('mlc.disk_table.stats')('qwen4_ngram_table_0')
+                for rank in (0,1):
+                    table = json.loads(str(stats.debug_get_from_remote(rank)))
+                    if (table.get('ggml_type'),table.get('row_bytes'),table.get('file_bytes')) != (
+                            info['ple_type_id'],info['ple_row_bytes'],info['ple_file_bytes']):
+                        raise ValueError('wrong PLE sidecar or incompatible runtime; rebuild the candidate')
             self.params = self.call("mlc.multi_gpu.LoadNativeGGUFRank")(
                 str(model), self.mlc, json.dumps(self.config), hashlib.sha256(layout).hexdigest()
             )

@@ -37,6 +37,7 @@
 #include "../support/ple_cache_io.h"
 #include "../support/progress_bar.h"
 #include "../gguf_native/gguf_dispatch.h"
+#include "../gguf_native/embed_layout.h"
 
 namespace mlc {
 namespace llm {
@@ -460,7 +461,7 @@ Array<Tensor> LoadNativeArenaFile(const NativeShard& file, const std::string& bu
 #ifdef MLC_QWEN4_VOLTA_QSA
     if (map_embed && rec.name == "model.embed_tokens.packed") {
       TVM_FFI_ICHECK(rec.dtype == DataType::UInt(8) && rec.shape.size() == 1 &&
-                     rec.nbytes == rec.shape[0] && rec.nbytes == 174817280);
+                     rec.nbytes == rec.shape[0] && gguf_native::EmbedLayout::possible(rec.nbytes));
       p.shared = Tensor::FromNDAlloc(MappedInputEmbedding(), rec.shape, rec.dtype, device,
                                      static_cast<size_t>(rec.nbytes));
       cudaPointerAttributes attrs{};
@@ -568,6 +569,13 @@ Array<Optional<Tensor>> LoadNativeGGUFRank(const std::string& model_path, Module
   const char* arena_option = std::getenv("MLC_NATIVE_PARAM_ARENA");
   const bool use_arena = arena_option && std::strcmp(arena_option, "1") == 0;
   NativeArenaUsage arena_usage;
+  using Embed = gguf_native::EmbedLayout;
+  const auto map_option = std::getenv("MLC_NATIVE_MAP_EMBED");
+  const bool map_input = map_option && std::strcmp(map_option, "1") == 0;
+  // The packed payload may be larger than a 256 MiB file. Its row index and
+  // vocab_start can arrive in separate files. Validate them before returning.
+  int64_t embed_bytes = 0;
+  std::string embed_rows;
 #if defined(__linux__) && !defined(__ANDROID__)
   const bool pages = ple_cache::Enabled();
   ple_cache::Stats totals;
@@ -582,6 +590,12 @@ Array<Optional<Tensor>> LoadNativeGGUFRank(const std::string& model_path, Module
   for (const auto& file : cache.records) {
     Array<Tensor> values;
     const bool arena_file = use_arena && NativeArenaCompatible(file);
+    if (map_input && !arena_file) {
+      for (const auto& rec : file.records) {
+        TVM_FFI_ICHECK(rec.name.find("model.embed_tokens.") != 0)
+            << "mapped input embedding requires raw native arena records";
+      }
+    }
     bool host_loaded = false;
 #if defined(__linux__) && !defined(__ANDROID__)
     ple_cache::Stats io;
@@ -623,6 +637,21 @@ Array<Optional<Tensor>> LoadNativeGGUFRank(const std::string& model_path, Module
                       std::equal(rec.shape.begin(), rec.shape.end(), want.shape.begin()))
           << "Native cache shape or dtype mismatch: " << rec.name;
       const std::string suffix = ".columns";
+      if (map_input && rec.name.find("model.embed_tokens.") == 0) {
+        TVM_FFI_ICHECK(arena_file && buffer.size() >= static_cast<size_t>(rec.byte_offset+rec.nbytes));
+        const char* data = buffer.data() + rec.byte_offset;
+        if (rec.name == "model.embed_tokens.packed") {
+          embed_bytes = rec.nbytes;
+        } else if (rec.name == "model.embed_tokens.rows") {
+          TVM_FFI_ICHECK(rec.dtype == DataType::Int(32) && rec.nbytes == Embed::rows*8);
+          embed_rows.assign(data, rec.nbytes);
+        } else if (rec.name == "model.embed_tokens.columns") {
+          TVM_FFI_ICHECK(rec.dtype == DataType::Int(32) && rec.nbytes == Embed::columns*4);
+          for (int j=0; j<Embed::columns; ++j) TVM_FFI_ICHECK_EQ(Embed::word(data,j), j);
+        } else if (rec.name == "model.embed_tokens.vocab_start") {
+          TVM_FFI_ICHECK(rec.nbytes == 4 && Embed::word(data,0) == worker->worker_id * Embed::rows);
+        }
+      }
       if (identity && rec.name.size() >= suffix.size() &&
           rec.name.compare(rec.name.size() - suffix.size(), suffix.size(), suffix) == 0) {
         TVM_FFI_ICHECK(rec.format == "raw" && rec.dtype == DataType::Int(32) &&
@@ -652,6 +681,11 @@ Array<Optional<Tensor>> LoadNativeGGUFRank(const std::string& model_path, Module
       }
       TVM_FFI_ICHECK(loaded.emplace(rec.name, value).second) << rec.name;
     }
+  }
+  if (map_input) {
+    TVM_FFI_ICHECK(Embed::valid(embed_rows.data(), embed_rows.size(), embed_bytes) &&
+                   loaded.count("model.embed_tokens.columns") && loaded.count("model.embed_tokens.vocab_start"))
+        << "invalid Q5_K/Q8_0 vocabulary layout or row offsets";
   }
   if (share_maps) {
     LOG(INFO) << "[Worker #" << worker->worker_id << "] shared GGUF maps: unique=" << maps.size()

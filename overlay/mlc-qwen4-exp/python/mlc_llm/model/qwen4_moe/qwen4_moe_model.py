@@ -444,7 +444,7 @@ class Qwen4GatedResidual(nn.Module):
         inv_hc = 1.0 / self.hc
         decode = isinstance(b, int) and isinstance(s, int)
         down = self.input_mix_down_inject if self.use_combine else self.input_mix_weight_down
-        fused_mhc = (decode and b in (1, 2) and s == 1 and self.hc == 4 and self.hidden == 2048
+        fused_mhc = (decode and 1 <= b <= 128 and s == 1 and self.hc == 4 and self.hidden == 2048
                      and self.lowrank == 256 and hasattr(down, "mhc_down_silu")
                      and os.environ.get("QWEN4_MHC_FUSED_SILU") == "1")
         if fused_mhc:
@@ -959,7 +959,7 @@ class Qwen4DecoderLayer(nn.Module):
             streams = streams + ple_out
         fused_write = (os.environ.get("QWEN4_PUSH_RESIDUAL") == "1" and self.tensor_parallel_shards == 2
                        and all(isinstance(i,int) for i in streams.shape)
-                       and tuple(streams.shape) in ((1,1,8192),(2,1,8192)))
+                       and 1 <= streams.shape[0] <= 128 and tuple(streams.shape[1:]) == (1,8192))
         x, inject = self.attn_hyper_connection(streams)
         if dflash_taps is not None:
             dflash_taps.append(x)
@@ -1128,6 +1128,17 @@ class Qwen4MoEForCausalLM(nn.Module):
 
     def batch_decode(self, input_embeds, input_ids, paged_kv_cache, rnn_state):
         return self._run(input_embeds, input_ids, paged_kv_cache, rnn_state)
+
+    def batch_decode_b4(self, input_embeds, input_ids, paged_kv_cache, rnn_state):
+        return self._run(input_embeds, input_ids, paged_kv_cache, rnn_state)
+
+    def batch_decode_b8(self, input_embeds, input_ids, paged_kv_cache, rnn_state):
+        return self._run(input_embeds, input_ids, paged_kv_cache, rnn_state)
+
+    def batch_decode_b8_local(self, input_embeds, input_ids, paged_kv_cache, rnn_state):
+        op_ext.configure()
+        hidden, rnn_state, _ = self.model.forward(input_embeds, input_ids, paged_kv_cache, rnn_state, False)
+        return self.lm_head.local_logits(hidden), paged_kv_cache, rnn_state
 
     def batch_decode_pair(self, input_embeds, input_ids, paged_kv_cache, rnn_state):
         # Keep B separate through PLE, slot_ids(B), GDN and causal attention.
@@ -1360,6 +1371,18 @@ class Qwen4MoEForCausalLM(nn.Module):
                 raise ValueError("Paired decode requires Qwen4 TP2 FP16, H=2048")
             mod_spec = {k: v for k, v in mod_spec.items()
                         if not k.startswith("dflash2_") and k != "batch_decode_rank_greedy"}
+            mod_spec["batch_decode_b4"] = {
+                **mod_spec["batch_decode"],
+                "input_embeds": nn.spec.Tensor([4, 1, H], self.dtype),
+                "input_ids": nn.spec.Tensor([4, 1], "int32"),
+            }
+            mod_spec["batch_decode_b8"] = {
+                **mod_spec["batch_decode"],
+                "input_embeds": nn.spec.Tensor([8, 1, H], self.dtype),
+                "input_ids": nn.spec.Tensor([8, 1], "int32"),
+            }
+            if hasattr(self.lm_head, "local_logits"):
+                mod_spec["batch_decode_b8_local"] = dict(mod_spec["batch_decode_b8"])
             mod_spec["batch_decode_pair"] = {
                 **mod_spec["batch_decode"],
                 "input_embeds": nn.spec.Tensor([2, 1, H], self.dtype),

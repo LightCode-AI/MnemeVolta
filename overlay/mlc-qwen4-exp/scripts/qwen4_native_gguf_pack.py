@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Pack the user-selected Qwen4Exp UD-Q4_K_M GGUF as two MLC rank caches.
+"""Pack a Qwen4Exp Q4_K_M GGUF as two MLC rank caches.
 
 The CPU packer never requantizes GGML blocks. It writes rank-local uint8 block
 streams, int32 row descriptors and int32 activation gathers. Ordinary floating
-parameters use FP16, except the GDN controls kept in FP32. The IQ4_NL PLE shard
+parameters use FP16, except the GDN controls kept in FP32. The original PLE shard
 and tokenizer files are hard-linked; all inputs must be on the output volume.
 
 Without --output this checks headers only; --layout-output also writes the
@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 from collections import Counter
@@ -134,7 +135,8 @@ def _chat_config(path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("gguf_shards", nargs=2, type=Path, help="original UD-Q4_K_M main and PLE shards")
+    parser.add_argument("gguf_shards", nargs=2, type=Path, help="Q4_K_M main and PLE shards")
+    parser.add_argument("--weights", type=Path, help="versioned source manifest (main, PLE in that order)")
     parser.add_argument("--chat-config", type=Path, required=True, help="prepared TP2 q4f16_1 mlc-chat-config.json")
     parser.add_argument("--source-sha256", type=Path, help="sha256sum file; verified before publishing an output")
     parser.add_argument("--source-selection", default="user-selected", help="GGUF provenance selection label")
@@ -157,41 +159,58 @@ def main(argv=None):
     legacy = _load(Path(__file__).with_name("qwen4_gguf_to_mlc.py"))
     chat = _chat_config(args.chat_config)
     cfg = chat["model_config"]
-    reader, tensors, (ple_path, ple_tensor) = native.open_q4_k_m(
-        adapter, args.gguf_shards, header_only=args.output is None
-    )
-    if args.output:
-        native._self_test_block_constants(adapter.gguf_api())
-    legacy._check_metadata(reader, cfg, adapter.metadata)
-    ple = legacy._check_ple(ple_path, ple_tensor, reader, cfg, adapter)
-    plan, layout = native.build_layout(adapter, cfg, tensors, ranks=2)
-    sources = {name for item in plan for name in item.sources}
-    skipped = sorted(tensors.keys() - sources)
-    layers = adapter.metadata(reader, "qwen4exp.block_count")
-    mtp = tuple(f"blk.{i}." for i in range(cfg["num_hidden_layers"], layers))
-    unmapped = [name for name in skipped if not name.startswith(mtp)]
-    if unmapped:
-        raise ValueError(f"Refusing to omit unmapped non-MTP tensors: {unmapped}")
+    if args.weights:
+        if args.source_sha256 or args.source_repository or args.source_revision or args.source_selection!='user-selected':
+            parser.error('do not mix the weights manifest and legacy provenance flags')
+        checker = _load(Path(__file__).with_name('qwen4_weight_plan.py'))
+        source = checker.manifest(args.weights)
+        inputs = [checker.local_file(path.absolute().parent, path) for path in args.gguf_shards]
+        if inputs[0].samefile(inputs[1]):
+            raise ValueError('main and PLE refer to the same file')
+        if checker.digest(args.chat_config.parent/'tokenizer.json') != source['tokenizer_sha256']:
+            raise ValueError('tokenizer-compat digest does not match source manifest')
+        plan, layout, tensors, ple_path, ple, totals = checker.prepare_pair(
+            sys.modules[__name__], adapter, native, legacy, source, inputs, chat,
+            header_only=args.output is None)
+        sources = {name for item in plan for name in item.sources}
+        chat['native_weight_id'] = source['id']
+        hashes = {}  # prepare_pair verifies both complete shards before mapping
+    else:
+        reader, tensors, (ple_path, ple_tensor) = native.open_q4_k_m(
+            adapter, args.gguf_shards, header_only=args.output is None, ple_types=(20,)
+        )
+        if args.output:
+            native._self_test_block_constants(adapter.gguf_api())
+        legacy._check_metadata(reader, cfg, adapter.metadata)
+        ple = legacy._check_ple(ple_path, ple_tensor, reader, cfg, adapter)
+        plan, layout = native.build_layout(adapter, cfg, tensors, ranks=2)
+        sources = {name for item in plan for name in item.sources}
+        skipped = sorted(tensors.keys() - sources)
+        layers = adapter.metadata(reader, "qwen4exp.block_count")
+        mtp = tuple(f"blk.{i}." for i in range(cfg["num_hidden_layers"], layers))
+        unmapped = [name for name in skipped if not name.startswith(mtp)]
+        if unmapped:
+            raise ValueError(f"Refusing to omit unmapped non-MTP tensors: {unmapped}")
 
-    # Canonical order is always main, PLE, regardless of CLI argument order.
-    inputs = sorted(args.gguf_shards, key=lambda p: p == ple_path)
-    if len({p.name for p in inputs}) != 2:
-        raise ValueError("The main and PLE GGUF must have distinct filenames")
-    hashes = _source_hashes(args.source_sha256, [p.name for p in inputs]) if args.source_sha256 else {}
-    layout["provenance"] = {
-        "selection": args.source_selection,
-        "source_flavor": "UD-Q4_K_M",
-        "excluded_mtp_tensors": len(skipped),
-        "shards": [
-            {"role": role, "file": p.name, "nbytes": p.stat().st_size,
-             **({"sha256": hashes[p.name]} if p.name in hashes else {})}
-            for p, role in zip(inputs, ("main", "ple"), strict=True)
-        ],
-    }
-    for field, value in (("repository", args.source_repository), ("revision", args.source_revision)):
-        if value:
-            layout["provenance"][field] = value
-    totals = [native.rank_totals(plan, layout, cfg, rank) for rank in range(2)]
+        # Canonical order is always main, PLE, regardless of CLI argument order.
+        inputs = sorted(args.gguf_shards, key=lambda p: p == ple_path)
+        if len({p.name for p in inputs}) != 2:
+            raise ValueError("The main and PLE GGUF must have distinct filenames")
+        hashes = _source_hashes(args.source_sha256, [p.name for p in inputs]) if args.source_sha256 else {}
+        layout["provenance"] = {
+            "selection": args.source_selection,
+            "source_flavor": "UD-Q4_K_M",
+            "excluded_mtp_tensors": len(skipped),
+            "shards": [
+                {"role": role, "file": p.name, "nbytes": p.stat().st_size,
+                 **({"sha256": hashes[p.name]} if p.name in hashes else {})}
+                for p, role in zip(inputs, ("main", "ple"), strict=True)
+            ],
+        }
+        for field, value in (("repository", args.source_repository), ("revision", args.source_revision)):
+            if value:
+                layout["provenance"][field] = value
+        totals = [native.rank_totals(plan, layout, cfg, rank) for rank in range(2)]
     print(json.dumps({
         "modules": len(layout["modules"]), "source_tensor_types": Counter(adapter.tensor_type(tensors[n])
                                                                           for n in sorted(sources)),
@@ -204,6 +223,9 @@ def main(argv=None):
 
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
+    required = sum(t['ParamBytes'] for t in totals) + (1 << 30)
+    if shutil.disk_usage(output.parent).free < required:
+        raise OSError(f'insufficient free disk space: {required} bytes required')
     with tempfile.TemporaryDirectory(prefix=f".{output.name}.", dir=output.parent) as temporary:
         stage = Path(temporary) / "model"
         stage.mkdir()
@@ -212,7 +234,6 @@ def main(argv=None):
         os.link(ple_path.resolve(strict=True), stage / ple["file"])
         _write_json(stage / "mlc-chat-config.json", chat)
         _write_json(stage / "mlc-disk-tables.json", {"tables": [ple]})
-        _write_json(stage / LAYOUT_FILE, layout)
         for p in inputs:
             if p.name in hashes:
                 _verify_hash(p, hashes[p.name])
@@ -221,6 +242,9 @@ def main(argv=None):
             _write_cache(stage / f"shard-{rank}", native.iter_tensors(
                 adapter, plan, layout, cfg, tensors, rank, slab_rows=args.slab_rows
             ), total)
+        if args.weights:
+            layout['rank_index_sha256'] = [checker.digest(stage/f'shard-{r}/tensor-cache.json') for r in range(2)]
+        _write_json(stage / LAYOUT_FILE, layout)
         if output.exists() or output.is_symlink():
             raise FileExistsError(f"Refusing to overwrite {output}")
         stage.rename(output)

@@ -75,7 +75,7 @@ cudaError_t gdn_tail(const float* x,const half* scale,const half* z,half* out,in
 }
 cudaError_t moe_tail(const half* x,const half* w,const half* sh,const half* expert,const half* scores,
                      half* out,int b,cudaStream_t stream,bool fma) {
-  if(!x||!w||!sh||!expert||!scores||!out||(b!=1&&b!=2))return cudaErrorInvalidValue;
+  if(!x||!w||!sh||!expert||!scores||!out||(b<1||b>128))return cudaErrorInvalidValue;
   auto kernel=fma?Combine<true>:Combine<false>;
   kernel<<<b,1024,0,stream>>>(x,w,sh,expert,scores,out);
   return cudaGetLastError();

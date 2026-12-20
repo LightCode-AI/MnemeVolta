@@ -41,7 +41,7 @@ class NativeGGUFLinear(_PackedWeight):
     def forward(self, x):
         leading = x.shape[:-1]
         m = math.prod(leading)
-        y = op.extern(_decode_weight_symbol("linear", isinstance(m, int) and m in (1, 2)),
+        y = op.extern(_decode_weight_symbol("linear", isinstance(m, int) and 1 <= m <= 128),
                       [x.reshape(m, self.k), self.packed, self.rows, self.columns],
                       out=nn.Tensor.placeholder((m, self.n), "float16"))
         return y.reshape(*leading, self.n)
@@ -100,6 +100,9 @@ class NativeGGUFVocabEmbedding(NativeGGUFEmbedding):
 
 
 class NativeGGUFVocabHead(NativeGGUFLinear):
+    def local_logits(self, x):
+        return super().forward(x)
+
     def greedy(self, x, active_vocab):
         local = super().forward(x)
         return op.extern("vm.builtin.mlc_gguf_native_vocab_top1", [local, active_vocab],
@@ -139,9 +142,12 @@ class NativeGGUFExperts(_PackedWeight):
 def read_layout(path):
     raw = Path(path).read_bytes()
     layout = json.loads(raw)
-    if (layout.get("format") != NATIVE_FORMAT or layout.get("schema_version") != 1 or
+    if (layout.get("format") != NATIVE_FORMAT or layout.get("schema_version") not in (1, 2) or
             layout.get("source_file_type") != 15 or not isinstance(layout.get("modules"), dict)):
-        raise ValueError("Expected the original Qwen4 GGUF Q4_K_M packed layout (schema v1)")
+        raise ValueError("Expected a Qwen4 GGUF Q4_K_M packed layout (schema v1 or v2)")
+    if layout['schema_version'] == 2 and (layout['compatibility']['profile'] != 'qwen4-tp2-sm70-text'
+            or len(layout.get('rank_index_sha256', [])) != 2):
+        raise ValueError('not a finalized Qwen4 TP2 text layout; pack the complete weights before compiling')
     return layout, hashlib.sha256(raw).hexdigest()
 
 

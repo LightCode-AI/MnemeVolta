@@ -147,6 +147,9 @@ __device__ __forceinline__ half router_row(const half* x, const half* w) {
 template<bool FMA>
 __global__ void joint_gate(const half* x,const half* w,const uint8_t* packed,
                            const int32_t* rows,half* logits,half* shared_act) {
+  x += blockIdx.y*2048;
+  logits += blockIdx.y*256;
+  shared_act += blockIdx.y*256;
   const int f=blockIdx.x;
   __shared__ half up;
   half h[1];
@@ -262,6 +265,14 @@ cudaError_t launch_parallel(const half* x,const half* w,const uint8_t* packed,
   const char* opt=std::getenv("MV_GATE_FMA");
   if(!opt||opt[0]=='1')joint_gate<true><<<256,96,0,stream>>>(x,w,packed,rows,logits,shared_act);
   else joint_gate<false><<<256,96,0,stream>>>(x,w,packed,rows,logits,shared_act);
+  return cudaGetLastError();
+}
+cudaError_t gate56(const half* x, const half* w, const uint8_t* packed,
+                    const int32_t* rows, half* logits, half* shared_act, cudaStream_t stream, int b) {
+  if (b < 3 || b > 128) return cudaErrorInvalidValue;
+  const char* opt=std::getenv("MV_GATE_FMA");
+  auto kernel = !opt || opt[0]=='1' ? joint_gate<true> : joint_gate<false>;
+  kernel<<<dim3(256,b),96,0,stream>>>(x,w,packed,rows,logits,shared_act);
   return cudaGetLastError();
 }
 cudaError_t launch_parallel_pair(const half* x, const half* w, const uint8_t* packed,

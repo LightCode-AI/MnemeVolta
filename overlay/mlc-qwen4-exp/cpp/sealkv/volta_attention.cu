@@ -1,13 +1,24 @@
+#include <cstdint>
+static thread_local int64_t score48_count = 0;
+static thread_local int64_t score50_rows = 0, radix50_rows = 0;
+extern "C" int64_t score50_calls() { return score50_rows; }
+extern "C" int64_t radix50_calls() { return radix50_rows; }
+extern "C" int64_t score48_calls() {return score48_count;}
+#include "bounded.h"
 // SPDX-License-Identifier: Apache-2.0
 #include "volta_attention.h"
+#include "decode8.h"
 
 #include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 #include <cub/device/device_segmented_radix_sort.cuh>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <mma.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <type_traits>
 
@@ -33,15 +44,15 @@ __device__ float2 rope_coefficients(int coordinate, int rotary_dim, int pos, flo
   return {static_cast<float>(s), static_cast<float>(c)};
 }
 
-__global__ void rope_table_kernel(float2* table, int context, int rotary_dim, float theta) {
+__global__ void rope_table_kernel(float2* table, int origin, int context, int rotary_dim, float theta) {
   const int half = rotary_dim / 2;
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < context * half) table[i] = rope_coefficients(i % half, rotary_dim, i / half, theta);
+  if (i < context * half) table[i] = rope_coefficients(i % half, rotary_dim, origin + i / half, theta);
 }
 
 template <bool Cached, bool Vision>
 __device__ float rotate(const __half* src, int dim, int rotary_dim, int pos, float theta,
-                        const float2* rope, int first_patch) {
+                        const float2* rope, int first_patch, int rope_origin) {
   float x = __half2float(src[dim]);
   if (dim >= rotary_dim) return x;
   const int half = rotary_dim / 2;
@@ -58,7 +69,7 @@ __device__ float rotate(const __half* src, int dim, int rotary_dim, int pos, flo
       pos = first_patch + (axis == 0 ? 0 : axis == 1 ? k / kImageGrid : k % kImageGrid);
     }
   }
-  const float2 sc = Cached ? rope[pos * half + coordinate]
+  const float2 sc = Cached ? rope[(pos - rope_origin) * half + coordinate]
                            : rope_coefficients(coordinate, rotary_dim, pos, theta);
   float y = __half2float(src[(dim + half) % rotary_dim]);
   return x * sc.y + (dim < half ? -y : y) * sc.x;
@@ -69,7 +80,7 @@ __global__ void qkv_kernel(const __half* q, const __half* k, const __half* v,
                            __half* q_rot, __half* k_sink, __half* v_sink,
                            __half* k_tail, __half* v_tail, int start,
                            int tail_capacity, int rotary_dim, float theta, const float2* rope,
-                           int first_patch) {
+                            int first_patch, int rope_origin) {
   int d = threadIdx.x;
   int row = blockIdx.x;
   int head = blockIdx.y;
@@ -77,12 +88,13 @@ __global__ void qkv_kernel(const __half* q, const __half* k, const __half* v,
   if (head < kQueryHeads) {
     const std::size_t i = (row * kQueryHeads + head) * kHeadDim;
     q_rot[i + d] = __float2half_rn(
-        rotate<Cached, Vision>(q + i, d, rotary_dim, pos, theta, rope, first_patch));
+        rotate<Cached, Vision>(q + i, d, rotary_dim, pos, theta, rope, first_patch, rope_origin));
   } else {
     std::size_t src = row * kHeadDim;
     std::size_t dst = (pos < kSink ? pos : pos % tail_capacity) * kHeadDim;
     (pos < kSink ? k_sink : k_tail)[dst + d] =
-        __float2half_rn(rotate<Cached, Vision>(k + src, d, rotary_dim, pos, theta, rope, first_patch));
+        __float2half_rn(rotate<Cached, Vision>(k + src, d, rotary_dim, pos, theta, rope, first_patch,
+                                             rope_origin));
     (pos < kSink ? v_sink : v_tail)[dst + d] = v[src + d];
   }
 }
@@ -90,7 +102,8 @@ __global__ void qkv_kernel(const __half* q, const __half* k, const __half* v,
 template <bool Cached, bool Vision>
 __global__ void index_write_kernel(const __half* q, const __half* k, __half* q_rot,
                                    __half* raw, int start, int raw_capacity,
-                                   int rotary_dim, float theta, const float2* rope, int first_patch) {
+                                    int rotary_dim, float theta, const float2* rope, int first_patch,
+                                    int rope_origin) {
   int d = threadIdx.x;
   int row = blockIdx.x;
   int head = blockIdx.y;
@@ -98,7 +111,7 @@ __global__ void index_write_kernel(const __half* q, const __half* k, __half* q_r
   if (head < kIndexHeads) {
     const std::size_t i = (row * kIndexHeads + head) * kIndexDim;
     q_rot[i + d] = __float2half_rn(
-        rotate<Cached, Vision>(q + i, d, rotary_dim, pos, theta, rope, first_patch));
+        rotate<Cached, Vision>(q + i, d, rotary_dim, pos, theta, rope, first_patch, rope_origin));
   } else {
     raw[(pos % raw_capacity) * kIndexDim + d] = k[row * kIndexDim + d];
   }
@@ -107,7 +120,8 @@ __global__ void index_write_kernel(const __half* q, const __half* k, __half* q_r
 template <bool Cached, bool Vision>
 __global__ void index_pool_kernel(const __half* raw, const __half* weight, __half* pool,
                                   int first_group, int raw_capacity, int rotary_dim,
-                                  float theta, float eps, const float2* rope, int first_patch) {
+                                   float theta, float eps, const float2* rope, int first_patch,
+                                   int rope_origin) {
   __shared__ __half rounded[kIndexDim];
   __shared__ float warp_sums[4];
   __shared__ float rms;
@@ -128,7 +142,7 @@ __global__ void index_pool_kernel(const __half* raw, const __half* weight, __hal
   rounded[d] = __float2half_rn(avg * rms * __half2float(weight[d]));
   __syncthreads();
   pool[g * kIndexDim + d] = __float2half_rn(
-      rotate<Cached, Vision>(rounded, d, rotary_dim, pos, theta, rope, first_patch));
+      rotate<Cached, Vision>(rounded, d, rotary_dim, pos, theta, rope, first_patch, rope_origin));
 }
 
 __global__ void positions_kernel(int32_t* positions, const int32_t* groups,
@@ -198,13 +212,20 @@ __global__ void partition_kernel(const int32_t* pos, int start, int stride,
   }
 }
 
-template <bool Mirrored, int HeadsPerBlock = kWarps>
+template <bool Ranked>
+__device__ __forceinline__ int sealed_index(int token, const int32_t* rank) {
+  static_assert(kIndexGroup == 4 && kSink % kIndexGroup == 0);
+  if constexpr (!Ranked) return token - kSink;
+  return rank[(token - kSink) / kIndexGroup] * kIndexGroup + token % kIndexGroup;
+}
+
+template <bool Mirrored, int HeadsPerBlock = kWarps, bool Ranked = false>
 __global__ void partial_attention(const __half* q, const int32_t* positions,
                                    const __half* k, const __half* v, int stride,
                                    int splits, float* partial, int start,
                                    const __half* k_sink, const __half* v_sink,
                                    const __half* k_tail, const __half* v_tail,
-                                   int tail_capacity) {
+                                   int tail_capacity, const int32_t* rank = nullptr) {
   const int row = blockIdx.x;
   const int split = blockIdx.y;
   const int head = blockIdx.z * HeadsPerBlock + threadIdx.x / kWarp;
@@ -227,7 +248,8 @@ __global__ void partial_attention(const __half* q, const int32_t* positions,
     if constexpr (Mirrored) {
       const bool sink = token < kSink;
       const bool sealed = !sink && token < boundary;
-      const int index = sink ? token : sealed ? token - kSink : token % tail_capacity;
+      const int index = sink ? token : sealed ? sealed_index<Ranked>(token, rank)
+                                              : token % tail_capacity;
       krow = (sink ? k_sink : sealed ? k : k_tail) + index * kHeadDim;
       vrow = (sink ? v_sink : sealed ? v : v_tail) + index * kHeadDim;
     } else {
@@ -380,42 +402,112 @@ __global__ void merge_attention(const float* partial, int splits, __half* out) {
 void prepare_qkv(const __half* q, const __half* k, const __half* v, __half* q_rot,
                  __half* k_sink, __half* v_sink, __half* k_tail, __half* v_tail,
                  int start, int rows, int tail_capacity, int rotary_dim, float theta,
-                 cudaStream_t stream, const float* rope, int first_patch) {
+                  cudaStream_t stream, const float* rope, int first_patch, int rope_origin) {
   auto kernel = first_patch < 0 ? (rope ? qkv_kernel<true, false> : qkv_kernel<false, false>)
                                 : (rope ? qkv_kernel<true, true> : qkv_kernel<false, true>);
   kernel<<<dim3(rows, kQueryHeads + 1), kHeadDim, 0, stream>>>(
       q, k, v, q_rot, k_sink, v_sink, k_tail, v_tail, start, tail_capacity, rotary_dim, theta,
-      reinterpret_cast<const float2*>(rope), first_patch);
+      reinterpret_cast<const float2*>(rope), first_patch, rope_origin);
 }
 
 void prepare_index(const __half* q, const __half* k, const __half* k_weight, __half* q_rot,
                    __half* raw, __half* pool, int start, int rows, int raw_capacity,
                    int rotary_dim, float theta, float eps, cudaStream_t stream, const float* rope,
-                   int first_patch) {
+                   int first_patch, int rope_origin) {
   const auto* sc = reinterpret_cast<const float2*>(rope);
   auto write = first_patch < 0 ? (rope ? index_write_kernel<true, false> : index_write_kernel<false, false>)
                                : (rope ? index_write_kernel<true, true> : index_write_kernel<false, true>);
   write<<<dim3(rows, kIndexHeads + 1), kIndexDim, 0, stream>>>(
-      q, k, q_rot, raw, start, raw_capacity, rotary_dim, theta, sc, first_patch);
+      q, k, q_rot, raw, start, raw_capacity, rotary_dim, theta, sc, first_patch, rope_origin);
   int first = start / kIndexGroup;
   int count = (start + rows) / kIndexGroup - first;
   if (count != 0) {
     auto merge = first_patch < 0 ? (rope ? index_pool_kernel<true, false> : index_pool_kernel<false, false>)
                                  : (rope ? index_pool_kernel<true, true> : index_pool_kernel<false, true>);
     merge<<<count, kIndexDim, 0, stream>>>(
-        raw, k_weight, pool, first, raw_capacity, rotary_dim, theta, eps, sc, first_patch);
+        raw, k_weight, pool, first, raw_capacity, rotary_dim, theta, eps, sc, first_patch, rope_origin);
   }
+}
+
+// SPDX-License-Identifier: Apache-2.0
+// Text-only one-token preparation, in mlc::llm::volta_kv.
+// The final CTA consumes the current raw key directly. It reads only the
+// preceding three positions from the ring, so no cross-CTA fence is needed.
+namespace {
+__global__ void prepare_text49_kernel(const __half* q, const __half* k, const __half* v,
+                                      const __half* iq, const __half* ik, const __half* weight,
+                                      __half* qr, __half* ir, __half* kt, __half* vt,
+                                      __half* raw, __half* pool, int pos, int tail, int ring,
+                                      const float2* table, int origin, float eps) {
+  static_assert(kHeadDim==256 && kIndexDim==128 && kQueryHeads==8 &&
+                kIndexHeads==4 && kIndexGroup==4);
+  const int d=threadIdx.x, h=blockIdx.x;
+  if (h<kQueryHeads) {
+    const int offset=h*kHeadDim;
+    qr[offset+d]=__float2half_rn(rotate<true,false>(q+offset,d,64,pos,1.f,table,-1,origin));
+  } else if (h==kQueryHeads) {
+    const int offset=(pos%tail)*kHeadDim;
+    kt[offset+d]=__float2half_rn(rotate<true,false>(k,d,64,pos,1.f,table,-1,origin));
+    vt[offset+d]=v[d];
+  } else if (h<=kQueryHeads+kIndexHeads) {
+    if (d<kIndexDim) {
+      const int offset=(h-1-kQueryHeads)*kIndexDim;
+      ir[offset+d]=__float2half_rn(rotate<true,false>(iq+offset,d,64,pos,1.f,table,-1,origin));
+    }
+  } else if (h==kQueryHeads+kIndexHeads+1) {
+    if (d<kIndexDim) raw[(pos%ring)*kIndexDim+d]=ik[d];
+  } else {
+    __shared__ __half rounded[kIndexDim];
+    __shared__ float warp_sums[4],rms;
+    const int first=pos-3;
+    float avg=0.f;
+    if (d<kIndexDim) {
+      float sum=0.f;
+      #pragma unroll
+      for (int i=0;i<3;++i) sum+=__half2float(raw[((first+i)%ring)*kIndexDim+d]);
+      sum+=__half2float(ik[d]);
+      avg=sum/kIndexGroup;
+      const float squared=sum_warp(avg*avg);
+      if (d%kWarp==0) warp_sums[d/kWarp]=squared;
+    }
+    __syncthreads();
+    if (d==0) rms=rsqrtf((warp_sums[0]+warp_sums[1]+warp_sums[2]+warp_sums[3])/kIndexDim+eps);
+    __syncthreads();
+    if (d<kIndexDim) rounded[d]=__float2half_rn(avg*rms*__half2float(weight[d]));
+    __syncthreads();
+    if (d<kIndexDim) pool[(first/4)*kIndexDim+d]=
+        __float2half_rn(rotate<true,false>(rounded,d,64,first,1.f,table,-1,origin));
+  }
+}
+}  // namespace
+
+cudaError_t prepare_text49(const __half* q, const __half* k, const __half* v, const __half* iq,
+                           const __half* ik, const __half* weight, __half* qr, __half* ir,
+                           __half* kt, __half* vt, __half* raw, __half* pool, int pos, int tail,
+                           int ring, const float* table, int origin, float eps, cudaStream_t st) {
+  if (!table || pos<kSink || pos>=524288 || origin<0 || origin>(pos&~3) ||
+      ring<4 || tail<1 || !q || !k || !v || !iq || !ik || !weight || !qr || !ir ||
+      !kt || !vt || !raw || !pool) return cudaErrorInvalidValue;
+  constexpr int fixed=kQueryHeads+kIndexHeads+2;
+  prepare_text49_kernel<<<fixed+((pos&3)==3),256,0,st>>>(q,k,v,iq,ik,weight,qr,ir,kt,vt,raw,pool,
+                                     pos,tail,ring,reinterpret_cast<const float2*>(table),origin,eps);
+  return cudaGetLastError();
 }
 
 cudaError_t make_rope_table(float* table, int context, int rotary_dim, float theta,
                             cudaStream_t stream) {
-  if (!table || context <= 0 || context > 524288 || rotary_dim <= 0 ||
+  return make_rope_slice(table, 0, context, rotary_dim, theta, stream);
+}
+
+cudaError_t make_rope_slice(float* table, int origin, int rows, int rotary_dim, float theta,
+                            cudaStream_t stream) {
+  if (!table || origin < 0 || rows <= 0 || int64_t(origin) + rows > 524288 || rotary_dim <= 0 ||
       rotary_dim > kIndexDim || rotary_dim % 2 != 0 || !(theta > 1.0f)) {
     return cudaErrorInvalidValue;
   }
-  const int count = context * (rotary_dim / 2);
+  const int count = rows * (rotary_dim / 2);
   rope_table_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
-      reinterpret_cast<float2*>(table), context, rotary_dim, theta);
+      reinterpret_cast<float2*>(table), origin, rows, rotary_dim, theta);
   return cudaGetLastError();
 }
 
@@ -540,9 +632,47 @@ void attention_mirrored(const __half* queries, const int32_t* positions, int sta
   merge_attention<<<rows * kQueryHeads, kHeadDim, 0, stream>>>(workspace, splits, output);
 }
 
+#include "bounded_attention.inc"
+
+void attention_ranked(const __half* queries, const int32_t* positions, int start,
+                       const __half* k_sink, const __half* v_sink, const __half* k_tail,
+                       const __half* v_tail, int tail_capacity, const __half* staged_k,
+                       const __half* staged_v, const int32_t* rank, int rows, int stride,
+                       float* workspace, __half* output, cudaStream_t stream) {
+  static const bool bulk = [] {
+    const char* mode = std::getenv("MLC_SEAL_TILE_BULK");
+    return mode && std::strcmp(mode, "1") == 0;
+  }();
+  if (bulk && rows >= 16) {
+    static const bool pair = [] {
+      const char* mode = std::getenv("MLC_VOLTA_BULK_PAIR");
+      return mode && std::strcmp(mode, "1") == 0;
+    }();
+    if (pair && (reinterpret_cast<std::uintptr_t>(workspace) & 7) == 0 &&
+        ((reinterpret_cast<std::uintptr_t>(v_sink) | reinterpret_cast<std::uintptr_t>(v_tail) |
+          reinterpret_cast<std::uintptr_t>(staged_v)) & 3) == 0) {
+      launch_attention_bulk_fast<8, 4, 4, true, true>(queries, positions, start, k_sink, v_sink,
+          k_tail, v_tail, tail_capacity, staged_k, staged_v, rows, stride, workspace, output,
+          stream, rank);
+    } else {
+      launch_attention_bulk_fast<8, 4, 4, false, true>(queries, positions, start, k_sink, v_sink,
+          k_tail, v_tail, tail_capacity, staged_k, staged_v, rows, stride, workspace, output,
+          stream, rank);
+    }
+    return;
+  }
+  const int splits = (stride + kTokensPerSplit - 1) / kTokensPerSplit;
+  partial_attention<true, kWarps, true><<<dim3(rows, splits), kWarp * kWarps, 0, stream>>>(
+      queries, positions, staged_k, staged_v, stride, splits, workspace, start, k_sink, v_sink,
+      k_tail, v_tail, tail_capacity, rank);
+  merge_attention<<<rows * kQueryHeads, kHeadDim, 0, stream>>>(workspace, splits, output);
+}
+
 namespace {
 constexpr int kSelectThreads = 256;
 #include "qsa_split_top.cuh"
+#include "qsa_radix_top.cuh"
+#include "qsa_decode_long.cuh"
 
 std::size_t align256(std::size_t bytes) { return (bytes + 255) & ~std::size_t{255}; }
 
@@ -599,7 +729,7 @@ __global__ void select_score_kernel(const __half* q_index, const __half* pool, i
     const int group = first_group + j % kN;
     if (row >= rows || group >= groups) continue;
     const auto off = static_cast<std::size_t>(row) * groups + group;
-    vals[off] = group;
+    if (vals) vals[off] = group;
     if (group >= (start + row + 1) / kIndexGroup) {
       keys[off] = -CUDART_INF_F;
       continue;
@@ -612,11 +742,13 @@ __global__ void select_score_kernel(const __half* q_index, const __half* pool, i
   }
 }
 
+#include "qsa_score_tiled.cuh"
+#include "qsa_score50.cuh"
+
 // Single-row QSA: one warp per 16 groups, so even a 2K-group row spans
 // the V100. Stage the four query heads once, not once per K step. As in
 // select_score_kernel, the other twelve WMMA rows are zero padding.
-__global__ void select_score_decode(const __half* q_index, const __half* pool,
-                                    int groups, float* keys, int32_t* vals) {
+__device__ __forceinline__ void ScoreOne8(const __half* q_index,const __half* pool,int groups,float* keys,int32_t* vals) {
   namespace w = nvcuda::wmma;
   static_assert(kIndexHeads == 4 && kIndexDim == 128);
   constexpr int kPitch = kIndexDim + 16;  // Avoid same-bank rows in shared memory.
@@ -655,9 +787,16 @@ __global__ void select_score_decode(const __half* q_index, const __half* pool,
     #pragma unroll
     for (int h = 0; h < kIndexHeads; ++h) score += fmaxf(0.0f, dots[h * 16 + lane]);
     keys[group] = score * rsqrtf(static_cast<float>(kIndexDim));
-    vals[group] = group;
+    if (vals) vals[group] = group;
   }
 }
+__global__ void select_score_decode(const __half* q_index, const __half* pool,
+                                    int groups, float* keys, int32_t* vals) {
+  ScoreOne8(q_index,pool,groups,keys,vals);
+}
+
+#include "qsa_decode48.cuh"
+#include "pair51.inc"
 
 __global__ void select_offsets_kernel(int rows, int groups, int32_t* begin, int32_t* end) {
   const int r = blockIdx.x * blockDim.x + threadIdx.x;
@@ -748,6 +887,227 @@ __global__ void select_positions_kernel(const int32_t* sorted, int start, int gr
 }
 }  // namespace
 
+cudaError_t pair51_select(const __half* index,const __half* pool0,const __half* pool1,
+                          int pos0,int pos1,void* scratch,size_t bytes,int32_t* positions,
+                          int mode,cudaStream_t st) {
+  namespace d=qsa_decode48;
+  namespace old=qsa_decode_long;
+  if (!index || !pool0 || !pool1 || !scratch || !positions || mode<1 || mode>4 ||
+      pos0<65535 || pos1<65535 || pos0>=163843 || pos1>=163843 ||
+      ((uintptr_t(index)|uintptr_t(pool0)|uintptr_t(pool1)|uintptr_t(scratch))&31u))
+    return cudaErrorInvalidValue;
+  d::Pair51 rows[2];
+  const int maxn=(std::max(pos0,pos1)+1)/4;
+  const size_t pitch=align256(maxn*sizeof(float)), step=pitch+align256(sizeof(old::Workspace));
+  if (bytes<2*step) return cudaErrorInvalidValue;
+  for(int b=0;b<2;++b) {
+    const int start=b?pos1:pos0,n=(start+1)/4;
+    auto* slot=static_cast<char*>(scratch)+step*b;
+    rows[b]={reinterpret_cast<const uint4*>(index+b*kIndexHeads*kIndexDim),
+             reinterpret_cast<const uint4*>(b?pool1:pool0),n,start,reinterpret_cast<float*>(slot),
+             reinterpret_cast<old::Workspace*>(slot+pitch),positions+b*2051};
+  }
+  if (mode==1 || mode==4) {
+    for(const auto& row:rows)
+      d::score_mma<<<(row.n+63)/64,64,0,st>>>(row.query,row.pool,row.n,row.scores);
+  } else {
+    d::score51<<<dim3((maxn+63)/64,2),64,0,st>>>(rows[0],rows[1]);
+  }
+  const dim3 grid((maxn+d::kTile-1)/d::kTile,2);
+  d::histogram51<<<grid,d::kBins,0,st>>>(rows[0],rows[1]);
+  d::gather51<<<grid,d::kBins/2,0,st>>>(rows[0],rows[1]);
+  old::rank51<<<dim3(old::kBound/old::kPivots,2),old::kThreads,0,st>>>(rows[0],rows[1]);
+  score48_count+=2;
+  return cudaGetLastError();
+}
+
+cudaError_t pair51_scan(const __half* query,const int32_t* positions,const __half* k,
+                        const __half* v,float* partial,__half* out,cudaStream_t st) {
+  if(!query||!positions||!k||!v||!partial||!out)return cudaErrorInvalidValue;
+  static_assert(kQueryHeads==8 && kTokensPerSplit==128 && kHeadDim==256);
+  scan51<2><<<dim3(4,17,2),512,0,st>>>(query,positions,k,v,2051,partial);
+  merge_gather_fast<17><<<dim3(8,16),32,0,st>>>(partial,out);
+  return cudaGetLastError();
+}
+
+namespace {
+__global__ void prepare_eight(const __grid_constant__ Batch8 batch,const __half* q,
+    const __half* k,const __half* v,const __half* iq,const __half* ik,const __half* weight,
+    __half* qr,__half* ir,int* positions,int stride,int tail,int ring,float eps) {
+  const int r=blockIdx.y;
+  const auto& row=batch.row[r];
+  const int pos=row.length,origin=row.origin;
+  if (blockIdx.x==kQueryHeads+kIndexHeads+3) {
+    if ((pos+1)/kIndexGroup<=kQsaWinners)
+      for (int j=threadIdx.x;j<stride;j+=blockDim.x) positions[r*stride+j]=j<=pos ? j:-1;
+    return;
+  }
+  if(blockIdx.x==kQueryHeads+kIndexHeads+2 && (pos&3)!=3) return;
+  const auto* table=reinterpret_cast<const float2*>(row.rope);
+  auto *kt=row.kt,*vt=row.vt,*raw=row.raw,*pool=row.index;
+  q+=r*kQueryHeads*kHeadDim;
+  k+=r*kHeadDim; v+=r*kHeadDim;
+  iq+=r*kIndexHeads*kIndexDim; ik+=r*kIndexDim;
+  qr+=r*kQueryHeads*kHeadDim;
+  ir+=r*kIndexHeads*kIndexDim;
+
+  static_assert(kHeadDim==256 && kIndexDim==128 && kQueryHeads==8 &&
+                kIndexHeads==4 && kIndexGroup==4);
+  const int d=threadIdx.x, h=blockIdx.x;
+  if (h<kQueryHeads) {
+    const int offset=h*kHeadDim;
+    qr[offset+d]=__float2half_rn(rotate<true,false>(q+offset,d,64,pos,1.f,table,-1,origin));
+  } else if (h==kQueryHeads) {
+    const int offset=(pos%tail)*kHeadDim;
+    kt[offset+d]=__float2half_rn(rotate<true,false>(k,d,64,pos,1.f,table,-1,origin));
+    vt[offset+d]=v[d];
+  } else if (h<=kQueryHeads+kIndexHeads) {
+    if (d<kIndexDim) {
+      const int offset=(h-1-kQueryHeads)*kIndexDim;
+      ir[offset+d]=__float2half_rn(rotate<true,false>(iq+offset,d,64,pos,1.f,table,-1,origin));
+    }
+  } else if (h==kQueryHeads+kIndexHeads+1) {
+    if (d<kIndexDim) raw[(pos%ring)*kIndexDim+d]=ik[d];
+  } else {
+    __shared__ __half rounded[kIndexDim];
+    __shared__ float warp_sums[4],rms;
+    const int first=pos-3;
+    float avg=0.f;
+    if (d<kIndexDim) {
+      float sum=0.f;
+      #pragma unroll
+      for (int i=0;i<3;++i) sum+=__half2float(raw[((first+i)%ring)*kIndexDim+d]);
+      sum+=__half2float(ik[d]);
+      avg=sum/kIndexGroup;
+      const float squared=sum_warp(avg*avg);
+      if (d%kWarp==0) warp_sums[d/kWarp]=squared;
+    }
+    __syncthreads();
+    if (d==0) rms=rsqrtf((warp_sums[0]+warp_sums[1]+warp_sums[2]+warp_sums[3])/kIndexDim+eps);
+    __syncthreads();
+    if (d<kIndexDim) rounded[d]=__float2half_rn(avg*rms*__half2float(weight[d]));
+    __syncthreads();
+    if (d<kIndexDim) pool[(first/4)*kIndexDim+d]=
+        __float2half_rn(rotate<true,false>(rounded,d,64,first,1.f,table,-1,origin));
+  }
+}
+}  // namespace
+
+cudaError_t prepare8(const Batch8& rows,const __half* q,const __half* k,const __half* v,
+                     const __half* iq,const __half* ik,const __half* weight,__half* qr,__half* ir,
+                     int* positions,int stride,int tail,int ring,float eps,cudaStream_t st) {
+  prepare_eight<<<dim3(kQueryHeads+kIndexHeads+4,8),kHeadDim,0,st>>>(
+      rows,q,k,v,iq,ik,weight,qr,ir,positions,stride,tail,ring,eps);
+  return cudaGetLastError();
+}
+
+// SPDX-License-Identifier: Apache-2.0
+// Rows with <=512 groups are already filled in prepare_eight. Rows with
+// different lengths never share histograms, output positions or phase tables.
+namespace {
+struct Sparse8 {
+  qsa_decode48::Pair51 row[8];
+};
+__global__ void ScoreShort8(const __grid_constant__ Sparse8 rows) {
+  const auto& r=rows.row[blockIdx.y];
+  if (r.n>=qsa_decode48::kMin || blockIdx.x*16>=r.n) return;
+  ScoreOne8(reinterpret_cast<const __half*>(r.query),reinterpret_cast<const __half*>(r.pool),
+            r.n,r.scores,nullptr);
+}
+__global__ void ScoreLong8(const __grid_constant__ Sparse8 rows) {
+  const auto& r=rows.row[blockIdx.y];
+  if (r.n>=qsa_decode48::kMin) qsa_decode48::score51_row(r);
+}
+__global__ void RankShort8(const __grid_constant__ Sparse8 rows) {
+  const auto& r=rows.row[blockIdx.y];
+  if (blockIdx.x*16<r.n) RankOne8<256>(r.scores,r.start,r.n,r.positions);
+}
+__global__ void HistEight(const __grid_constant__ Sparse8 rows) {
+  qsa_decode48::histogram51_row(rows.row[blockIdx.y]);
+}
+__global__ void GatherRanksEight(const __grid_constant__ Sparse8 rows) {
+  qsa_decode48::gather51_row(rows.row[blockIdx.y]);
+}
+__global__ void RankEight(const __grid_constant__ Sparse8 rows) {
+  qsa_decode_long::rank51_row(rows.row[blockIdx.y]);
+}
+}  // namespace
+
+cudaError_t select8(const Batch8& batch,const __half* query,int* positions,int stride,
+                    void* scratch,size_t bytes,cudaStream_t stream) {
+  namespace d=qsa_decode48;
+  namespace old=qsa_decode_long;
+  static_assert(kQsaWinners==512 && kIndexGroup==4 && kQsaRankLimit==2304);
+  static const bool combine=[] {
+    const auto* boost=std::getenv("MV_BOOST_ATTN");
+    const auto* mode=std::getenv("MLC_DECODE8_SELECT");
+    return boost && !std::strcmp(boost,"1") && (!mode || std::strcmp(mode,"0")) &&
+           d::mode()==3 && old::enabled();
+  }();
+  int maxn=0, maxshort=0, count=0, longs=0;
+  bool eligible=combine && !((uintptr_t(query)|uintptr_t(scratch))&31);
+  for (const auto& r:batch.row) {
+    const int n=(r.length+1)/4;
+    if (n<=kQsaWinners) continue;
+    ++count;
+    maxn=std::max(maxn,n);
+    if(n<d::kMin) maxshort=std::max(maxshort,n);
+    else ++longs;
+    eligible &= !(uintptr_t(r.index)&31);
+  }
+  if (!count) return cudaSuccess;
+  if (stride!=2051) return cudaErrorInvalidValue;
+  const size_t pitch=align256(maxn*sizeof(float)), step=pitch+align256(sizeof(old::Workspace));
+  if (!eligible || maxn>d::kMaxTop || bytes<count*step) {
+    for(int i=0;i<8;++i) {
+      const auto& r=batch.row[i];
+      const int live=(r.length+1)/4;
+      if(live<=kQsaWinners) continue;
+      auto rc=select_positions(query+i*kIndexHeads*kIndexDim,r.index,r.length,1,live,
+                 kQsaWinners,stride,scratch,bytes,positions+i*stride,stream);
+      if(rc!=cudaSuccess) return rc;
+    }
+    return cudaSuccess;
+  }
+  Sparse8 rows{};
+  int b=0;
+  for(int i=0;i<8;++i) {
+    const auto& r=batch.row[i];
+    const int n=(r.length+1)/4;
+    if(n<=kQsaWinners) continue;
+    auto* base=static_cast<char*>(scratch)+b*step;
+    rows.row[b++]={reinterpret_cast<const uint4*>(query+i*kIndexHeads*kIndexDim),
+          reinterpret_cast<const uint4*>(r.index),n,r.length,reinterpret_cast<float*>(base),
+          reinterpret_cast<old::Workspace*>(base+pitch),positions+i*stride};
+  }
+  if(maxshort) ScoreShort8<<<dim3((maxshort+15)/16,count),32,0,stream>>>(rows);
+  if(longs) ScoreLong8<<<dim3((maxn+63)/64,count),64,0,stream>>>(rows);
+  if(maxn<=kQsaRankLimit) {
+    RankShort8<<<dim3((maxn+15)/16,count),256,0,stream>>>(rows);
+  } else {
+    // Every row has at least 513 visible groups. The histogram sample in
+    // window_for requires at least 256. All counters here fit in 16 bits.
+    static_assert(kQsaWinners>=256 && d::kMaxTop<65536);
+    const dim3 grid((maxn+d::kTile-1)/d::kTile,count);
+    HistEight<<<grid,d::kBins,0,stream>>>(rows);
+    GatherRanksEight<<<grid,d::kBins/2,0,stream>>>(rows);
+    RankEight<<<dim3(old::kBound/old::kPivots,count),old::kThreads,0,stream>>>(rows);
+  }
+  score48_count+=longs;
+  return cudaGetLastError();
+}
+
+cudaError_t scan8(const __half* qr,const int32_t* pos,const __half* keys,
+                  const __half* values,int stride,float* partial,__half* out,cudaStream_t st) {
+  const int splits=(stride+kTokensPerSplit-1)/kTokensPerSplit;
+  scan51<2><<<dim3(4,splits,8),512,0,st>>>(qr,pos,keys,values,stride,partial);
+  auto rc=cudaGetLastError();
+  if(rc!=cudaSuccess) return rc;
+  if(splits==17) merge_gather_fast<17><<<dim3(8,8*kQueryHeads),32,0,st>>>(partial,out);
+  else merge_attention<<<8*kQueryHeads,kHeadDim,0,st>>>(partial,splits,out);
+  return cudaGetLastError();
+}
+
 std::size_t select_scratch_bytes(int rows, int groups) {
   const std::size_t n = static_cast<std::size_t>(rows) * static_cast<std::size_t>(groups);
   std::size_t temp = 0;
@@ -790,12 +1150,23 @@ cudaError_t select_positions(const __half* q_index, const __half* pool, int star
   if (boost_attn && rows == 1 && groups >= 16 && groups == (start + 1) / kIndexGroup &&
       (reinterpret_cast<std::uintptr_t>(q_index) & 15u) == 0 &&
       (reinterpret_cast<std::uintptr_t>(pool) & 31u) == 0) {
+    // Preserve the original boost, row and pointer checks on either side.
+    if (qsa_decode48::mode() && qsa_decode_long::enabled() &&
+        qsa_decode48::launch(qsa_decode48::mode(), q_index, pool, start, rows, groups,
+                             top_groups, stride, keys_in, vals_in, keys_out, scratch_bytes - item_b,
+                             positions, stream)) { ++score48_count; return cudaGetLastError(); }
     select_score_decode<<<(groups + 15) / 16, kWarp, 0, stream>>>(
         q_index, pool, groups, keys_in, vals_in);
   } else {
     const dim3 score_grid((rows + 3) / 4, (groups + 63) / 64);
     select_score_kernel<<<score_grid, 128, 0, stream>>>(q_index, pool, start, rows, groups,
                                                       keys_in, vals_in);
+  }
+  // Single-row long decode only. Keep the exact existing WMMA score producer.
+  if (rows == 1 && qsa_decode_long::enabled() &&
+      qsa_decode_long::launch(keys_in, start, rows, groups, top_groups, stride, keys_out,
+                              scratch_bytes - item_b, positions, stream)) {
+    return cudaGetLastError();
   }
   static const bool split_top = [] {
     const char* setting = std::getenv("MLC_QSA_SPLIT_TOP");
@@ -843,4 +1214,126 @@ cudaError_t select_positions(const __half* q_index, const __half* pool, int star
   return cudaGetLastError();
 }
 
+namespace {
+constexpr int kPrefillRadixMinGroups = 16384;
+// Diagnostic only; never used to affect selection or output. Counts are
+// accumulated per worker and cleared explicitly by the harness after readout.
+thread_local unsigned long long g_qsa_compact = 0, g_qsa_refine = 0;
+bool qsa_selection_counts_enabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MLC_QSA_SELECTION_COUNTS");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return enabled;
+}
+bool use_radix_top(int groups) {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MLC_QSA_PREFILL_RADIX");
+    return value && std::strcmp(value, "1") == 0;
+  }();
+  static const int crossover = [] {
+    const char* opt=std::getenv("MLC_QSA_RADIX50");
+    if (opt) for (int n=4096;n<16384;n+=2048) {
+      char buf[16]; std::snprintf(buf,sizeof(buf),"%d",n);
+      if (!std::strcmp(opt,buf)) return n;
+    }
+    return kPrefillRadixMinGroups;
+  }();
+  return enabled && groups >= crossover;
+}
+}  // namespace
+
+std::size_t select_prefill_scratch_bytes(int rows, int groups) {
+  const auto score = align256(std::size_t(rows) * groups * sizeof(float));
+  if (groups < kPrefillRadixMinGroups || !use_radix_top(groups)) {
+    const auto split=score+qsa_list_bytes<256,9>(rows,groups);
+    if (!use_radix_top(groups)) return split;
+    const auto radix=score+qsa_radix_top_bytes(rows,groups)+(qsa_selection_counts_enabled()?2*sizeof(unsigned):0);
+    return std::max(split,radix);
+  }
+  // Runtime selects a common row batch size using its final group's depth.
+  // Keep bounds monotonic across the cheaper radix switch: preceding batches
+  // of a ragged append may still take the split-list path just below it.
+  constexpr int before_radix = kPrefillRadixMinGroups - 1;
+  const auto before = align256(std::size_t(rows) * before_radix * sizeof(float)) +
+                      qsa_list_bytes<256, 9>(rows, before_radix);
+  const auto count_bytes = qsa_selection_counts_enabled() ? 2 * sizeof(unsigned) : 0;
+  return std::max(before, score + qsa_radix_top_bytes(rows, groups) + count_bytes);
+}
+
+cudaError_t read_qsa_selection_counts(unsigned* out) {
+  if (!out) return cudaErrorInvalidValue;
+  out[0] = static_cast<unsigned>(g_qsa_compact);
+  out[1] = static_cast<unsigned>(g_qsa_refine);
+  g_qsa_compact = g_qsa_refine = 0;
+  return cudaSuccess;
+}
+
+
+cudaError_t select_prefill_positions(const __half* q_index, const __half* pool, int start, int rows,
+                                     int groups, int stride, void* scratch,
+                                     std::size_t scratch_bytes, int32_t* positions,
+                                     cudaStream_t stream) {
+  if (rows < 4 || rows > 65535 || groups <= kQsaWinners ||
+      groups > kQsaGroupLimit || start < 0 || (start + 1) / kIndexGroup <= kQsaWinners ||
+      (start + rows) / kIndexGroup != groups ||
+      stride != kQsaWinners * kIndexGroup + kIndexGroup - 1 || !scratch ||
+      scratch_bytes < select_prefill_scratch_bytes(rows, groups)) {
+    return cudaErrorInvalidValue;
+  }
+  const std::size_t offset = align256(std::size_t(rows) * groups * sizeof(float));
+  auto* keys = static_cast<float*>(scratch);
+  auto* lists = reinterpret_cast<QsaKey*>(static_cast<char*>(scratch) + offset);
+  static const int tiled = [] {
+    const char* value = std::getenv("MLC_QSA_PREFILL_SCORE");
+    return value && value[0] >= '1' && value[0] <= '6' && value[1] == '\0' ? value[0] - '0' : 0;
+  }();
+  if (tiled && rows >= 8 && (reinterpret_cast<std::uintptr_t>(q_index) & 15u) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(pool) & 15u) == 0) {
+    if (tiled == 6 && launch_select_score_tiled_wide<8, 12, 16>(
+                          q_index, pool, start, rows, groups, keys, stream)) {
+      // Wider K tile, opt-in below.
+    } else if (tiled == 5 && launch_select_score_tiled_wide<8, 8, 16>(
+                          q_index, pool, start, rows, groups, keys, stream)) {
+      // Wide opt-in above.
+    } else if (tiled == 4) launch_select_score_tiled<8, 2, 8>(q_index, pool, start, rows, groups, keys, stream);
+    else if (tiled == 3) launch_select_score_tiled<6, 4, 8>(q_index, pool, start, rows, groups, keys, stream);
+    else if (tiled == 2) {
+      if (!qsa_score50::run(qsa_score50::mode(), q_index, pool, start, rows, groups, keys, stream))
+        launch_select_score_tiled<4, 4, 8>(q_index, pool, start, rows, groups, keys, stream);
+      else score50_rows+=rows;
+    }
+    else launch_select_score_tiled<2, 4, 4>(q_index, pool, start, rows, groups, keys, stream);
+  } else {
+    select_score_kernel<<<dim3((rows + 3) / 4, (groups + 63) / 64), 128, 0, stream>>>(
+        q_index, pool, start, rows, groups, keys, nullptr);
+  }
+  const auto result = cudaGetLastError();
+  if (result != cudaSuccess) return result;
+  if (groups<kPrefillRadixMinGroups && use_radix_top(groups)) radix50_rows+=rows;
+  const bool selected = use_radix_top(groups)
+      ? qsa_radix_top(keys, start, rows, groups, stride, lists,
+                      scratch_bytes - offset, positions, stream)
+      : qsa_split_top_original<256, 9>(keys, start, rows, groups, stride, lists,
+                                       scratch_bytes - offset, positions, stream);
+  if (!selected) {
+    return cudaErrorInvalidValue;
+  }
+  if (use_radix_top(groups) && qsa_selection_counts_enabled()) {
+    unsigned counts[2] = {};
+    const auto copy = cudaMemcpy(
+        counts, reinterpret_cast<const void*>(reinterpret_cast<const char*>(lists) +
+                                              qsa_radix_top_bytes(rows, groups)),
+        2 * sizeof(unsigned), cudaMemcpyDeviceToHost);
+    if (copy != cudaSuccess) return copy;
+    g_qsa_compact += counts[0];
+    g_qsa_refine += counts[1];
+  }
+  return cudaGetLastError();
+}
+
 }  // namespace mlc::llm::volta_kv
+
+#include "qsa_tp2.cuh"
+
+#include "deep_wire.cuh"

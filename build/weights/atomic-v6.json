@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "atomicchat-qwen4-35b-a3b-v6-ad-q4-k-m",
+  "repository": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+  "revision": "dbc6fe05b1d4f517c2a7f166f092b7ff91c844fd",
+  "flavor": "AD-Q4_K_M",
+  "embedded_template_sha256": "4b096e31896da69944704c0a87bb59f32e713fd4abaa45b714014a590abfb365",
+  "tokenizer_sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+  "shards": [
+    {"role":"main","file":"Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf","nbytes":24496398624,"sha256":"0348b2cef11d8364a3c24da4ff85bcedda56e1d2bf32a8c6920f3045b107eb82","header_sha256":"f9f3da84f28f9e73446e16f5265ff88ffeb08cfe8a4502441e3851607f2c2fb3"},
+    {"role":"ple","file":"Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf","nbytes":14080315584,"sha256":"4efe6316660dd33f098820555c7f94b5c4d8c895421185b228314be08c8fd651","header_sha256":"f2514277fe44a1788a3ece21a3466077ddca0bc1d49998c7069e8ca004c201c9"}
+  ]
+}

@@ -25,6 +25,8 @@
 
 #include "gguf_kernels.h"
 #include "mhc_down_v2.h"
+#include "dense8.cuh"
+#include "bf8.cuh"
 
 #include <cuda_runtime.h>
 
@@ -390,6 +392,14 @@ __global__ void gather(const int32_t* ids, const uint8_t* packed, const int32_t*
         __syncthreads();
         return gather_row<kQ5_K, false>(reinterpret_cast<const uint8_t*>(cache), nullptr, k, out_row);
       }
+      // Stage all 136 vectors; the gather block has only 128 threads.
+      if (!Permuted && k == 2048 && desc[1] == kQ8_0 && !(uintptr_t(row) & 15)) {
+        __shared__ uint4 q8_cache[136];
+        for (int i=threadIdx.x; i<136; i+=blockDim.x)
+          q8_cache[i] = reinterpret_cast<const uint4*>(row)[i];
+        __syncthreads();
+        return gather_row<kQ8_0, false>(reinterpret_cast<const uint8_t*>(q8_cache), nullptr, k, out_row);
+      }
       switch (desc[1]) {
         case kF32: return gather_row<kF32, Permuted>(row, columns, k, out_row);
         case kF16: return gather_row<kF16, Permuted>(row, columns, k, out_row);
@@ -598,6 +608,76 @@ int WideDotThreads() {
 }
 
 }  // namespace
+
+namespace {
+template<int Pitch>
+struct Decode8Fallback {
+  // The byte-addressed generic path also accepts unaligned descriptors.
+  // Check every supported row's exact extent before using the offset.
+  __device__ static bool Valid(int2 d,int n) {
+    int bytes;
+    switch (d.y) {
+      case kF32: bytes=8192; break;
+      case kF16: case kBF16: bytes=4096; break;
+      case kQ8_0: bytes=2176; break;
+      case kQ4_K: bytes=144*8; break;
+      case kQ5_K: bytes=176*8; break;
+      case kQ6_K: bytes=210*8; break;
+      case kIQ4_XS: bytes=136*8; break;
+      default: return false;
+    }
+    return d.x>=0 && d.x<=n*Pitch-bytes;
+  }
+  template<int B,int Rows>
+  __device__ static __noinline__ void Run(const __half* x,const uint8_t* packed,
+                                         const int2* rows,__half* out,int n,int first) {
+    static_assert(B%4==0);
+    for(int j=0;j<Rows;++j) {
+      const int r=first+j;
+      if(!Valid(rows[r],n)) {
+        if ((threadIdx.x&31)==0)
+          for(int b=0;b<B;++b) out[b*n+r]=__float2half_rn(invalid_value());
+        continue;
+      }
+      for(int b=0;b<B;b+=4) {
+        project_row<4,false>(packed,reinterpret_cast<const int32_t*>(rows+r),nullptr,
+                             x+2048*b,out+b*n+r,n,2048,4,threadIdx.x&31);
+      }
+    }
+  }
+};
+}
+
+cudaError_t dense8_bf(const __half* x,const uint8_t* w,const int32_t* desc,int n,
+                       __half* y,cudaStream_t stream) {
+  if(!x||!w||!desc||!y||(uintptr_t(x)&3)||(uintptr_t(w)&3)||(uintptr_t(desc)&7))
+    return cudaErrorInvalidValue;
+  const auto* rows=reinterpret_cast<const int2*>(desc);
+  using Slow=Decode8Fallback<4096>;
+  if (n==640) {
+    decode8::BFloat<4,1,256,4,true,Slow><<<dim3(n/16,2),256,0,stream>>>(x,w,rows,y,n);
+  } else if (n==2048) {
+    decode8::BFloat<4,2,256,8,true,Slow><<<dim3(n/32,2),256,0,stream>>>(x,w,rows,y,n);
+  } else if (n==8192) {
+    decode8::BFloat<8,2,256,4,true,Slow><<<n/32,256,0,stream>>>(x,w,rows,y,n);
+  } else return cudaErrorInvalidValue;
+  return cudaGetLastError();
+}
+
+cudaError_t dense8_raw(const __half* x,const uint8_t* w,const int32_t* desc,int n,
+                        __half* y,cudaStream_t stream) {
+  if(!x||!w||!desc||!y||(uintptr_t(x)&3)||(uintptr_t(w)&1)||(uintptr_t(desc)&7))
+    return cudaErrorInvalidValue;
+  const auto* rows=reinterpret_cast<const int2*>(desc);
+  if (n==2048) {
+    decode8::Dense<2,4,2,8,128,false,true,Decode8Fallback<2176>><<<dim3(n/16,2),128,0,stream>>>(x,w,rows,y,n);
+  } else if(n==6176) {
+    decode8::Dense<2,4,2,4,128,false,false,Decode8Fallback<2176>><<<dim3(n/16,2),128,0,stream>>>(x,w,rows,y,n);
+  } else if(n==4608 || n==124160 || n==8192) {
+    decode8::Dense<2,8,2,4,256,false,true,Decode8Fallback<2176>><<<n/32,256,0,stream>>>(x,w,rows,y,n);
+  } else return cudaErrorInvalidValue;
+  return cudaGetLastError();
+}
 
 cudaError_t linear(const __half* x, const uint8_t* packed, const int32_t* rows,
                    const int32_t* columns, int m, int n, int k, __half* out,

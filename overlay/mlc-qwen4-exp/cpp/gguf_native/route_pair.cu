@@ -261,6 +261,15 @@ cudaError_t launch_pair(const __half* x, const int32_t* ids, const uint8_t* pack
 
 #include "route_pair_v3.cuh"
 
+cudaError_t route56(const __half* x, const int32_t* ids, const uint8_t* packed,
+                     const int32_t* rows, __half* out, cudaStream_t stream, int b) {
+  if (b < 3 || b > 128) return cudaErrorInvalidValue;
+  const dim3 grid(kFeatures / 8, b * kRoutes);
+  paired_gate_up_v3<128, 2, true, true, true, true><<<grid, 128, 0, stream>>>(
+      x, ids, packed, reinterpret_cast<const int2*>(rows), out);
+  return cudaGetLastError();
+}
+
 cudaError_t route_two(const __half* x, const int32_t* ids, const uint8_t* packed,
                       const int32_t* rows, __half* out, cudaStream_t stream) {
   const dim3 grid(kFeatures / 8, 2 * kRoutes);

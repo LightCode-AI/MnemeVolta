@@ -65,12 +65,19 @@ for symbol in (b'mlc.gguf_native.capture.tp2_write', b'mlc.gguf_native.capture.g
                b'vm.builtin.mlc_qwen4_gdn_chunk_into', b'vm.builtin.mlc_qwen4_tp2_bulk',
                b'mlc.gguf_native.capture.gdn_tail', b'mlc.gguf_native.capture.router_weights',
                b'mlc.gguf_native.capture.parallel_gate', b'mlc.gguf_native.capture.parallel_down',
-               b'vm.builtin.mlc_gguf_native_gate_prefill', b'mlc.gguf_native.capture.moe_tail', b'batch_decode_pair'):
+               b'vm.builtin.mlc_gguf_native_gate_prefill', b'mlc.gguf_native.capture.moe_tail', b'batch_decode_pair', b'batch_decode_b4', b'batch_decode_b8', b'batch_decode_b8_local'):
     if bool(re.search(rb'(?<![a-zA-Z0-9_])' + re.escape(symbol) + rb'(?![a-zA-Z0-9_])', blob)) != (sys.argv[2] == 'optimized'):
         raise SystemExit(f'Unexpected graph dispatch for {symbol!r}')
 PY
 printf '%s\n' "${QV_KERNELS-optimized}" > "$stage/kernels"
-printf '%s\n' 'paired-tp2-boost3' > "$stage/runtime-abi"
+printf '%s\n' 'qwen4-tp2-wide-v2' > "$stage/runtime-abi"
+schema=$("$QV_PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["schema_version"])' "$QV_MODEL/gguf-native-layout.json")
+[[ $schema == 1 || $schema == 2 ]] || { echo 'Unknown layout schema.' >&2; exit 2; }
+if [[ $schema == 2 ]]; then
+    [[ ${QV_KERNELS-optimized} == optimized ]] || { echo 'v2 requires optimized graph' >&2; exit 2; }
+    sha256sum "$QV_MODEL/gguf-native-layout.json" > "$stage/native-v2"
+    metadata+=(work/graph/native-v2)
+fi
 mv -nT -- "$stage" work/graph
 [[ ! -d $stage ]] || { echo '目标目录已存在，未发布' >&2; exit 2; }
 sha256sum work/graph/qwen4-v100-native.so work/graph/kernels work/graph/runtime-abi "${libs[@]}" "${metadata[@]}" > work/graph/BUILD.sha256

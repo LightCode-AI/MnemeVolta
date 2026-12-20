@@ -29,6 +29,31 @@
 
 #include <cstdlib>
 #include <limits>
+#include "mhc45.cuh"
+#include <cstring>
+namespace {
+thread_local int64_t mhc_calls = 0;
+__device__ unsigned int mhc_error = 0;
+__global__ void CompareMhc47(const __half* ref, const __half* got) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < mhc45::M*mhc45::N && __half_as_ushort(ref[idx]) != __half_as_ushort(got[idx]))
+    atomicCAS(&mhc_error, 0u, unsigned(idx+1));
+}
+int Plan47() {
+  const char* p = std::getenv("MLC_NATIVE_MHC47");
+  if (!p || std::strcmp(p,"0")==0) return 0;
+  if (std::strcmp(p,"verify")==0) return 2;
+  return std::strcmp(p,"6")==0 ? 1 : -1;
+}
+}  // namespace
+
+// One process per rank. The driver queries only after synchronizing both workers.
+extern "C" int64_t gguf_mhc47_calls() {
+  unsigned idx = 0;
+  if (Plan47()==2 && cudaMemcpyFromSymbol(&idx,mhc_error,sizeof(idx))!=cudaSuccess) return -1;
+  return idx ? -1-int64_t(idx) : mhc_calls;
+}
+
 
 namespace {
 using namespace mlc::llm::gguf_native;
@@ -387,6 +412,34 @@ extern "C" cublasStatus_t gguf_blas_prefill_linear(cublasHandle_t handle, const 
                                                    static_cast<__half*>(scratch), scratch_bytes,
                                                    stream));
   if (status != CUBLAS_STATUS_SUCCESS) return status;
+
+  if (m==512 && n==260 && k==8192) {
+    static thread_local const int mode = Plan47();
+    if (mode) {
+      const auto* weights = static_cast<const __half*>(scratch);
+      if (mode<0 || columns || !mhc45::eligible(x,weights,out,m,n,k)) return CUBLAS_STATUS_INVALID_VALUE;
+      if (mhc_calls==0) {
+        int dev=-1,major=0,minor=0;
+        if (cudaGetDevice(&dev)!=cudaSuccess ||
+            cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev)!=cudaSuccess ||
+            cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev)!=cudaSuccess ||
+            major!=7 || minor!=0) return CUBLAS_STATUS_ARCH_MISMATCH;
+      }
+      ++mhc_calls;
+      if (mode==1) return blas_status(mhc45::run<6>(x, weights, out, stream));
+      // For diagnostic runs, use the unused tail of the existing 32 MiB BLAS slab.
+      // Keep the stock output live in the graph. Compare before the next BLAS call.
+      if (scratch_bytes < sizeof(__half)*(k+m)*n) return CUBLAS_STATUS_INVALID_VALUE;
+      auto* mirror = static_cast<__half*>(scratch)+n*k;
+      if (mhc45::run<6>(x, weights, mirror, stream)!=cudaSuccess) return CUBLAS_STATUS_EXECUTION_FAILED;
+      const float a=1.f,b=0.f;
+      const auto rc=cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,n,m,k,&a,scratch,CUDA_R_16F,k,
+                                x,CUDA_R_16F,k,&b,out,CUDA_R_16F,n,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT);
+      if (rc!=CUBLAS_STATUS_SUCCESS) return rc;
+      CompareMhc47<<<(m*n+255)/256,256,0,stream>>>(out,mirror);
+      return blas_status(cudaGetLastError());
+    }
+  }
 
   // cuBLAS is column-major: [N,M] = W^T[N,K] * X^T[K,M], i.e. row-major [M,N] in memory.
   // The default algorithm enables Tensor Cores when appropriate in cuBLAS 11+ (including

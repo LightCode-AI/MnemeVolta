@@ -359,6 +359,12 @@ __global__ void tg_down(const __half* __restrict__ x, const int32_t* __restrict_
   // both tokens consume the same weights, with independent ordered chains.
   if constexpr (Joint) {
     constexpr int batch = Pair ? 2 : 1;
+    const int row0 = blockIdx.z * batch;
+    x += row0 * kRoutes * kK;
+    ids += row0 * kRoutes;
+    out += row0 * kRoutes * kN;
+    sx += row0 * kK;
+    sy += row0 * kN;
     if (route == batch * kRoutes) {
       const int2 desc = sr[r];
       if (desc.x < 0 || desc.y != kQ8_0) {
@@ -459,6 +465,15 @@ cudaError_t launch_parallel_down(const __half* x,const int* ids,const uint8_t* p
                                    cudaStream_t stream) {
   tg_down<false,true,true><<<dim3(kN/16,9),128,0,stream>>>(x,ids,packed,reinterpret_cast<const int2*>(rows),
       out,sx,sw,reinterpret_cast<const int2*>(sr),sy);
+  return cudaGetLastError();
+}
+
+cudaError_t down56(const __half* x, const int* ids, const uint8_t* packed, const int* rows,
+                    const __half* sx, const uint8_t* sw, const int* sr, __half* out, __half* sy,
+                    cudaStream_t stream, int b) {
+  if (b < 3 || b > 128) return cudaErrorInvalidValue;
+  tg_down<false,true,true><<<dim3(kN/16,9,b),128,0,stream>>>(x,ids,packed,
+      reinterpret_cast<const int2*>(rows),out,sx,sw,reinterpret_cast<const int2*>(sr),sy);
   return cudaGetLastError();
 }
 

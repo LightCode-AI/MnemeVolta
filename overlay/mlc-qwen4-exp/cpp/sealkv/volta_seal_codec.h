@@ -110,6 +110,21 @@ cudaError_t vsc_gather_pair4(const vsc_pool* pool, cudaStream_t stream, const in
                              int entries, int sink, int boundary, const __half* ks, const __half* vs,
                              const __half* kt, const __half* vt, int tail, __half* k, __half* v);
 
+/* Stage the union of sealed groups for one sparse prefill tile (Seal4 only).
+ * Input positions are in QSA order: each of the first stride/4 complete groups
+ * starts at an absolute multiple of four, followed by its three consecutive
+ * tokens. Other positions must be padding or the final dense, incomplete group.
+ * As for vsc_decode_positions, the caller guarantees residency. `boundary` is
+ * the largest per-query seal boundary; `sink` and `cold` must be block-aligned.
+ * Same-stream scratch: rank[(boundary-sink)/4], list[1+rows*(stride/4)]
+ * (counter then group IDs), K/V[rows*stride][256]. Each sealed token p is staged
+ * at row 4*rank[(p-sink)/4]+(p%4). Rank assignment is not deterministic, but
+ * the FP16 vectors and the attention input order are unchanged.
+ */
+cudaError_t vsc_stage_tile4(const vsc_pool* pool, cudaStream_t stream, const int32_t* positions,
+                            int start, int rows, int stride, int sink, int cold, int boundary,
+                            int32_t* rank, int32_t* list, __half* keys, __half* values);
+
 /* Bytes per sealed block for one side, including codes, scales and mean. */
 static inline size_t vsc_block_bytes(int bits) {
   if (bits != 2 && bits != 4) return 0;

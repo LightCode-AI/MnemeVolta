@@ -1668,7 +1668,7 @@ class Qwen35GatedDeltaNet(nn.Module):
         if (
             os.environ.get("QWEN4_SM70_GDN_FRONT") == "1"
             and os.environ.get("QWEN4_VOLTA_LONG_CACHE") == "1"
-            and isinstance(b, int) and isinstance(s, int) and b in (1, 2) and s == 1
+            and isinstance(b, int) and isinstance(s, int) and 1 <= b <= 128 and s == 1
             and state_io is not None and self.dtype == "float16"
             and (n_kh, n_vh, K, V) == (8, 16, 128, 128)
             and self.config.linear_conv_kernel_dim == 4

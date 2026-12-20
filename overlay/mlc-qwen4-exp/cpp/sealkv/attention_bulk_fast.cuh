@@ -59,12 +59,15 @@ __device__ __forceinline__ float bulk_factors(const float* scores, int count, in
   return carry;
 }
 
-template <int Heads, int Warps, int Unroll, bool Pair = false>
+template <int Heads, int Warps, int Unroll, bool Pair = false, bool Ranked = false, int Phase = 0>
 __global__ void attention_bulk_fast(const __half* __restrict__ q, const int32_t* positions,
                                     int start, const __half* k_sink, const __half* v_sink,
                                     const __half* k_tail, const __half* v_tail, int tail_capacity,
                                     const __half* k_mirror, const __half* v_mirror, int stride,
-                                    float* __restrict__ partial) {
+                                    float* __restrict__ partial, const int32_t* rank = nullptr,
+                                    const int32_t* last = nullptr) {
+  if constexpr (Phase == 1) { if (blockIdx.y >= 32 && *last >= kBoundGroups) return; }
+  if constexpr (Phase == 2) { if (*last < kBoundGroups) return; }
   static_assert(kTokensPerSplit == 128 && kHeadDim == 256 && kWarp == 32 && kQueryHeads == 8);
   static_assert((Heads == 4 || Heads == 8) && (Warps == 4 || Warps == 8));
   constexpr int threads = Warps * kWarp, cols = kHeadDim / threads;
@@ -97,7 +100,9 @@ __global__ void attention_bulk_fast(const __half* __restrict__ q, const int32_t*
     for (int i = 0; i < 3; ++i) if (i < warp) j += live[i];
     const int boundary = max(kSink, (start + row - kSealCold) / kBlock * kBlock);
     const bool sink = token < kSink, sealed = !sink && token < boundary;
-    const int offset = (sink ? token : sealed ? token - kSink : token % tail_capacity) * kHeadDim;
+    const int index = sink ? token : sealed ? sealed_index<Ranked>(token, rank)
+                                             : token % tail_capacity;
+    const int offset = index * kHeadDim;
     key[j] = (sink ? k_sink : sealed ? k_mirror : k_tail) + offset;
     value[j] = (sink ? v_sink : sealed ? v_mirror : v_tail) + offset;
   }
@@ -187,18 +192,19 @@ __global__ void attention_bulk_fast(const __half* __restrict__ q, const int32_t*
   }
 }
 
-template <int Heads = 8, int Warps = 8, int Unroll = 4, bool Pair = false>
+template <int Heads = 8, int Warps = 8, int Unroll = 4, bool Pair = false, bool Ranked = false>
 inline void launch_attention_bulk_fast(const __half* queries, const int32_t* positions, int start,
                                        const __half* k_sink, const __half* v_sink,
                                        const __half* k_tail, const __half* v_tail,
                                        int tail_capacity, const __half* k_mirror,
                                        const __half* v_mirror, int rows, int stride,
-                                       float* workspace, __half* output, cudaStream_t stream) {
+                                       float* workspace, __half* output, cudaStream_t stream,
+                                       const int32_t* rank = nullptr) {
   const int splits = (stride + kTokensPerSplit - 1) / kTokensPerSplit;
-  attention_bulk_fast<Heads, Warps, Unroll, Pair>
+  attention_bulk_fast<Heads, Warps, Unroll, Pair, Ranked>
       <<<dim3(splits, rows, kQueryHeads / Heads), kWarp * Warps, 0, stream>>>(
           queries, positions, start, k_sink, v_sink, k_tail, v_tail, tail_capacity,
-          k_mirror, v_mirror, stride, workspace);
+          k_mirror, v_mirror, stride, workspace, rank);
   merge_attention<<<rows * kQueryHeads, kHeadDim, 0, stream>>>(workspace, splits, output);
 }
 

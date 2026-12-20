@@ -5,6 +5,7 @@ Source layout: llama.cpp d3178706c44c, conversion/qwen4exp.py, conversion/qwen.p
 not a parameter here; its original IQ4_NL file is consumed by the host gather.
 """
 
+import hashlib
 import struct
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -43,12 +44,14 @@ class HeaderTensor:
     name: str
     shape: tuple[int, ...]  # GGML convention, fastest axis first.
     type_id: int
+    offset: int = 0  # Relative to the aligned GGUF data section, not the file.
 
 
 @dataclass(frozen=True)
 class Header:
     fields: dict
     tensors: list[HeaderTensor]
+    data_start: int = 0
 
 
 def read_header(path: Path) -> Header:
@@ -61,7 +64,7 @@ def read_header(path: Path) -> Header:
     scalar_formats = {
         0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d",
     }
-    size = path.stat().st_size
+    size = min(path.stat().st_size, 64 << 20)  # Header parsing must not read weights.
     with path.open("rb") as stream:
         def take(n, keep=True):
             if n > size - stream.tell():
@@ -79,6 +82,8 @@ def read_header(path: Path) -> Header:
 
         def text(keep=True):
             (n,) = unpack("Q")
+            if n > (4 << 20):
+                raise ValueError(f"{path}: oversized GGUF string")
             return take(n, keep).decode("utf-8") if keep else take(n, False)
 
         def value(type_id, keep=True):
@@ -86,6 +91,8 @@ def read_header(path: Path) -> Header:
                 return text(keep)
             if type_id == 9:
                 item_type, n = unpack("IQ")
+                if n > (1 << 20) or (keep and n > 65536):
+                    raise ValueError(f"{path}: oversized GGUF metadata array")
                 if item_type in scalar_formats:
                     fmt = scalar_formats[item_type]
                     raw = take(n * struct.calcsize("<" + fmt), keep)
@@ -107,16 +114,30 @@ def read_header(path: Path) -> Header:
         if take(4) != b"GGUF" or unpack("I")[0] != 3:
             raise ValueError(f"{path}: expected little-endian GGUF v3")
         ntensors, nfields = unpack("QQ")
-        fields, tensors = {}, []
+        if ntensors > 32768 or nfields > 4096:
+            raise ValueError(f"{path}: oversized GGUF directory")
+        fields, tensors, seen = {}, [], set()
         for _ in range(nfields):
             key = text()
+            if key in seen or key.startswith('_header.'):
+                raise ValueError(f"{path}: duplicate or reserved GGUF metadata field {key}")
+            seen.add(key)
             (type_id,) = unpack("I")
-            keep = not key.startswith("tokenizer.")
+            keep = not key.startswith("tokenizer.") or key in (
+                'tokenizer.ggml.eos_token_id', 'tokenizer.ggml.padding_token_id')
+            pos = stream.tell()
             field = value(type_id, keep)
             if keep:
-                if key in fields:
-                    raise ValueError(f"{path}: duplicate GGUF metadata field {key}")
                 fields[key] = field
+            elif key in ('tokenizer.ggml.tokens', 'tokenizer.ggml.merges', 'tokenizer.chat_template'):
+                length = stream.tell() - pos
+                stream.seek(pos)
+                raw = take(length)
+                fields['_header.' + key] = hashlib.sha256(raw).hexdigest()
+                if key == 'tokenizer.ggml.tokens':
+                    if type_id != 9 or struct.unpack_from('<I', raw)[0] != 8:
+                        raise ValueError('expected string token array')
+                    fields['_header.vocab_rows'] = struct.unpack_from('<Q', raw, 4)[0]
         for _ in range(ntensors):
             name = text()
             (ndim,) = unpack("I")
@@ -125,9 +146,13 @@ def read_header(path: Path) -> Header:
             dims = unpack(f"{ndim}Q")
             if 0 in dims:
                 raise ValueError(f"{path}: invalid GGUF tensor dim in {name!r}")
-            type_id, _offset = unpack("IQ")
-            tensors.append(HeaderTensor(name, dims, type_id))
-    return Header(fields, tensors)
+            type_id, offset = unpack("IQ")
+            tensors.append(HeaderTensor(name, dims, type_id, offset))
+        alignment = fields.get('general.alignment', 32)
+        if type(alignment) is not int or not 8 <= alignment <= 65536 or alignment & (alignment-1):
+            raise ValueError(f"{path}: invalid GGUF alignment")
+        data_start = (stream.tell() + alignment - 1) // alignment * alignment
+    return Header(fields, tensors, data_start)
 
 
 def open_main_shards(paths: Sequence[Path], *, header_only=False):

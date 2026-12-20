@@ -195,6 +195,8 @@ def main():
     if not 8 <= args.chunk <= (8192 if args.runtime_greedy else 224) or not 1024 <= args.port <= 65535:
         p.error("invalid chunk size or port")
     config = json.loads((args.model / "mlc-chat-config.json").read_text())
+    if 'native_weight_id' in config:
+        p.error('manifest-based weights are text-benchmark only until HTTP acceptance')
     if config.get("quantization") != "gguf_q4_k_m" or config.get("tensor_parallel_shards") != 2:
         p.error("requires the offline native Q4_K_M rank cache and TP2")
     args.context_cache = ContextCache(None, args.cache_bytes)

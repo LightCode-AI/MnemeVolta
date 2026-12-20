@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Exact 32-chain dot product with the plane layout and reduction of q8fast.
 #include "push_q8.h"
+#include <cstdlib>
+#include <cstring>
 #include <cuda_runtime.h>
 
 namespace mlc::llm::gguf_native {
@@ -34,6 +36,8 @@ __device__ __forceinline__ void decode(const uint8_t* q, float d, float (&w)[W])
 template<int B, int W, int R, int D, bool Magic, bool Stage, int NT>
 __global__ void project_push(const __half* __restrict__ x, const uint8_t* __restrict__ q,
                              const uint2* __restrict__ ds, __half* __restrict__ y, int n) {
+  x += blockIdx.y * B * K;
+  y += blockIdx.y * B * n;
   constexpr int L = 32 / W;
   static_assert((NT / L * R) <= 32 && D % 4 == 0 && 64 % D == 0);
   [[maybe_unused]] __shared__ float2 sx[Stage ? B*K/2 : 1];
@@ -112,8 +116,11 @@ __global__ void project_push(const __half* __restrict__ x, const uint8_t* __rest
   }
 }
 
+#include "scale48.cuh"
+
 template<int B>
 cudaError_t launch(const __half* x, const uint8_t* q, int n, __half* y, cudaStream_t st, int m) {
+  if (m>=21) return launch48<B>(x,q,n,y,st,m);
   auto ds = reinterpret_cast<const uint2*>(q+n*K);
 #define RUN(W,R,D,M,S,T) project_push<B,W,R,D,M,S,T><<<n*32/(W*R*T),T,0,st>>>(x,q,ds,y,n)
   // W = adjacent codes, R = register-tiled rows, D = unroll,
@@ -146,8 +153,62 @@ cudaError_t launch(const __half* x, const uint8_t* q, int n, __half* y, cudaStre
 }
 }  // namespace
 
+// SPDX-License-Identifier: Apache-2.0
+// Rare, non-512 prefill tails still use the unmodified raw-block kernels.
+// The temporary buffer is private to this worker and ordered on its stream.
+namespace {
+__global__ void UnpackBlocks8(const unsigned short* __restrict__ src,
+                               unsigned short* __restrict__ dst, int blocks) {
+  const int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if (i>=blocks*16) return;
+  const int g=i/16;
+  dst[g*17+1+(i&15)]=src[i];
+  if(!(i&15)) dst[g*17]=src[16*blocks+g];
+}
+}
+cudaError_t unpack_blocks8(const uint8_t* src,uint8_t* dst,int n,cudaStream_t stream) {
+  if(!src||!dst||src==dst||(n!=2048 && n!=6176)||((uintptr_t(src)|uintptr_t(dst))&1))
+    return cudaErrorInvalidValue;
+  UnpackBlocks8<<<n*4,256,0,stream>>>(reinterpret_cast<const unsigned short*>(src),
+                                     reinterpret_cast<unsigned short*>(dst),n*64);
+  return cudaGetLastError();
+}
+
 cudaError_t push_q8(const __half* x, const uint8_t* planes, int n, int batch,
                     __half* out, cudaStream_t stream, int mode) {
+  if (batch > 2 && batch <= 128 && x && planes && out &&
+      (n == 2048 || n == 6176 || n == 124160) && !((uintptr_t(x) | uintptr_t(planes)) & 7)) {
+    // One weight load feeds eight ordered FP32 chains. Smaller full tiles
+    // and a scalar residue handle widths not divisible by eight, with no padding.
+    auto ds = reinterpret_cast<const uint2*>(planes+n*K);
+    static const bool planes8=[] {
+      const auto* s=std::getenv("MLC_DECODE8_DENSE");
+      return !s || std::strcmp(s,"0");
+    }();
+    if(batch==8 && planes8) {
+      if(n==2048) {
+        project_push<4,2,2,8,true,true,256><<<dim3(n/32,2),256,0,stream>>>(x,planes,ds,out,n);
+      } else {
+        project_push<8,2,4,4,true,false,64><<<n/16,64,0,stream>>>(x,planes,ds,out,n);
+      }
+      return cudaGetLastError();
+    }
+    if (batch >= 8) {
+      project_push<8,2,1,4,true,false,128><<<dim3(n/8,batch/8),128,0,stream>>>(x,planes,ds,out,n);
+      auto status = cudaGetLastError();
+      if (status != cudaSuccess) return status;
+      const int done = batch / 8 * 8;
+      x += done * K; out += done * n; batch -= done;
+    }
+    if (batch >= 2) {
+      project_push<2,2,1,4,true,false,128><<<dim3(n/8,batch/2),128,0,stream>>>(x,planes,ds,out,n);
+      auto status = cudaGetLastError();
+      if (status != cudaSuccess) return status;
+      const int done = batch / 2 * 2;
+      x += done * K; out += done * n; batch -= done;
+    }
+    return batch ? launch<1>(x,planes,n,out,stream,4) : cudaSuccess;
+  }
   if (!x || !planes || !out || (batch != 1 && batch != 2) ||
       (n != 2048 && n != 4608 && n != 6176 && n != 124160) ||
       ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(planes)) & 7))

@@ -246,3 +246,5 @@ cudaError_t mhc_mix_fast(const __half* act, const __half* normed, const uint8_t*
 }
 
 }  // namespace mlc::llm::gguf_native
+
+#include "mhc_mix50.cuh"

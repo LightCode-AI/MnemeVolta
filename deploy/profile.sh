@@ -14,7 +14,7 @@ if [[ ! -r ${QV_WORK:?source build/env.sh first}/graph/kernels ]]; then
     echo 'Missing graph profile; rebuild the runtime and graph in a fresh workspace.' >&2
     return 2
 fi
-if [[ ! -r $QV_WORK/graph/runtime-abi || $(<"$QV_WORK/graph/runtime-abi") != paired-tp2-boost3 ]]; then
+if [[ ! -r $QV_WORK/graph/runtime-abi || $(<"$QV_WORK/graph/runtime-abi") != qwen4-tp2-wide-v2 ]]; then
     echo 'Mismatch: rebuild the runtime, graph and service together in a fresh workspace.' >&2
     return 2
 fi
@@ -40,6 +40,19 @@ case $compiled_kernels in
     baseline) export MLC_NATIVE_Q8_PLANES=0 ;;
     *) echo 'Unknown kernel profile.' >&2; return 2 ;;
 esac
+export QV_COMPILED_KERNELS="$compiled_kernels"
+if [[ $compiled_kernels == optimized ]]; then
+    # New manifest builds start on original blocks, without rewriting the head.
+    planes_default=1
+    if [[ -f $QV_WORK/graph/native-v2 ]]; then planes_default=0; fi
+    case ${QV_Q8_PLANES-$planes_default} in
+        0) export MLC_NATIVE_Q8_PLANES=0 MLC_NEXT_EXPAND=0 ;;
+        1) export MLC_NATIVE_Q8_PLANES=1 MLC_NEXT_EXPAND="${QV_REPACK_HEAD-$planes_default}" ;;
+        *) echo 'QV_Q8_PLANES must be 0 or 1' >&2; return 2 ;;
+    esac
+    [[ $MLC_NEXT_EXPAND == 0 || $MLC_NEXT_EXPAND == 1 ]] || return 2
+    unset planes_default
+fi
 unset compiled_kernels
 export MLC_NATIVE_SERVICE_PROFILE=ram64-512k MLC_TP2_EXCHANGE=1
 export MLC_NATIVE_BLAS_PREFILL=1 MLC_NATIVE_DECODE_FAST=qwen4-dense MLC_NATIVE_DOWN_PAIR=1
@@ -54,7 +67,7 @@ export MLC_QSA_COMPACT_SORT=1 MLC_QSA_SHORT_SORT=1 MLC_QSA_SPLIT_TOP=1
 export MLC_SEAL_BULK_SPLIT=1 MLC_SEAL_PAIR_GATHER=1 MLC_SEAL_REUSE_GATHER=1 MLC_SEAL_SPLIT_ENCODE=1
 export MLC_VOLTA_BULK_FAST=h8w4 MLC_VOLTA_GATHER_SCAN=1 MLC_VOLTA_ROPE_TABLE=1 MLC_VOLTA_SCAN_FAST=1
 export NCCL_P2P_DISABLE=1 NCCL_SOCKET_IFNAME=lo
-if [[ $MLC_NATIVE_Q8_PLANES == 1 ]]; then
+if [[ $QV_COMPILED_KERNELS == optimized ]]; then
     export NCCL_PROTO=Simple NCCL_MIN_NCHANNELS=8 NCCL_MAX_NCHANNELS=8 NCCL_BUFFSIZE=524288
 else
     export NCCL_PROTO=LL NCCL_MIN_NCHANNELS=4 NCCL_MAX_NCHANNELS=4

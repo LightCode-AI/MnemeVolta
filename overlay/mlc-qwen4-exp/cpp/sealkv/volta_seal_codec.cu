@@ -1,6 +1,8 @@
+#include "bounded.h"
 // SPDX-License-Identifier: Apache-2.0
 
 #include "volta_seal_codec.h"
+#include "decode8.h"
 
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -624,6 +626,10 @@ __global__ void GatherPair4(vsc_pool pool, const int32_t* positions, int entries
   }
 }
 
+#include "seal_tile_gather.cuh"
+#include "seal_tile_fast4.cuh"
+#include "gather50.cuh"
+
 bool IsPoolValid(const vsc_pool* pool) {
   return pool != nullptr && pool->n_blocks > 0 && pool->codebook != nullptr &&
          pool->rht_sign != nullptr;
@@ -636,6 +642,170 @@ bool IsSideValid(const vsc_side_buf& b) {
 
 }  // namespace
 
+namespace {
+using mlc::llm::volta_kv::Batch8;
+using mlc::llm::volta_kv::kSink;
+// Reuse the split encoder unchanged except for row-specific input and output
+// pointers. threadIdx, K/V and trellis-half dimensions keep their meanings.
+__global__ void EncodeEight(const __grid_constant__ Batch8 batch, int tail) {
+  const auto& task = batch.row[blockIdx.x];
+  if (task.to_seal < 0) return;
+  const int slot=task.to_seal / VSC_BLOCK_TOKENS;
+  const auto& pool=task.seal;
+  const __half* input=(blockIdx.y ? task.vt : task.kt)+(task.to_seal % tail)*VSC_HEAD_DIM;
+
+  static_assert(kTokens == 16 && kWarps == 4 && kDim == 2 * kWidth);
+  __shared__ float residuals[kTokens * kWidth];
+  __shared__ SplitTrellis4::History histories[kWarps];
+
+  const int lane = threadIdx.x % kLanes, warp = threadIdx.x / kLanes;
+  const int ht = blockIdx.z * kWarps + warp;
+  const int half = ht / kTokens, base = half * kWidth;
+  const bool k_side = blockIdx.y == 0;
+  const auto output = k_side ? pool.k : pool.v;
+
+
+  for (int t = warp; t < kTokens; t += kWarps) {
+    float x[kWidth / kLanes];
+#pragma unroll
+    for (int j = 0; j < kWidth / kLanes; ++j) {
+      const int d = base + j * kLanes + lane;
+      x[j] = __half2float(input[t * kDim + d]) * static_cast<float>(pool.rht_sign[d]);
+    }
+    Hadamard(x, lane);
+#pragma unroll
+    for (int j = 0; j < kWidth / kLanes; ++j) {
+      residuals[t * kWidth + j * kLanes + lane] = x[j] * kInvSqrtHalf;
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+    __half* record = ht % kTokens == 0
+                         ? output.mean + static_cast<size_t>(slot) * VSC_MEAN_HALF_WORDS
+                         : nullptr;
+    PackSubtractMean<kWidth>(residuals, record, half, lane);
+  }
+  __syncthreads();
+  const size_t row = static_cast<size_t>(slot) * 2 * kTokens + ht;
+  SplitTrellis4::Encode(residuals + (ht % kTokens) * kWidth, pool.codebook, histories[warp],
+                        output.scale + row, output.codes + row * Trellis<4>::kRowBytes, lane);
+}
+template<int Warps, bool Shared, bool Together>
+__global__ void GatherEight(const __grid_constant__ Batch8 batch, const int32_t* positions,
+                            int entries, int tail, __half* keys, __half* values) {
+  const int r=blockIdx.z;
+  const auto& task=batch.row[r];
+  const auto& pool=task.seal;
+  const int sink=kSink, boundary=task.boundary;
+  const auto *ks=task.ks,*vs=task.vs,*kt=task.kt,*vt=task.vt;
+  positions+=r*entries;
+  keys+=r*entries*VSC_HEAD_DIM;
+  values+=r*entries*VSC_HEAD_DIM;
+
+  static_assert(kDim==256 && kTokens==16 && kLanes==32 && VSC_CODEBOOK_SIZE==1024);
+  const unsigned w=threadIdx.x/32, lane=threadIdx.x%32;
+  const int entry=blockIdx.x*(Together ? Warps/2 : Warps)+(Together ? (w/2) : w);
+  const int pos=entry<entries ? positions[entry] : -1;
+  const bool val=Together ? (w&1)!=0 : blockIdx.y!=0;
+  __shared__ float lut[Shared ? VSC_CODEBOOK_SIZE : 1];
+  if constexpr (Shared) {
+    #pragma unroll
+    for(int g=0;g<1024;g+=Warps*32)lut[g+threadIdx.x]=__half2float(pool.codebook[g+threadIdx.x]);
+    __syncthreads();
+  }
+  if(pos<0)return;
+  auto* dst=reinterpret_cast<uint2*>((val ? values : keys)+entry*kDim);
+  if(pos<sink || pos>=boundary){
+    const auto* src=(pos<sink ? (val?vs:ks) : (val?vt:kt)) + size_t(pos<sink ? pos : pos%tail)*kDim;
+    dst[lane]=reinterpret_cast<const uint2*>(src)[lane];
+    dst[32+lane]=reinterpret_cast<const uint2*>(src)[32+lane];
+    return;
+  }
+  const auto buf=val ? pool.v : pool.k;
+  const int block=pos/16;
+  const auto* mean=buf.mean+size_t(block)*VSC_MEAN_HALF_WORDS;
+  float x[2][4];char4 signs[2];
+  #pragma unroll
+  for(int h=0;h<2;++h){
+    const size_t row=size_t(block)*32+h*16+(pos&15);
+    const unsigned word=reinterpret_cast<const uint16_t*>(buf.codes)[row*32+lane];
+    const unsigned nib=reinterpret_cast<const uint16_t*>(mean)[h*32+lane];
+    const float scale=__half2float(buf.scale[row]);
+    const float step=__half2float(mean[kMeanScaleIndex+h]);
+    signs[h]=reinterpret_cast<const char4*>(pool.rht_sign)[h*32+lane];
+    const unsigned bits=word|(__shfl_sync(kWarpMask,word,(lane+1)&31)<<16);
+    #pragma unroll
+    for(int j=0;j<4;++j){
+      const unsigned i=(bits>>(j*4))&1023u;
+      const float v=Shared ? lut[i] : __half2float(pool.codebook[i]);
+      x[h][j]=fmaf(scale,v,step*(int((nib>>(j*4))&15u)-8));
+    }
+  }
+  StageHadamard4(x,lane);
+  #pragma unroll
+  for(int h=0;h<2;++h){
+    const auto s=signs[h];
+    const unsigned lo=StagePairBits4(x[h][0]*kInvSqrtHalf*s.x,x[h][1]*kInvSqrtHalf*s.y);
+    const unsigned hi=StagePairBits4(x[h][2]*kInvSqrtHalf*s.z,x[h][3]*kInvSqrtHalf*s.w);
+    dst[h*32+lane]=make_uint2(lo,hi);
+  }
+}
+}  // namespace
+
+namespace mlc::llm::volta_kv {
+cudaError_t seal8(const Batch8& rows,int tail,cudaStream_t st) {
+  EncodeEight<<<dim3(8,2,8),128,0,st>>>(rows,tail);
+  return cudaGetLastError();
+}
+cudaError_t gather8(const Batch8& rows,const int32_t* pos,int stride,int tail,
+                    __half* keys,__half* values,cudaStream_t st) {
+  for (const auto& r: rows.row) {
+    if (!CanGather50(r.seal,r.boundary,r.ks,r.vs,r.kt,r.vt,keys,values))
+      return cudaErrorInvalidValue;
+  }
+  GatherEight<4,true,false><<<dim3((stride+3)/4,2,8),128,0,st>>>(rows,pos,stride,tail,keys,values);
+  return cudaGetLastError();
+}
+}  // namespace mlc::llm::volta_kv
+
+extern "C" cudaError_t vsc_stage_tile4(const vsc_pool* pool, cudaStream_t stream,
+                                        const int32_t* positions, int start, int rows, int stride,
+                                        int sink, int cold, int boundary, int32_t* rank,
+                                        int32_t* list, __half* keys, __half* values) {
+  const int64_t end = static_cast<int64_t>(start) + rows - 1;
+  const int64_t limit = (end - cold) / kTokens * kTokens;
+  if (!IsPoolValid(pool) || !IsSideValid(pool->k) || !IsSideValid(pool->v) ||
+      pool->k.bits != 4 || pool->v.bits != 4 || !positions || !rank || !list || !keys ||
+      !values || rows < 1 || rows > 224 || stride < 4 || stride > 2051 || start < 0 ||
+      sink < 0 || sink % kTokens || cold < 0 || cold % kTokens || boundary <= sink ||
+      end > INT32_MAX || boundary != limit) {
+    return cudaErrorInvalidValue;
+  }
+  const auto rank_bytes = static_cast<size_t>((boundary - sink) / kGatherGroup) * sizeof(*rank);
+  cudaError_t err = cudaMemsetAsync(rank, 0xff, rank_bytes, stream);
+  if (err != cudaSuccess) return err;
+  err = cudaMemsetAsync(list, 0xff, sizeof(*list), stream);
+  if (err != cudaSuccess) return err;
+  constexpr int mark_threads = 128;
+  const int groups = stride / kGatherGroup;
+  MarkTile4<<<dim3((groups + mark_threads - 1) / mark_threads, rows), mark_threads, 0, stream>>>(
+      positions, start, stride, sink, cold, rank, list + 1, list);
+  err = cudaGetLastError();
+  if (err != cudaSuccess) return err;
+  // A handful of resident CTAs per V100 SM per side, capped for small lists.
+  const int blocks = rows * groups < 320 ? rows * groups : 320;
+  if (UseFastStage4(*pool, boundary, keys, values)) {
+    DecodeTileFast4<<<dim3(blocks, 2), kWarps * kLanes, 0, stream>>>(
+        *pool, sink, list + 1, list, keys, values);
+  } else {
+    DecodeTile4<<<dim3(blocks, 2), kWarps * kLanes, 0, stream>>>(
+        *pool, sink, list + 1, list, keys, values);
+  }
+  return cudaGetLastError();
+}
+
+static thread_local int64_t gather50_hits = 0;
+extern "C" int64_t gather50_calls() { return gather50_hits; }
 extern "C" cudaError_t vsc_gather_pair4(const vsc_pool* pool, cudaStream_t stream,
                                          const int32_t* positions, int entries, int sink,
                                          int boundary, const __half* ks, const __half* vs,
@@ -645,6 +815,14 @@ extern "C" cudaError_t vsc_gather_pair4(const vsc_pool* pool, cudaStream_t strea
       pool->k.bits != 4 || pool->v.bits != 4 || !positions || !ks || !vs || !kt || !vt ||
       !k || !v || entries < 1 || entries > 2051 || sink < 0 || boundary < sink || tail <= 0) {
     return cudaErrorInvalidValue;
+  }
+  static const int choice50 = [] {
+    const char* setting=std::getenv("MLC_SEAL_GATHER50");
+    return setting && *setting>='1' && *setting<='8' && !setting[1] ? *setting-'0' : 0;
+  }();
+  if (choice50 && entries==2051 && CanGather50(*pool,boundary,ks,vs,kt,vt,k,v)) {
+    ++gather50_hits;
+    return DoGather50(choice50,*pool,stream,positions,entries,sink,boundary,ks,vs,kt,vt,tail,k,v);
   }
   GatherPair4<<<dim3((entries + kWarps - 1) / kWarps, 2), kWarps * kLanes, 0, stream>>>(
       *pool, positions, entries, sink, boundary, ks, vs, kt, vt, tail, k, v);
@@ -741,3 +919,5 @@ extern "C" cudaError_t vsc_decode_range(const vsc_pool* pool, cudaStream_t strea
   }
   return cudaGetLastError();
 }
+
+#include "bounded_stage.inc"

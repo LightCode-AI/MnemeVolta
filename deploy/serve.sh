@@ -40,6 +40,10 @@ exec 9>work/inference.lock
 flock -n 9 || { echo 'Another process owns this build.' >&2; exit 2; }
 sha256sum --quiet -c work/graph/BUILD.sha256
 "$QV_PYTHON" build/prepare.py --verify-model
+if [[ -f $QV_WORK/graph/native-v2 ]]; then
+    echo 'Experimental v2 weights are restricted to the isolated text benchmark; HTTP deployment is not validated.' >&2
+    exit 2
+fi
 apps=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)
 [[ -z $apps ]] || { echo 'GPU workload detected; no processes were stopped.' >&2; exit 2; }
 if [[ -v QV_API_KEY ]]; then export QV_API_KEY; fi

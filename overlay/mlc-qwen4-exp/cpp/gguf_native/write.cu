@@ -78,7 +78,7 @@ __global__ __launch_bounds__(1024) void SumWrite(volatile RowBox* io,int rank,
 }
 cudaError_t tp2_write(void* box,int rank,const half* x,const half* skip,const half* raw,
                       half* out,uint32_t* state,int b,cudaStream_t stream,bool fma) {
-  if(!box||!x||!skip||!raw||!out||!state||(b!=1&&b!=2)||rank<0||rank>1||
+  if(!box||!x||!skip||!raw||!out||!state||(b<1||b>8)||rank<0||rank>1||
      ((uintptr_t(x)|uintptr_t(skip)|uintptr_t(out))&3)) return cudaErrorInvalidValue;
   // Select at enqueue/capture; the protocol is identical across schedules.
   const char* mode=std::getenv("MV_WRITE_FAST");

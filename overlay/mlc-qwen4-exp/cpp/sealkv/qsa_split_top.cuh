@@ -6,14 +6,19 @@
 
 using QsaKey = unsigned long long;
 constexpr int kQsaWinners = 512;
+// Full 512K context contains 131072 groups. Reserve key zero for padding
+// even if the last real group has a score of zero.
+constexpr unsigned kQsaGroupLimit = 131072;
+constexpr int kQsaGroupBits = 18;
+constexpr unsigned kQsaGroupMask = (1u << kQsaGroupBits) - 1;
 
 __device__ __forceinline__ QsaKey qsa_key(float score, int group) {
   const unsigned bits = __float_as_uint(score == 0.f ? 0.f : score);
-  return (QsaKey(bits) << 16) | (65535u - group);
+  return (QsaKey(bits) << kQsaGroupBits) | (kQsaGroupLimit - group);
 }
 
 __device__ __forceinline__ void qsa_emit(int* pos, QsaKey key, int slot, int start) {
-  const int token = (65535 - int(key & 65535u)) * kIndexGroup;
+  const int token = (kQsaGroupLimit - unsigned(key & kQsaGroupMask)) * kIndexGroup;
   // Stride is 2051, so not every prefill row is aligned for vector stores.
   #pragma unroll
   for (int t = 0; t < kIndexGroup; ++t) pos[slot * kIndexGroup + t] = token + t;
@@ -91,8 +96,7 @@ __device__ __forceinline__ unsigned qsa_rank_bits(float score) {
 }
 
 template <int Threads>
-__global__ void qsa_rank_top(const float* __restrict__ scores, int start, int visible,
-                             int* __restrict__ positions) {
+__device__ __forceinline__ void RankOne8(const float* __restrict__ scores,int start,int visible,int* __restrict__ positions) {
   constexpr int warps = Threads / 32, pivots = 2 * warps;
   static_assert(Threads % 32 == 0 && pivots <= 32 && kQsaRankLimit < 65536);
   __shared__ unsigned partial[warps][Threads];
@@ -134,8 +138,13 @@ __global__ void qsa_rank_top(const float* __restrict__ scores, int start, int vi
   const unsigned rank = ((sum >> (16 * (lane & 1))) & 65535u) + earlier;
   const int group = base + local;
   if (lane < 2 && group < visible && rank < kQsaWinners) {
-    qsa_emit(positions, 65535u - group, rank, start);
+    qsa_emit(positions, kQsaGroupLimit - group, rank, start);
   }
+}
+template <int Threads>
+__global__ void qsa_rank_top(const float* __restrict__ scores, int start, int visible,
+                             int* __restrict__ positions) {
+  RankOne8<Threads>(scores,start,visible,positions);
 }
 
 template <int Threads>
@@ -147,14 +156,20 @@ void qsa_launch_rank(const float* scores, int start, int visible, int* positions
 }
 
 template <int Threads, int Items>
+std::size_t qsa_list_bytes(int rows, int groups) {
+  constexpr int tile = Threads * Items;
+  const int n = (groups + tile - 1) / tile;
+  return n <= 1 ? 0 : size_t(n + (n + 1) / 2) * rows * kQsaWinners * sizeof(QsaKey);
+}
+
+template <int Threads, int Items>
 bool qsa_split_top_original(const float* scores, int start, int rows, int groups, int stride,
                             QsaKey* scratch, size_t bytes, int* positions, cudaStream_t stream) {
   static_assert(kQsaWinners % Threads == 0 && Threads * Items >= kQsaWinners);
   constexpr int tile = Threads * Items;
   int n = (groups + tile - 1) / tile;
   const size_t list = size_t(rows) * kQsaWinners;
-  const size_t required = (n + (n + 1) / 2) * list * sizeof(QsaKey);
-  if (n > 1 && bytes < required) return false;
+  if (bytes < qsa_list_bytes<Threads, Items>(rows, groups)) return false;
   qsa_tile_top<Threads, Items><<<dim3(n, rows), Threads, 0, stream>>>(
       scores, start, groups, scratch, stride, positions);
   if (n == 1) return true;

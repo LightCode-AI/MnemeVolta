@@ -16,4 +16,6 @@ cudaError_t greedy_reduce(const float* logits, int count, int32_t* work, int32_t
 cudaError_t greedy_local(const __half* logits, int count, int id_offset, int32_t* work,
                           int32_t* pair, cudaStream_t stream);
 cudaError_t greedy_merge_two(const int32_t* pairs, int32_t* out, cudaStream_t stream);
+cudaError_t greedy_local8(const __half*,int,int,int,int*,int*,cudaStream_t);
+cudaError_t greedy_merge8(const int*,int*,cudaStream_t);
 }  // namespace mlc::llm::gguf_native

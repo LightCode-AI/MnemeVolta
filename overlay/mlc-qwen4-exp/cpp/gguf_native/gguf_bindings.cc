@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #ifdef MLC_QWEN4_VOLTA_QSA
 #include "gdn_front.h"
+#include "compact8.h"
+#include <cstdint>
+extern "C" int64_t gguf_mhc47_calls();
+extern "C" int64_t score48_calls();
+extern "C" int64_t score50_calls();
+extern "C" int64_t radix50_calls();
+extern "C" int64_t gather50_calls();
+extern "C" int64_t gdn48_calls();
 #include "gdn_prefill.h"
 #include "gdn_qkv.h"
 #include "gdn_serial_pipe.h"
@@ -8,6 +16,7 @@
 #include "gguf_blas_prefill.h"
 #include "gguf_decode_fast.h"
 #include "gguf_dispatch.h"
+#include "embed_layout.h"
 #include "gguf_exact_group.h"
 #include "gguf_exact_q8.h"
 #include "gguf_exact_tiled.h"
@@ -17,6 +26,7 @@
 #include "gguf_routed_decode.h"
 #include "greedy_reduce.h"
 #include "mhc_mix_fast.h"
+#include "mhc_mix50.h"
 #include "moe_down_fast.h"
 #include "moe_wmma_v2.h"
 #include "q8_direct_v2.h"
@@ -24,6 +34,7 @@
 #include "route_pair.h"
 #include "router_topk.h"
 #include "tp2_exchange.h"
+#include "../sealkv/deep_tp.h"
 #include "mhc_pair.h"
 #include "push_q8.h"
 #include "shared.h"
@@ -51,6 +62,9 @@
 #include <vector>
 
 namespace mlc::llm::gguf_native {
+cudaError_t dense8_raw(const __half*,const uint8_t*,const int32_t*,int,__half*,cudaStream_t);
+cudaError_t unpack_blocks8(const uint8_t*,uint8_t*,int,cudaStream_t);
+cudaError_t dense8_bf(const __half*,const uint8_t*,const int32_t*,int,__half*,cudaStream_t);
 cudaError_t launch_parallel_down(const __half*,const int*,const uint8_t*,const int*,const __half*,
                                 const uint8_t*,const int*,__half*,__half*,cudaStream_t);
 cudaError_t launch_parallel_down_pair(const __half*,const int*,const uint8_t*,const int*,const __half*,
@@ -60,10 +74,21 @@ cudaError_t launch_parallel_pair(const __half*,const __half*,const uint8_t*,cons
 cudaError_t gate_pp(const __half*,const __half*,__half*,int,cudaStream_t);
 cudaError_t router_weights(const __half*,int,__half*,int32_t*,cudaStream_t);
 cudaError_t gdn_tail(const float*,const __half*,const __half*,__half*,int,cudaStream_t);
+cudaError_t gdn_front56(const __half* input, const __half* weight, __half* storage,
+                        const int32_t* seq, const int32_t* hist, const float* log_a, const float* dt,
+                        __half* q, __half* k, __half* v, __half* z, float* gate, float* beta,
+                        int history, cudaStream_t stream, int batch);
+cudaError_t gdn_tail56(const float* x, const __half* scale, const __half* z, __half* out,
+                       int batch, cudaStream_t stream);
 cudaError_t moe_tail(const __half*,const __half*,const __half*,const __half*,const __half*,__half*,int,cudaStream_t,bool);
 cudaError_t tp2_write(void*,int,const __half*,const __half*,const __half*,__half*,uint32_t*,int,cudaStream_t,bool);
 cudaError_t route_two(const __half*, const int32_t*, const uint8_t*, const int32_t*, __half*, cudaStream_t);
 cudaError_t down_two(const __half*, const int32_t*, const uint8_t*, const int32_t*, __half*, cudaStream_t);
+cudaError_t route56(const __half*,const int*,const uint8_t*,const int*,__half*,cudaStream_t,int);
+cudaError_t gate56(const __half*,const __half*,const uint8_t*,const int*,__half*,__half*,cudaStream_t,int);
+cudaError_t down56(const __half*,const int*,const uint8_t*,const int*,const __half*,const uint8_t*,
+                   const int*,__half*,__half*,cudaStream_t,int);
+cudaError_t mhc_down56(const __half*,const uint8_t*,const int*,int,__half*,__half*,cudaStream_t,int);
 cudaError_t pair_q8(const __half*, const uint8_t*, int, __half*, cudaStream_t);
 cudaError_t expand_q8(const uint8_t*, int, __half*, cudaStream_t);
 cudaError_t pair_exchange(void*,int,const void*,void*,uint32_t*,cudaStream_t);
@@ -302,8 +327,9 @@ void CheckPacked(const Tensor& packed, const Tensor& rows, const Tensor& columns
 
 void Launch(cudaError_t code) { TVM_FFI_ICHECK_EQ(code, cudaSuccess) << cudaGetErrorString(code); }
 
-// Keep the immutable original tensors alive for as long as the captured graph
-// can use their pointers. One allocation per rank, after reserving both slots.
+// Keep each device tensor alive for the entire graph lifetime. In compact
+// mode its address stays fixed and only the byte layout changes, before
+// first use and after the synchronized teardown of graph closures.
 struct PlaneEntry {
   Tensor original, descriptors;
   int n;
@@ -312,7 +338,9 @@ struct PlaneEntry {
 struct PlaneCache {
   Tensor slab;
   std::unordered_map<const uint8_t*, PlaneEntry> entries;
-  size_t cursor = 0;
+  size_t cursor = 0, logical_limit = 0;
+  bool compact = false;
+  cudaStream_t owner = nullptr;
 };
 thread_local PlaneCache planes;
 
@@ -329,17 +357,63 @@ int PlaneOpen(int64_t bytes) {
   return 1;
 }
 
+int PlaneOpenCompact8(int64_t logical_bytes) {
+  TVM_FFI_ICHECK(logical_bytes>=2176LL*2048 && logical_bytes<=(600LL<<20));
+  if (!PlaneOpen(kCompact8Scratch)) return 0;
+  const auto dev=planes.slab->device;
+  planes.owner=static_cast<cudaStream_t>(DeviceAPI::Get(dev)->GetCurrentStream(dev));
+  planes.logical_limit=logical_bytes;
+  planes.compact=true;
+  return 1;
+}
+
+// These synchronous host copies only run before graph capture or during
+// teardown. At most two temporary host buffers of one LM-head shard each.
+// No host mapping of model files is modified or used as an output.
+void Rearrange8(Tensor packed,int n,bool unpack) {
+  TVM_FFI_ICHECK(n==124160 || n==6176 || n==2048);
+  const size_t bytes=size_t(n)*2176;
+  TVM_FFI_ICHECK(packed->ndim==1 && packed->shape[0]==bytes && planes.compact);
+  auto stream=GetStream(packed,{&planes.slab});
+  TVM_FFI_ICHECK(stream==planes.owner);
+  cudaStreamCaptureStatus capture;
+  Launch(cudaStreamIsCapturing(stream,&capture));
+  TVM_FFI_ICHECK(capture==cudaStreamCaptureStatusNone);
+  std::vector<uint8_t> source(bytes),converted(bytes);
+  packed.CopyToBytes(source.data(),bytes);
+  TransposeBlocks8(source.data(),converted.data(),size_t(n)*64,unpack);
+  packed.CopyFromBytes(converted.data(),bytes);
+  Launch(cudaStreamSynchronize(stream));
+}
+
+void InsertCompact8(Tensor packed,Tensor rows,int n) {
+  auto* key=Data<uint8_t>(packed);
+  const auto p=reinterpret_cast<uintptr_t>(key);
+  TVM_FFI_ICHECK(!(p&7));
+  const size_t bytes=size_t(n)*2176;
+  for (const auto& item:planes.entries) {
+    const auto q=reinterpret_cast<uintptr_t>(item.first);
+    TVM_FFI_ICHECK(p>q ? p-q>=size_t(item.second.n)*2176 : q-p>=bytes);
+  }
+  Rearrange8(packed,n,false);
+  TVM_FFI_ICHECK(planes.entries.emplace(key,PlaneEntry{packed,rows,n,0}).second);
+}
+
 int PrepareHead(Tensor packed, Tensor rows, Tensor columns) {
   constexpr int n=124160, k=2048;
   CheckPacked(packed, rows, columns, n, k);
   auto bytes=decode_fast_q8_repack_size(n,k);
   TVM_FFI_ICHECK(!Columns(columns) && planes.slab.defined() && !planes.cursor &&
-      bytes==packed->shape[0] && bytes<=planes.slab->shape[0] && planes.entries.empty());
+      bytes==packed->shape[0] && (planes.compact || bytes<=planes.slab->shape[0]) && planes.entries.empty());
   auto stream=GetStream(packed,{&rows,&columns,&planes.slab});
   std::vector<int32_t> desc(2*n);
   rows.CopyToBytes(desc.data(),desc.size()*sizeof(int32_t));
   for (int i=0;i<n;++i) TVM_FFI_ICHECK(desc[2*i]==i*2176 && desc[2*i+1]==kQ8_0);
   auto* key=Data<uint8_t>(packed);
+  if (planes.compact) {
+    InsertCompact8(packed,rows,n);
+    return n;
+  }
   auto* dst=Data<uint8_t>(planes.slab);
   Launch(decode_fast_q8_repack(key,Data<int32_t>(rows),n,k,dst,bytes,stream));
   Launch(cudaMemcpyAsync(key,dst,bytes,cudaMemcpyDeviceToDevice,stream));
@@ -355,7 +429,7 @@ int PreparePlane(Tensor packed, Tensor rows, Tensor columns) {
   if (Columns(columns)) return 0;
   const size_t bytes = decode_fast_q8_repack_size(n, k);
   TVM_FFI_ICHECK(bytes && static_cast<size_t>(packed->shape[0]) == bytes &&
-                 planes.cursor + bytes <= static_cast<size_t>(planes.slab->shape[0]));
+                 planes.cursor + bytes <= (planes.compact ? planes.logical_limit : static_cast<size_t>(planes.slab->shape[0])));
   auto stream = GetStream(packed, {&rows, &columns, &planes.slab});
   cudaStreamCaptureStatus capture;
   Launch(cudaStreamIsCapturing(stream, &capture));
@@ -367,6 +441,11 @@ int PreparePlane(Tensor packed, Tensor rows, Tensor columns) {
     if (descriptors[2 * i] != i * 2176 || descriptors[2 * i + 1] != kQ8_0) return 0;
   }
   auto* key = Data<uint8_t>(packed);
+  if (planes.compact) {
+    InsertCompact8(packed,rows,n);
+    planes.cursor+=bytes;
+    return n;
+  }
   auto* dst = Data<uint8_t>(planes.slab) + planes.cursor;
   Launch(decode_fast_q8_repack(key, Data<int32_t>(rows), n, k, dst, bytes, stream));
   TVM_FFI_ICHECK(planes.entries.emplace(key, PlaneEntry{packed, rows, n, planes.cursor}).second);
@@ -380,6 +459,9 @@ int PlaneClose() {
     auto* api = DeviceAPI::Get(dev);
     api->SetDevice(dev);
     api->StreamSync(dev, api->GetCurrentStream(dev));
+    if (planes.compact) {
+      for (const auto& item:planes.entries) Rearrange8(item.second.original,item.second.n,true);
+    }
     planes = PlaneCache{};
   }
   return 1;
@@ -392,7 +474,13 @@ bool DecodePlane(const Tensor& x, const Tensor& packed, const Tensor& rows, cons
   if (it == planes.entries.end()) return false;
   const auto& p = it->second;
   TVM_FFI_ICHECK(p.n == n && Data<int32_t>(rows) == Data<int32_t>(p.descriptors));
-  auto* buf = n == 124160 ? Data<uint8_t>(packed) : Data<uint8_t>(planes.slab) + p.offset;
+  // The immutable packed address is valid on the VM's capture stream.
+  // Only the writable unpack workspace is restricted to the preparation stream.
+  auto* buf = (n == 124160 || planes.compact) ? Data<uint8_t>(packed) : Data<uint8_t>(planes.slab) + p.offset;
+  if (x->shape[0] > 2) {
+    Launch(push_q8(Data<__half>(x),buf,n,Extent(x,0),Data<__half>(out),stream,0));
+    return true;
+  }
   static const int modes[6] = {
     std::getenv("MV_SINGLE_2048") ? std::atoi(std::getenv("MV_SINGLE_2048")) : 0,
     std::getenv("MV_SINGLE_6176") ? std::atoi(std::getenv("MV_SINGLE_6176")) : 0,
@@ -415,8 +503,45 @@ void Linear(Tensor x, Tensor packed, Tensor rows, Tensor columns, Tensor out) {
   TVM_FFI_ICHECK(x->ndim == 2 && out->ndim == 2 && out->shape[0] == m);
   CheckPacked(packed, rows, columns, n, k);
   auto stream = GetStream(packed, {&x, &rows, &columns, &out});
-  if (m <= 2 && k == 2048 && !Columns(columns) && DecodePlane(x, packed, rows, out, n, stream)) return;
+  if (m <= 128 && k == 2048 && !Columns(columns) && DecodePlane(x, packed, rows, out, n, stream)) return;
   if (n==124160 && k==2048) TVM_FFI_ICHECK(!planes.entries.count(Data<uint8_t>(packed)));
+  // Share the regular cuBLAS workspace with compact prefill. A nonstandard
+  // tail is unpacked losslessly on the same stream for the existing kernels.
+  static thread_local BlasPrefill blas;
+  if (planes.compact && k==2048 && (n==6176 || n==2048)) {
+    auto it=planes.entries.find(Data<uint8_t>(packed));
+    if (it!=planes.entries.end()) {
+      TVM_FFI_ICHECK(!Columns(columns) && it->second.n==n && stream==planes.owner &&
+          packed->shape[0]==n*2176 && Data<int32_t>(rows)==Data<int32_t>(it->second.descriptors));
+      const int tc=TensorCoreMinRows();
+      if(m==512 && (!tc || m>=tc) && EnableBlasPrefill() && !EnablePrecisePrefill() &&
+         gguf_blas_prefill_scratch_bytes(n,k)<=BlasPrefill::kDenseScratchBytes &&
+         blas.Ready(stream,x->device)) {
+        blas.FromPlane(x,Data<uint8_t>(packed),out,m,n);
+        return;
+      }
+      Launch(unpack_blocks8(Data<uint8_t>(packed),Data<uint8_t>(planes.slab),n,stream));
+      packed=planes.slab.CreateView({2176LL*n},packed->dtype);
+    }
+  }
+  static const bool raw8=[] {
+    const auto* s=std::getenv("MLC_DECODE8_DENSE");
+    return !s || std::strcmp(s,"0");
+  }();
+  if (raw8 && m==8 && k==2048 && (n==640 || n==8192 || n==2048) &&
+      !Columns(columns) && packed->shape[0]==4096LL*n && !(uintptr_t(Data<__half>(x))&3) &&
+      !(uintptr_t(Data<uint8_t>(packed))&3) && !(uintptr_t(Data<int32_t>(rows))&7)) {
+    Launch(dense8_bf(Data<__half>(x),Data<uint8_t>(packed),Data<int32_t>(rows),n,
+                    Data<__half>(out),stream));
+    return;
+  }
+  if (raw8 && m==8 && k==2048 && (n==2048 || n==4608 || n==6176 || n==8192 || n==124160) &&
+      !Columns(columns) && packed->shape[0]==2176LL*n && !(uintptr_t(Data<__half>(x))&3) &&
+      !(uintptr_t(Data<uint8_t>(packed))&1) && !(uintptr_t(Data<int32_t>(rows))&7)) {
+    Launch(dense8_raw(Data<__half>(x),Data<uint8_t>(packed),Data<int32_t>(rows),n,
+                      Data<__half>(out),stream));
+    return;
+  }
   // The unrepacked Q8 attention input and 16-bit indexer can reuse each
   // weight for both tokens. Validate row descriptors in the kernel as well:
   // byte count alone does not establish the GGML type or alignment.
@@ -520,7 +645,6 @@ void Linear(Tensor x, Tensor packed, Tensor rows, Tensor columns, Tensor out) {
   }
   if (m >= 128 && (!tc_min_rows || m >= tc_min_rows) && (k % 8) == 0 && EnableBlasPrefill() &&
       gguf_blas_prefill_scratch_bytes(n, k) <= BlasPrefill::kDenseScratchBytes) {
-    static thread_local BlasPrefill blas;
     if (blas.Ready(stream, x->device)) {
       static const bool fast=std::getenv("MLC_NEXT_EXPAND") && std::atoi(std::getenv("MLC_NEXT_EXPAND"))==1;
       if(fast && k==2048 && m==512 && (n==6176 || n==2048)) {
@@ -556,7 +680,20 @@ tvm::ffi::Array<Tensor> GdnFront(Tensor input, Tensor weight, Tensor storage, Te
                                  Tensor a, Tensor dt, Tensor q, Tensor k, Tensor v, Tensor z,
                                  Tensor gate, Tensor beta) {
   const int b = Extent(seq,0);
-  TVM_FFI_ICHECK(b <= 2 && storage->ndim == 4 && storage->shape[0] >= b);
+  TVM_FFI_ICHECK(b <= 128 && storage->ndim == 4 && storage->shape[0] >= b);
+  if (b > 2) {
+    TVM_FFI_ICHECK(seq->ndim == 1 && hist->ndim == 1 && hist->shape[0] == b);
+    TVM_FFI_ICHECK(input->ndim == 3 && input->shape[0] == b && input->shape[1] == 1 &&
+                   input->shape[2] == 6176);
+    for (const auto* row : {&q, &k, &v}) {
+      TVM_FFI_ICHECK((*row)->ndim == 4 && (*row)->shape[0] == b && (*row)->shape[1] == 1 &&
+                     (*row)->shape[2] == (row == &v ? 16 : 8) && (*row)->shape[3] == 128);
+    }
+    for (const auto* row : {&z, &gate, &beta}) {
+      TVM_FFI_ICHECK((*row)->ndim == 3 && (*row)->shape[0] == b && (*row)->shape[1] == 1 &&
+                     (*row)->shape[2] == (row == &z ? 2048 : 16));
+    }
+  }
   for (auto* t : {&input, &weight, &storage, &q, &k, &v, &z}) Type(*t, kDLFloat, 16);
   for (auto* t : {&a, &dt, &gate, &beta}) {
     Type(*t, kDLFloat, 32);
@@ -573,7 +710,8 @@ tvm::ffi::Array<Tensor> GdnFront(Tensor input, Tensor weight, Tensor storage, Te
                  k.Shape().Product() == 1024*b && v.Shape().Product() == 2048*b &&
                  z.Shape().Product() == 2048*b);
   auto stream = GetStream(input, {&weight, &storage, &seq, &hist, &a, &dt, &q, &k, &v, &z, &gate, &beta});
-  Launch(gdn_front(Data<__half>(input),Data<__half>(weight),Data<__half>(storage),Data<int32_t>(seq),
+  const auto front = b <= 2 ? gdn_front : gdn_front56;
+  Launch(front(Data<__half>(input),Data<__half>(weight),Data<__half>(storage),Data<int32_t>(seq),
                    Data<int32_t>(hist),Data<float>(a),Data<float>(dt),Data<__half>(q),Data<__half>(k),
                    Data<__half>(v),Data<__half>(z),Data<float>(gate),Data<float>(beta),Extent(storage,1),stream,b));
   return {q, k, v, z, gate, beta, storage};
@@ -593,7 +731,7 @@ tvm::ffi::Array<Tensor> GdnRun(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor
   auto shape3 = [b, t](const Tensor& x) {
     return x->ndim == 3 && x->shape[0] == b && x->shape[1] == t && x->shape[2] == 16;
   };
-  TVM_FFI_ICHECK((b == 1 || (Step && b == 2 && state->ndim == 5 && state->shape[0] >= 2)) && t <= 8192 && shape4(q, 8) && shape4(k, 8) &&
+  TVM_FFI_ICHECK((b == 1 || (Step && b <= 128 && t == 1)) && t <= 8192 && shape4(q, 8) && shape4(k, 8) &&
                  shape4(v, 16) && shape3(gate) && shape3(beta) &&
                   state->ndim == 5 && state->shape[0] >= b && state->shape[2] == 16 && state->shape[3] == 128 &&
                  state->shape[4] == 128 && seq_slot->ndim == 1 && seq_slot->shape[0] == b &&
@@ -706,6 +844,27 @@ void MhcDownSilu(Tensor x, Tensor packed, Tensor rows, Tensor columns, Tensor ac
                  tvm::ffi::Optional<Tensor> inject = std::nullopt) {
   Type(x, kDLFloat, 16);
   Type(act, kDLFloat, 16);
+  const int b = Extent(x,0);
+  if (b>2) {
+    TVM_FFI_ICHECK(b<=128 && x->ndim==2 && x->shape[1]==8192 && act->ndim==2 &&
+                   act->shape[0]==b && act->shape[1]==256);
+    const int n = inject.has_value() ? 260 : 256;
+    CheckPacked(packed,rows,columns,n,8192);
+    TVM_FFI_ICHECK(!Columns(columns));
+    auto stream=GetStream(packed,{&x,&rows,&columns,&act});
+    __half* raw=nullptr;
+    if (inject.has_value()) {
+      const auto& t=inject.value(); Type(t,kDLFloat,16);
+      TVM_FFI_ICHECK(t->ndim==2 && t->shape[0]==b && t->shape[1]==4);
+      GetStream(packed,{&t}); raw=Data<__half>(t);
+    }
+    Launch(mhc_down56(Data<__half>(x),Data<uint8_t>(packed),Data<int32_t>(rows),n,
+                      Data<__half>(act),raw,stream,b & ~1));
+    if (b & 1) Launch(mhc_down_silu(Data<__half>(x)+(b-1)*8192,Data<uint8_t>(packed),
+                      Data<int32_t>(rows),nullptr,n,Data<__half>(act)+(b-1)*256,
+                      raw ? raw+4*(b-1) : nullptr,stream));
+    return;
+  }
   if(Extent(x,0)==2) {
     TVM_FFI_ICHECK(x->ndim==2 && x->shape[1]==8192 && act->ndim==2 && act->shape[0]==2 && act->shape[1]==256);
     static const int mode = std::getenv("MV_PAIR_MHC") ? std::atoi(std::getenv("MV_PAIR_MHC")) : 3;
@@ -760,7 +919,15 @@ struct LocalExchange {
   int device = -1;
   int bulk = 0;
   uint32_t generation = 0;
+  static constexpr size_t wide_bytes = 128 * (kExchangeBytes / 2);
+  // Words 0..7 hold the original TP2 status. Each of the 128 wide
+  // lanes needs two more words. Keep the sticky QSA fault separate.
+  static constexpr size_t deep_word = 8 + 2 * 128;
+  size_t wide_offset = 0;
   size_t bytes = kExchangeBytes;
+  size_t deep_offset = 0;
+  uint32_t deep_epoch = 0;
+  uint32_t* deep_fault = nullptr;
   size_t embed_offset = 0;
   int embed_index = -1;
   Tensor embed_packed, embed_rows, embed_out[2];
@@ -770,6 +937,9 @@ struct LocalExchange {
   void Reset() noexcept {
     if (device >= 0) cudaSetDevice(device);
     if (bound) cudaStreamSynchronize(stream);
+    // deep_fault aliases the last word of state.
+    wide_offset = deep_offset = deep_epoch = 0;
+    deep_fault = nullptr;
     if (state) cudaFree(state);
     if (pinned) cudaHostUnregister(host);
     if (host) munmap(host, bytes);
@@ -807,6 +977,15 @@ int64_t ExchangeOpen(tvm::ffi::String file) {
     exchange.embed_offset = exchange.bytes;
     exchange.bytes += kExchangeBytes;
   }
+  // The wide region keeps its original offset in every profile. The
+  // optional two-slot prefill exchange is appended after all wide rows.
+  exchange.wide_offset = exchange.bytes;
+  exchange.bytes += LocalExchange::wide_bytes;
+  const char* deep = std::getenv("MLC_QSA_PREFILL_TP2");
+  if (deep && (!std::strcmp(deep, "mapped") || !std::strcmp(deep, "mapped-witness"))) {
+    exchange.deep_offset = exchange.bytes;
+    exchange.bytes += deep_tp::kBytes;
+  }
   struct stat st{};
   bool valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
                (st.st_mode & 0777) == 0600 && st.st_size == static_cast<off_t>(exchange.bytes) && st.st_nlink == 1;
@@ -819,8 +998,11 @@ int64_t ExchangeOpen(tvm::ffi::String file) {
   Launch(cudaHostRegister(ptr, exchange.bytes, cudaHostRegisterMapped));
   exchange.pinned = true;
   Launch(cudaHostGetDevicePointer(&exchange.mapped, ptr, 0));
-  Launch(cudaMalloc(reinterpret_cast<void**>(&exchange.state), 8 * sizeof(uint32_t)));
-  Launch(cudaMemset(exchange.state, 0, 8 * sizeof(uint32_t)));
+  const size_t state_bytes = (LocalExchange::deep_word + (exchange.deep_offset ? 1 : 0)) *
+                             sizeof(uint32_t);
+  Launch(cudaMalloc(reinterpret_cast<void**>(&exchange.state), state_bytes));
+  Launch(cudaMemset(exchange.state, 0, state_bytes));
+  if (exchange.deep_offset) exchange.deep_fault = exchange.state + LocalExchange::deep_word;
   Launch(cudaDeviceSynchronize());
   return worker->worker_id;
 }
@@ -829,10 +1011,10 @@ int PrepareEmbed(Tensor packed, Tensor rows, Tensor columns, Tensor start, int i
   auto* worker = tvm::runtime::DiscoWorker::ThreadLocal();
   TVM_FFI_ICHECK(worker && exchange.state && exchange.embed_offset && exchange.embed_index < 0 &&
                  exchange.device == packed->device.device_id && index >= 0);
-  constexpr int n = 124160, width = 1408;
+  constexpr int n = EmbedLayout::rows;
   CheckPacked(packed, rows, columns, n, 2048);
   Type(start, kDLInt, 32);
-  TVM_FFI_ICHECK(start->ndim == 1 && start->shape[0] == 1 && packed->shape[0] == n * width &&
+  TVM_FFI_ICHECK(start->ndim == 1 && start->shape[0] == 1 && EmbedLayout::possible(packed->shape[0]) &&
                  !Columns(columns));
   GetStream(packed, {&rows, &columns, &start});
   int first;
@@ -840,9 +1022,7 @@ int PrepareEmbed(Tensor packed, Tensor rows, Tensor columns, Tensor start, int i
   TVM_FFI_ICHECK(first == worker->worker_id * n);
   std::vector<int32_t> desc(2 * n);
   rows.CopyToBytes(desc.data(), desc.size() * sizeof(int32_t));
-  for (int i = 0; i < n; ++i) {
-    TVM_FFI_ICHECK(desc[2*i] == i * width && desc[2*i+1] == kQ5_K);
-  }
+  TVM_FFI_ICHECK(EmbedLayout::valid(desc.data(), desc.size()*sizeof(int32_t), packed->shape[0]));
   for (int b : {1, 2})
     exchange.embed_out[b-1] = Tensor::Empty({b, 2048}, DLDataType{kDLFloat,16,1}, packed->device);
   exchange.embed_packed = packed;
@@ -930,7 +1110,7 @@ void ExchangeWrite(Tensor x, Tensor skip, Tensor raw, Tensor out) {
   auto* worker=tvm::runtime::DiscoWorker::ThreadLocal();
   TVM_FFI_ICHECK(worker && worker->num_workers==2 && worker->num_groups==1 &&
                  exchange.state && exchange.device==x->device.device_id);
-  const int b=Extent(x,0); TVM_FFI_ICHECK(b<=2);
+  const int b=Extent(x,0); TVM_FFI_ICHECK(b<=128);
   for (auto* t:{&x,&skip,&raw,&out}) {
     Type(*t,kDLFloat,16);
     TVM_FFI_ICHECK((*t)->ndim==3 && (*t)->shape[0]==b && (*t)->shape[1]==1 &&
@@ -943,6 +1123,15 @@ void ExchangeWrite(Tensor x, Tensor skip, Tensor raw, Tensor out) {
     TVM_FFI_ICHECK_EQ(capture,cudaStreamCaptureStatusActive);
   } else { exchange.bound=true; exchange.stream=stream; }
   static const bool fma=!std::getenv("MV_WRITE_FMA") || std::atoi(std::getenv("MV_WRITE_FMA"))==1;
+  if (b > 2) {
+    auto* base = static_cast<uint8_t*>(exchange.mapped) + exchange.wide_offset;
+    for (int i=0; i<b; i+=8) {
+      Launch(tp2_write(base + i*(kExchangeBytes/2),worker->worker_id,Data<__half>(x)+2048*i,
+                       Data<__half>(skip)+8192*i,Data<__half>(raw)+4*i,Data<__half>(out)+8192*i,
+                       exchange.state+8+2*i,std::min(8,b-i),stream,fma));
+    }
+    return;
+  }
   Launch(tp2_write(exchange.mapped,worker->worker_id,Data<__half>(x),Data<__half>(skip),Data<__half>(raw),
                    Data<__half>(out),exchange.state,b,stream,fma));
 }
@@ -960,10 +1149,16 @@ int64_t ExchangeClose() {
   TVM_FFI_ICHECK(exchange.state);
   Launch(cudaSetDevice(exchange.device));
   Launch(cudaStreamSynchronize(exchange.stream));
-  uint32_t status[8]{};
+  uint32_t status[LocalExchange::deep_word]{};
   Launch(cudaMemcpy(status, exchange.state, sizeof(status), cudaMemcpyDeviceToHost));
+  uint32_t deep_error = 0;
+  if (exchange.deep_fault) {
+    Launch(cudaMemcpy(&deep_error, exchange.deep_fault, sizeof(deep_error), cudaMemcpyDeviceToHost));
+  }
+  for (int i=0; i<128; ++i) TVM_FFI_ICHECK_EQ(status[9+2*i],0) << "wide TP2 fault row " << i;
   const bool direct = exchange.embed_index >= 0;
   exchange.Reset();
+  TVM_FFI_ICHECK(!deep_error) << "mapped QSA failure at epoch " << deep_error;
   TVM_FFI_ICHECK(status[1] == 0) << "TP2 exchange timeout at epoch " << status[1];
   TVM_FFI_ICHECK(status[3]==0);
   TVM_FFI_ICHECK(status[5] == 0 && status[7] == 0);
@@ -991,6 +1186,7 @@ void SharedProjection(Tensor x,Tensor packed,Tensor rows,Tensor cols,Tensor out)
 TVM_FFI_STATIC_INIT_BLOCK() {
   tvm::ffi::reflection::GlobalDef()
       .def("mlc.gguf_native.planes.open", PlaneOpen)
+      .def("mlc.gguf_native.planes.open_compact8", PlaneOpenCompact8)
       .def("mlc.gguf_native.planes.prepare", PreparePlane)
       .def("mlc.next.planes.head", PrepareHead)
       .def("mlc.gguf_native.planes.close", PlaneClose)
@@ -998,22 +1194,23 @@ TVM_FFI_STATIC_INIT_BLOCK() {
         Type(x,kDLFloat,32);
         for (auto* t : {&scale,&z,&out}) Type(*t,kDLFloat,16);
         const int b=Extent(x,0);
-        TVM_FFI_ICHECK(b<=2 && x->ndim==4 && x->shape[1]==1 && x->shape[2]==16 && x->shape[3]==128 &&
+        TVM_FFI_ICHECK(b<=128 && x->ndim==4 && x->shape[1]==1 && x->shape[2]==16 && x->shape[3]==128 &&
                        scale.Shape().Product()==128 && z.Shape().Product()==2048*b && out.Shape().Product()==2048*b);
         auto stream=GetStream(x,{&scale,&z,&out});
-        Launch(gdn_tail(Data<float>(x),Data<__half>(scale),Data<__half>(z),Data<__half>(out),b,stream));
+        const auto tail = b <= 2 ? gdn_tail : gdn_tail56;
+        Launch(tail(Data<float>(x),Data<__half>(scale),Data<__half>(z),Data<__half>(out),b,stream));
       })
       .def("mlc.gguf_native.capture.router_weights", [](Tensor x, Tensor probs, Tensor ids) {
         Type(x,kDLFloat,16);Type(probs,kDLFloat,16);Type(ids,kDLInt,32);
         const int b=Extent(x,0);
-        TVM_FFI_ICHECK(b<=2 && x->ndim==2 && x->shape[1]==256 && probs.Shape().Product()==8*b && ids.Shape().Product()==8*b);
+        TVM_FFI_ICHECK(b<=128 && x->ndim==2 && x->shape[1]==256 && probs.Shape().Product()==8*b && ids.Shape().Product()==8*b);
         auto stream=GetStream(x,{&probs,&ids});
         Launch(router_weights(Data<__half>(x),b,Data<__half>(probs),Data<int32_t>(ids),stream));
       })
       .def("mlc.gguf_native.capture.moe_tail", [](Tensor x,Tensor w,Tensor sh,Tensor e,Tensor scores,Tensor out){
         for(auto* t:{&x,&w,&sh,&e,&scores,&out}) Type(*t,kDLFloat,16);
         const int b=Extent(x,0);
-        TVM_FFI_ICHECK(b<=2 && x->ndim==2 && x->shape[1]==2048 && w.Shape().Product()==2048 &&
+        TVM_FFI_ICHECK(b<=128 && x->ndim==2 && x->shape[1]==2048 && w.Shape().Product()==2048 &&
                        sh.Shape().Product()==2048*b && e.Shape().Product()==8*2048*b &&
                        scores.Shape().Product()==8*b && out.Shape().Product()==2048*b);
         auto stream=GetStream(x,{&w,&sh,&e,&scores,&out});
@@ -1028,11 +1225,16 @@ TVM_FFI_STATIC_INIT_BLOCK() {
         const int b = Extent(x, 0);
         TVM_FFI_ICHECK(!Columns(cols) && packed->shape[0]==512*2176 &&
                        w->ndim == 2 && w->shape[0] == 256 && w->shape[1] == 2048 &&
-                       b <= 2 && x->ndim == 2 && x->shape[1] == 2048 &&
+                       b <= 128 && x->ndim == 2 && x->shape[1] == 2048 &&
                        logits->ndim == 2 && logits->shape[0] == b && logits->shape[1] == 256 &&
                        act->ndim == 2 && act->shape[0] == b && act->shape[1] == 256);
         auto st=GetStream(packed,{&x,&w,&rows,&cols,&logits,&act});
         TVM_FFI_ICHECK(!((uintptr_t(Data<__half>(x))|uintptr_t(Data<__half>(w)))&15));
+        if (b>2) {
+          Launch(gate56(Data<__half>(x),Data<__half>(w),Data<uint8_t>(packed),Data<int32_t>(rows),
+                        Data<__half>(logits),Data<__half>(act),st,b));
+          return;
+        }
         const auto run = b == 2 ? launch_parallel_pair : launch_parallel;
         Launch(run(Data<__half>(x),Data<__half>(w),Data<uint8_t>(packed),Data<int32_t>(rows),
                    Data<__half>(logits),Data<__half>(act),st));
@@ -1052,7 +1254,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
         CheckPacked(sw,sr,sc,2048,256);
         const int b = Extent(ids, 0);
         TVM_FFI_ICHECK(!Columns(cols) && !Columns(sc) && sw.Shape().Product()==2048*272 &&
-                       b <= 2 && ids->ndim == 2 && ids->shape[1] == 8 &&
+                       b <= 128 && ids->ndim == 2 && ids->shape[1] == 8 &&
                        x->ndim == 2 && x->shape[0] == b*8 && x->shape[1] == 256 &&
                        sx->ndim == 2 && sx->shape[0] == b && sx->shape[1] == 256 &&
                        y->ndim == 2 && y->shape[0] == b*8 && y->shape[1] == 2048 &&
@@ -1060,6 +1262,11 @@ TVM_FFI_STATIC_INIT_BLOCK() {
         auto st=GetStream(packed,{&x,&ids,&rows,&cols,&sx,&sw,&sr,&sc,&y,&sy});
         TVM_FFI_ICHECK(!((uintptr_t(Data<int32_t>(rows))|uintptr_t(Data<int32_t>(sr)))&7) &&
                        !(uintptr_t(Data<__half>(x))&3));
+        if (b>2) {
+          Launch(down56(Data<__half>(x),Data<int>(ids),Data<uint8_t>(packed),Data<int>(rows),
+                Data<__half>(sx),Data<uint8_t>(sw),Data<int>(sr),Data<__half>(y),Data<__half>(sy),st,b));
+          return;
+        }
         const auto run = b == 2 ? launch_parallel_down_pair : launch_parallel_down;
         Launch(run(Data<__half>(x),Data<int>(ids),Data<uint8_t>(packed),Data<int>(rows),
               Data<__half>(sx),Data<uint8_t>(sw),Data<int>(sr),Data<__half>(y),Data<__half>(sy),st));
@@ -1078,10 +1285,37 @@ TVM_FFI_STATIC_INIT_BLOCK() {
         Launch(gdn_qkv(Data<__half>(x), Data<__half>(q), Data<__half>(k), Data<__half>(v), s));
       })
 #ifdef __linux__
+      .def("mlc.qwen4.mhc47_calls", [] { return gguf_mhc47_calls(); })
+      .def("mlc.qwen4.score48_calls", [] { return score48_calls(); })
+      .def("mlc.qwen4.score50_calls", [] { return score50_calls(); })
+      .def("mlc.qwen4.radix50_calls", [] { return radix50_calls(); })
+      .def("mlc.qwen4.gather50_calls", [] { return gather50_calls(); })
+      .def("mlc.qwen4.gdn48_calls", [] { return gdn48_calls(); })
       .def("mlc.qwen4.tp2_exchange.open", ExchangeOpen)
       .def("mlc.qwen4.tp2_exchange.prepare_embed", PrepareEmbed)
       .def("mlc.qwen4.tp2_exchange.scalar_embed", ScalarEmbed)
       .def("mlc.qwen4.tp2_exchange.status", ExchangeStatus)
+      .def("mlc.qwen4.tp2_exchange.wide_lane_epochs", [](int lane) -> int64_t {
+        TVM_FFI_ICHECK(exchange.bound && exchange.state && lane>=0 && lane<128);
+        Launch(cudaSetDevice(exchange.device));
+        Launch(cudaStreamSynchronize(exchange.stream));
+        uint32_t counts[2];
+        Launch(cudaMemcpy(counts, exchange.state+8+2*lane, sizeof(counts), cudaMemcpyDeviceToHost));
+        TVM_FFI_ICHECK_EQ(counts[1], 0) << "wide TP2 fault in physical lane " << lane;
+        return counts[0];
+      })
+      .def("mlc.qwen4.tp2_exchange.wide_epochs", [](int b) -> int64_t {
+        TVM_FFI_ICHECK(exchange.bound && exchange.state && b>=3 && b<=128);
+        Launch(cudaSetDevice(exchange.device));
+        Launch(cudaStreamSynchronize(exchange.stream));
+        uint32_t counts[256];
+        Launch(cudaMemcpy(counts, exchange.state+8, sizeof(counts), cudaMemcpyDeviceToHost));
+        for (int i=0;i<128;++i) {
+          TVM_FFI_ICHECK_EQ(counts[2*i+1],0) << "wide TP2 fault row " << i;
+          TVM_FFI_ICHECK_EQ(counts[2*i],i<b ? counts[0] : 0u);
+        }
+        return counts[0];
+      })
       .def("mlc.qwen4.tp2_exchange.close", ExchangeClose)
       .def("vm.builtin.mlc_qwen4_tp2_bulk", ExchangeBulk)
       .def("mlc.gguf_native.capture.tp2_sum", ExchangeSum)
@@ -1092,7 +1326,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            [](Tensor x, Tensor route, Tensor packed, Tensor rows, Tensor columns, Tensor out) {
              Type(x, kDLFloat, 16);
              Type(route, kDLInt, 32);
-             int b=Extent(x,0); TVM_FFI_ICHECK(b<=2);
+             int b=Extent(x,0); TVM_FFI_ICHECK(b<=128);
              Type(out, kDLFloat, 16);
              TVM_FFI_ICHECK(x->ndim == 2 && x->shape[0] == b && x->shape[1] == 2048 &&
                             route->ndim == 2 && route->shape[0] == b && route->shape[1] == 8 &&
@@ -1103,7 +1337,14 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                const char* opt = std::getenv("MLC_NATIVE_ROUTE_PAIR");
                return opt && std::strcmp(opt, "1") == 0;
              }();
-             if (b==2 && !Columns(columns) && !(uintptr_t(Data<__half>(x))&7) && !(uintptr_t(Data<int32_t>(rows))&7)) {
+             if (b>2) {
+                TVM_FFI_ICHECK(!Columns(columns) && !(uintptr_t(Data<__half>(x))&7) &&
+                               !(uintptr_t(Data<int32_t>(rows))&7));
+                Launch(route56(Data<__half>(x),Data<int32_t>(route),Data<uint8_t>(packed),
+                               Data<int32_t>(rows),Data<__half>(out),stream,b));
+                return;
+              }
+              if (b==2 && !Columns(columns) && !(uintptr_t(Data<__half>(x))&7) && !(uintptr_t(Data<int32_t>(rows))&7)) {
                 Launch(route_two(Data<__half>(x),Data<int32_t>(route),Data<uint8_t>(packed),
                                  Data<int32_t>(rows),Data<__half>(out),stream));
                 return;
@@ -1115,7 +1356,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def("vm.builtin.mlc_gguf_native_mhc_up_mix",
            [](Tensor act, Tensor normed, Tensor packed, Tensor rows, Tensor columns, Tensor out) {
              for (const auto* x : {&act, &normed, &out}) Type(*x, kDLFloat, 16);
-             const int b=Extent(act,0); TVM_FFI_ICHECK(b<=2);
+             const int b=Extent(act,0); TVM_FFI_ICHECK(b<=128);
               const auto shape = [b](const Tensor& x, int n) {
                return x->ndim == 2 && x->shape[0] == b && x->shape[1] == n;
              };
@@ -1127,6 +1368,17 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                return opt && std::strcmp(opt, "1") == 0;
              }();
              static const int mode = std::getenv("MV_PAIR_MHC") ? std::atoi(std::getenv("MV_PAIR_MHC")) : 3;
+              static const int mix50_single = mix50_option("MLC_NATIVE_MIX50_SINGLE");
+              static const int mix50_pair = mix50_option("MLC_NATIVE_MIX50_PAIR");
+              const int mix50_v = b == 1 ? (vector_mix ? mix50_single : 0)
+                                          : ((mode & 2) ? mix50_pair : 0);
+              if (mix50_v && mix50_accept(b, mix50_v, Data<__half>(act), Data<uint8_t>(packed),
+                                            packed->shape[0], Data<int32_t>(rows), Columns(columns))) {
+                Launch(mhc_mix50(b, mix50_v, Data<__half>(act), Data<__half>(normed),
+                                 Data<uint8_t>(packed), packed->shape[0], Data<int32_t>(rows),
+                                 Columns(columns), Data<__half>(out), stream));
+                return;
+              }
               if (b==2 && (mode & 2)) {
                 Launch(mhc_pair_up(Data<__half>(act),Data<__half>(normed),Data<uint8_t>(packed),
                                    Data<int32_t>(rows),Columns(columns),Data<__half>(out),stream));
@@ -1192,7 +1444,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
        .def("vm.builtin.mlc_gguf_native_linear", Linear)
       .def("mlc.gguf_native.capture.linear",
            [](Tensor x, Tensor packed, Tensor rows, Tensor columns, Tensor out) {
-             TVM_FFI_ICHECK_LE(Extent(x, 0), 2);
+             TVM_FFI_ICHECK_LE(Extent(x, 0), 128);
              Linear(x, packed, rows, columns, out);
            })
        .def("vm.builtin.mlc_gguf_native_embedding", Embedding)
@@ -1208,5 +1460,39 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   }
 }
 }  // namespace
+
+void CheckDeepOwner(int device, int rank, cudaStream_t stream) {
+#ifdef __linux__
+  auto* worker = tvm::runtime::DiscoWorker::ThreadLocal();
+  TVM_FFI_ICHECK(worker && worker->num_workers == 2 && worker->num_groups == 1 &&
+                 rank == worker->worker_id && unsigned(rank) < 2 &&
+                 device == exchange.device && exchange.state && exchange.deep_fault &&
+                 exchange.mapped && exchange.deep_offset &&
+                 exchange.deep_offset == exchange.wide_offset + LocalExchange::wide_bytes &&
+                 exchange.deep_fault == exchange.state + LocalExchange::deep_word &&
+                 exchange.bytes == exchange.deep_offset + deep_tp::kBytes &&
+                 (!exchange.bound || exchange.stream == stream) &&
+                 exchange.deep_epoch < 0x7fffffffu) << "invalid mapped QSA owner, stream or epoch";
+  cudaStreamCaptureStatus capture;
+  Launch(cudaStreamIsCapturing(stream, &capture));
+  TVM_FFI_ICHECK_EQ(capture, cudaStreamCaptureStatusNone);
+  exchange.bound = true;
+  exchange.stream = stream;
+#else
+  TVM_FFI_ICHECK(false) << "mapped QSA requires a Linux TP2 exchange";
+#endif
+}
+
+deep_tp::Ticket DeepTicket(int device, int rank, cudaStream_t stream) {
+#ifdef __linux__
+  TVM_FFI_ICHECK(exchange.bound && exchange.stream == stream && exchange.device == device &&
+                 exchange.deep_epoch < 0x7fffffffu);
+  return {static_cast<uint8_t*>(exchange.mapped) + exchange.deep_offset,
+          exchange.deep_fault, ++exchange.deep_epoch, rank};
+#else
+  TVM_FFI_ICHECK(false) << "mapped QSA requires a Linux TP2 exchange";
+  return {};
+#endif
+}
 }  // namespace mlc::llm::gguf_native
 #endif

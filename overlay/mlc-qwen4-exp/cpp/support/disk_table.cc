@@ -36,8 +36,8 @@
 
 #include "json_parser.h"
 #include "ple_cache_io.h"
-#include "qwen4_ple_fast.h"
 #include "qwen4_ple_gguf.h"
+#include "qwen4_ple_fast.h"
 
 #if defined(__unix__) || defined(__APPLE__)
 #define MLC_DISK_TABLE_HAS_POSIX 1
@@ -53,6 +53,11 @@
 // affinity and Linux native AIO.
 #if defined(__linux__) && !defined(__ANDROID__)
 #define MLC_DISK_TABLE_HAS_NOWAIT 1
+#ifdef MLC_QWEN4_VOLTA_QSA
+#include <cuda_runtime_api.h>
+#include <tvm/runtime/device_api.h>
+#endif
+#include <type_traits>
 #include <linux/aio_abi.h>
 #include <sched.h>
 #include <sys/syscall.h>
@@ -442,6 +447,132 @@ class MappedPlePool {
   int active_ = 0;
   bool stopping_ = false;
 };
+
+#ifdef MLC_QWEN4_VOLTA_QSA
+// Only used for a fully populated batch on the mapped, four-lane path.
+struct PleStage {
+  static constexpr int kRows = 512 * 16;
+  static constexpr int kDim = qwen4_ple::Layout::kDim;
+  static constexpr size_t kRowBytes = kDim * sizeof(uint16_t);
+  static constexpr size_t kBytes = kRows * kRowBytes;
+
+  static int Parts() {
+    const char* v = std::getenv("MLC_NATIVE_PLE_STAGE");
+    if (!v || (std::strcmp(v, "1") && std::strcmp(v, "2") && std::strcmp(v, "4"))) return 0;
+    return v[0] - '0';
+  }
+
+  static bool Reuse() {
+    const char* v = std::getenv("MLC_NATIVE_PLE_REUSE");
+    return v && !std::strcmp(v, "1");
+  }
+
+  static void Check(cudaError_t status) {
+    TVM_FFI_ICHECK_EQ(status, cudaSuccess) << cudaGetErrorString(status);
+  }
+
+  bool Prepare(const Tensor& out) {
+    if (disabled || out->device.device_type != kDLCUDA || !out->data ||
+        (out->strides && (out->strides[0] != kDim || out->strides[1] != 1))) return false;
+    int current;
+    Check(cudaGetDevice(&current));
+    if (current != out->device.device_id || (host && current != device)) return false;
+    if (host) return true;
+    Check(cudaGetLastError());
+    void* ptr = nullptr;
+    const auto status = cudaHostAlloc(&ptr, kBytes, cudaHostAllocDefault);
+    if (status == cudaErrorMemoryAllocation) {
+      const auto last = cudaGetLastError();
+      if (last != cudaErrorMemoryAllocation) Check(last);
+      disabled = true;
+      LOG(WARNING) << "PLE staging unavailable, using pageable path";
+      return false;
+    }
+    Check(status);
+    host = static_cast<uint16_t*>(ptr);
+    device = current;
+    LOG(INFO) << "PLE stage parts=" << Parts() << " reuse=" << Reuse() << " bytes=" << kBytes;
+    return true;
+  }
+
+  // At most four probes. A miss always decodes, even if this row was seen
+  // before. A hit requires an exact int32 match to a retained source row.
+  struct Plan {
+    static constexpr int kSlots = 16384;
+    uint16_t slots[kSlots];
+    uint16_t keep[kRows];
+    struct Pair { uint16_t src, dst; } copies[kRows];
+    int unique, count;
+
+    void Begin() { std::memset(slots, 0xff, sizeof(slots)); }
+    void Build(const int32_t* ids, int begin, int end) {
+      unique = count = 0;
+      for (int i = begin; i < end; ++i) {
+        const uint32_t h = (static_cast<uint32_t>(ids[i]) * 2654435761u) >> 18;
+        bool hit = false;
+        for (int step = 0; step < 4; ++step) {
+          auto& slot = slots[(h + step) & (kSlots - 1)];
+          if (slot == UINT16_MAX) {
+            slot = static_cast<uint16_t>(i);
+            break;
+          }
+          if (ids[slot] == ids[i]) {
+            copies[count++] = {slot, static_cast<uint16_t>(i)};
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) keep[unique++] = static_cast<uint16_t>(i);
+      }
+    }
+
+    void Expand(uint16_t* dst) const {
+      for (int i = 0; i < count; ++i) {
+        const auto pair = copies[i];
+        std::memcpy(dst + pair.dst * kDim, dst + pair.src * kDim, kRowBytes);
+      }
+    }
+  };
+
+  // All DMA is submitted on the calling thread's current TVM stream. A
+  // failed synchronization makes the allocation ineligible for reuse/free.
+  template <typename Fill>
+  void Upload(Tensor& out, int parts, const Fill& fill) {
+    if (parts == 1) {
+      fill(0, kRows);
+      // Preserve the normal TVM copy and its synchronization for this arm.
+      disabled = true;
+      out.CopyFromBytes(host, kBytes);
+      disabled = false;
+      return;
+    }
+    const auto dev = out->device;
+    auto stream = static_cast<cudaStream_t>(tvm::runtime::DeviceAPI::Get(dev)->GetCurrentStream(dev));
+    auto* dst = static_cast<char*>(out->data) + out->byte_offset;
+    const int step = kRows / parts;
+    try {
+      for (int i = 0; i < kRows; i += step) {
+        fill(i, i + step);
+        disabled = true;
+        Check(cudaMemcpyAsync(dst + i * kRowBytes, host + i * kDim, step * kRowBytes,
+                              cudaMemcpyHostToDevice, stream));
+      }
+    } catch (...) {
+      if (disabled && cudaStreamSynchronize(stream) == cudaSuccess) disabled = false;
+      throw;
+    }
+    Check(cudaStreamSynchronize(stream));
+    disabled = false;
+  }
+
+  ~PleStage() { if (host && !disabled) cudaFreeHost(host); }
+  uint16_t* host = nullptr;
+  int device = -1;
+  bool disabled = false;
+  std::unique_ptr<Plan> plan;
+};
+#endif
+
 #endif  // MLC_DISK_TABLE_HAS_NOWAIT
 
 class DiskTable {
@@ -466,7 +597,9 @@ class DiskTable {
         dtype_code_ = kDLFloat;
         dtype_bits_ = 16;
         file_.data_offset = layout.offset;
-        file_.row_bytes = qwen4_ple::Layout::kPackedRowBytes;
+        file_.row_bytes = layout.row_bytes;
+        ggml_type_ = layout.ggml_type;
+        row_decoder_ = qwen4_ple::ScalarDecoder(layout);
       } else {
         TVM_FFI_ICHECK_GE(file_.file_bytes, kHeaderBytes) << path << " is too small for a disk table";
         Header header;
@@ -498,7 +631,9 @@ class DiskTable {
 #endif
 #if MLC_DISK_TABLE_HAS_NOWAIT
     file_.direct_fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-    fast_ple_ = packed_gguf_ && ple_cache::Enabled() && qwen4_ple::FastAvailable();
+    fast_ple_ = packed_gguf_ && ggml_type_ == qwen4_ple::Layout::kIQ4NL &&
+                ple_cache::Enabled() && qwen4_ple::FastAvailable();
+    if (fast_ple_) row_decoder_ = qwen4_ple::DecodeRowFast;
     const char* warm = std::getenv("MLC_NATIVE_PLE_READAHEAD");
     mapped_ple_ = packed_gguf_ && ple_cache::CoResident() && warm && !std::strcmp(warm, "1");
     const char* parallel = std::getenv("MLC_NATIVE_PLE_PARALLEL");
@@ -523,7 +658,8 @@ class DiskTable {
   /*! \brief out[i, :] = table[rows[i], :]. `rows` and `out` may live on any device. */
   void Gather(const Tensor& rows, Tensor out) {
     auto t_start = std::chrono::steady_clock::now();
-    TVM_FFI_ICHECK(rows->ndim == 1 && rows->dtype.code == kDLInt && rows->dtype.bits == 32)
+    TVM_FFI_ICHECK(rows->ndim == 1 && rows->dtype.code == kDLInt && rows->dtype.bits == 32 &&
+                   rows->dtype.lanes == 1)
         << "disk table \"" << key_ << "\": rows must be a 1-D int32 tensor";
     const int64_t n = rows->shape[0];
     TVM_FFI_ICHECK(out->ndim == 2 && out->shape[0] == n && out->shape[1] == dim_)
@@ -532,6 +668,9 @@ class DiskTable {
                    out->dtype.lanes == 1)
         << "disk table \"" << key_ << "\" at " << path_
         << " was written in a different dtype than the model lib was compiled for";
+    TVM_FFI_ICHECK(n >= 0 && static_cast<uint64_t>(n) <=
+                   std::numeric_limits<size_t>::max() / std::max({sizeof(int32_t), file_.row_bytes,
+                     static_cast<size_t>(dim_) * sizeof(uint16_t)}));
     if (n == 0) return;
 
     static thread_local std::vector<int32_t> index;
@@ -568,26 +707,66 @@ class DiskTable {
       });
       if (mapped_data_) {
         static thread_local std::vector<uint16_t> decoded;
-        decoded.resize(static_cast<size_t>(n) * dim_);
-        const auto decode = fast_ple_ ? qwen4_ple::DecodeRowFast : qwen4_ple::DecodeRow;
-        // Capture the caller's scratch pointers, not the thread_local vectors themselves.
-        const auto decode_range = [decode, base = mapped_data_, ids = index.data(),
-                                   dst = decoded.data()](int64_t begin, int64_t end) {
-          using Layout = qwen4_ple::Layout;
-          for (int64_t i = begin; i < end; ++i) {
-            if (i + 8 < end) {
-              const auto* ahead = base + static_cast<size_t>(ids[i + 8]) * Layout::kPackedRowBytes;
-              __builtin_prefetch(ahead, 0, 1);
-              __builtin_prefetch(ahead + 64, 0, 1);
-            }
-            decode(base + static_cast<size_t>(ids[i]) * Layout::kPackedRowBytes,
-                   dst + i * Layout::kDim);
-          }
+        const auto decode = row_decoder_;
+        // Produce the same callable type for all paths, sharing the existing pool.
+        const auto make_range = [decode, row_bytes = file_.row_bytes, base = mapped_data_, ids = index.data()](
+            uint16_t* dst, int start, const uint16_t* keep) {
+          return [=](int64_t begin, int64_t end) {
+            using Layout = qwen4_ple::Layout;
+            const auto run = [&](const auto& row) {
+              for (int64_t i = begin; i < end; ++i) {
+                if (i + 8 < end) {
+                  const auto* ahead = base + static_cast<size_t>(ids[row(i + 8)]) * row_bytes;
+                  __builtin_prefetch(ahead, 0, 1);
+                  __builtin_prefetch(ahead + 64, 0, 1);
+                }
+                const int64_t j = row(i);
+                decode(base + static_cast<size_t>(ids[j]) * row_bytes, dst + j * Layout::kDim);
+              }
+            };
+            if (keep) run([=](int64_t i) { return keep[i]; });
+            else run([=](int64_t i) { return start + i; });
+          };
         };
+        const auto pooled = [](const auto& range, int64_t count) {
+          static thread_local MappedPlePool<std::decay_t<decltype(range)>> pool;
+          pool.Run(range, count);
+        };
+#ifdef MLC_QWEN4_VOLTA_QSA
+        if (n == PleStage::kRows && parallel_ple_ == PleParallel::kPool && !trace_) {
+          static const int parts = PleStage::Parts();
+          static const bool reuse = PleStage::Reuse();
+          static thread_local PleStage stage;
+          if (parts && stage.Prepare(out)) {
+            if (reuse && !stage.plan) stage.plan.reset(new PleStage::Plan);
+            auto* plan = stage.plan.get();
+            if (plan) plan->Begin();
+            int reused = 0;
+            auto t_read = t_synced;
+            stage.Upload(out, parts, [&](int begin, int end) {
+              if (plan) {
+                plan->Build(index.data(), begin, end);
+                if (plan->unique) pooled(make_range(stage.host, 0, plan->keep), plan->unique);
+                plan->Expand(stage.host);
+                reused += plan->count;
+              } else {
+                pooled(make_range(stage.host, begin, nullptr), end - begin);
+              }
+              if (end == n) t_read = std::chrono::steady_clock::now();
+            });
+            mapped_rows_ += n;
+            ++stage_calls_;
+            reused_rows_ += reused;
+            RecordGather(n, cold, t_start, t_synced, t_read);
+            return;
+          }
+        }
+#endif
+        decoded.resize(static_cast<size_t>(n) * dim_);
+        const auto decode_range = make_range(decoded.data(), 0, nullptr);
         constexpr int64_t kParallelMinRows = 2048;  // 128 tokens; keep decode on the caller.
         if (parallel_ple_ == PleParallel::kPool && n >= kParallelMinRows) {
-          static thread_local MappedPlePool<decltype(decode_range)> pool;
-          pool.Run(decode_range, n);
+          pooled(decode_range, n);
         } else if (parallel_ple_ == PleParallel::kAsync && n >= kParallelMinRows) {
           constexpr int kWorkers = 4;  // Including the caller.
           std::future<void> helpers[kWorkers - 1];
@@ -627,12 +806,12 @@ class DiskTable {
           << "disk table \"" << key_ << "\": short read";
     }
 #endif
-    // The GGUF stays in the OS page cache as IQ4_NL. Only this batch's requested rows
+    // The GGUF stays in the OS page cache as IQ4_NL or Q5_0. Only this batch's requested rows
     // become FP16 in host scratch and travel into the compiled graph's output tensor.
     if (packed_gguf_) {
       static thread_local std::vector<uint16_t> decoded;
       decoded.resize(static_cast<size_t>(n) * dim_);
-      const auto decode = fast_ple_ ? qwen4_ple::DecodeRowFast : qwen4_ple::DecodeRow;
+      const auto decode = row_decoder_;
       for (int64_t i = 0; i < n; ++i) {
         decode(reinterpret_cast<const unsigned char*>(buffer.data() + i * file_.row_bytes),
                decoded.data() + i * dim_);
@@ -724,6 +903,8 @@ class DiskTable {
     std::ostringstream os;
     os << "{\"key\": \"" << key_ << "\", \"rows\": " << rows_ << ", \"dim\": " << dim_
        << ", \"source_format\": \"" << (packed_gguf_ ? "gguf" : "mlc") << "\""
+       << ", \"ggml_type\": " << (packed_gguf_ ? static_cast<int64_t>(ggml_type_) : -1)
+       << ", \"row_bytes\": " << file_.row_bytes
        << ", \"file_bytes\": " << file_.file_bytes << ", \"calls\": " << calls_.load()
        << ", \"rows_read\": " << rows_read_.load() << ", \"cold_rows\": " << cold_rows_.load()
        << ", \"seconds\": " << nanoseconds_.load() / 1e9
@@ -732,11 +913,14 @@ class DiskTable {
        << ", \"upload_seconds\": " << upload_ns_.load() / 1e9
         << ", \"stall_kicks\": " << kicks_.load()
        << ", \"mapped_rows\": " << mapped_rows_.load()
+       << ", \"stage_calls\": " << stage_calls_.load()
+       << ", \"reused_rows\": " << reused_rows_.load()
        << ", \"resident_bytes\": " << ResidentBytes() << "}";
     return os.str();
   }
 
   void ResetStats() {
+    stage_calls_ = reused_rows_ = 0;
     mapped_rows_ = 0;
     calls_ = 0;
     rows_read_ = 0;
@@ -805,6 +989,8 @@ class DiskTable {
   uint32_t dtype_code_ = 0;
   uint32_t dtype_bits_ = 0;
   bool packed_gguf_;
+  uint32_t ggml_type_ = 0;
+  qwen4_ple::RowDecoder row_decoder_ = nullptr;
   bool fast_ple_ = false;
   bool mapped_ple_ = false;
   enum class PleParallel { kSerial, kAsync, kPool };
@@ -812,6 +998,7 @@ class DiskTable {
   std::once_flag map_once_;
   const unsigned char* mapped_data_ = nullptr;
   std::atomic<int64_t> mapped_rows_{0};
+  std::atomic<int64_t> stage_calls_{0}, reused_rows_{0};
   // MLC_DISK_TABLE_TRACE=1: log every gather, and count the rows that were not cached
   // (one mincore per row; measurable on a long prefill, so not on by default).
   bool trace_ = [] {

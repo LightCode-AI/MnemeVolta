@@ -146,12 +146,12 @@ class Qwen35MoESparseMoeBlock(nn.Module):
         x_flat = x.reshape(num_tokens, hidden_size)
 
         pair = (isinstance(batch_size, int) and isinstance(seq_len, int)
-                and (batch_size, seq_len) == (2, 1) and self._use_native_routed_swiglu
+                and 2 <= batch_size <= 128 and seq_len == 1 and self._use_native_routed_swiglu
                 and hasattr(self.moe_gate_up_proj, "routed_swiglu"))
 
         def project_gate(proj):
             if pair and not hasattr(proj, "packed"):
-                return op.concat([proj(row) for row in op.split(x_flat, 2, axis=0)], dim=0)
+                return op.concat([proj(row) for row in op.split(x_flat, batch_size, axis=0)], dim=0)
             return proj(x_flat)
 
         # Joint router and shared-expert kernels preserve separate batch rows.

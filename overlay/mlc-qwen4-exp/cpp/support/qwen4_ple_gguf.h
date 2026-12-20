@@ -32,7 +32,11 @@ struct Layout {
   uint64_t rows;
   uint64_t offset;
   static constexpr int kDim = 128;
-  static constexpr int kPackedRowBytes = 72;
+  static constexpr uint32_t kIQ4NL = 20, kQ5_0 = 6;
+  static constexpr int kPackedRowBytes = 72;  // IQ4_NL only, retained for old callers.
+  static constexpr int kQ5RowBytes = 88;
+  uint32_t ggml_type = kIQ4NL;
+  uint32_t row_bytes = kPackedRowBytes;
 };
 
 inline uint64_t ReadLE(std::istream& file, unsigned bytes) {
@@ -87,9 +91,15 @@ inline Layout Parse(std::istream& file, uint64_t file_size) {
     throw std::runtime_error("expected GGUF per_layer_token_embd.weight with row width 128");
   }
   auto rows = ReadLE(file, 8);
-  if (ReadLE(file, 4) != 20 || rows == 0) throw std::runtime_error("expected IQ4_NL PLE rows");
+  const auto ggml_type = static_cast<uint32_t>(ReadLE(file, 4));
+  if ((ggml_type != Layout::kIQ4NL && ggml_type != Layout::kQ5_0) || !rows || rows > 0x7fffffffU) {
+    throw std::runtime_error("expected IQ4_NL or Q5_0 PLE rows with positive int32 row count");
+  }
+  const uint32_t row_bytes = ggml_type == Layout::kQ5_0 ? Layout::kQ5RowBytes : Layout::kPackedRowBytes;
   auto offset = ReadLE(file, 8);
-  uint64_t info_end = file.tellg();
+  const std::streamoff position = file.tellg();
+  if (position < 0) throw std::runtime_error("invalid GGUF PLE header position");
+  const uint64_t info_end = static_cast<uint64_t>(position);
   uint64_t data_start = (info_end + alignment - 1) & ~(alignment - 1);
   if (offset % alignment != 0 || data_start > file_size || offset > file_size - data_start) {
     throw std::runtime_error("invalid GGUF PLE payload offset");
@@ -97,11 +107,11 @@ inline Layout Parse(std::istream& file, uint64_t file_size) {
   offset += data_start;
   // Up to one final padding region is allowed, but no extra payload or partial table.
   uint64_t remaining = file_size - offset;
-  if (rows > remaining / Layout::kPackedRowBytes ||
-      remaining - rows * Layout::kPackedRowBytes >= alignment) {
+  if (rows > remaining / row_bytes || remaining - rows * row_bytes >= alignment ||
+      (remaining != rows * row_bytes && remaining % alignment != 0)) {
     throw std::runtime_error("GGUF PLE payload size does not match row count");
   }
-  return {rows, offset};
+  return {rows, offset, ggml_type, row_bytes};
 }
 
 inline uint32_t RoundHalf(uint32_t value, unsigned shift) {
@@ -146,6 +156,45 @@ inline void DecodeRow(const unsigned char* packed, uint16_t* decoded) {
       }
     }
   }
+}
+
+// GGML Q5_0: FP16 scale, 32 high bits in little-endian order, then
+// 16 bytes pairing j with j+16. Decode by byte, including unaligned rows.
+inline void DecodeRowQ5_0(const unsigned char* packed, uint16_t* decoded) {
+  for (int block = 0; block < Layout::kDim / 32; ++block, packed += 22, decoded += 32) {
+    const uint16_t raw = packed[0] | (static_cast<uint16_t>(packed[1]) << 8);
+    const int exponent = (raw >> 10) & 31;
+    if (exponent == 31) throw std::runtime_error("nonfinite GGUF Q5_0 scale");
+    const int significand = (raw & 1023) + (exponent ? 1024 : 0);
+    const uint32_t power_bits = static_cast<uint32_t>((exponent ? exponent : 1) + 102) << 23;
+    float power;
+    std::memcpy(&power, &power_bits, sizeof(power));
+    // Integer significand times a 5-bit code is exact in FP32. Use the
+    // existing nearest-even conversion only once, retaining signed zero.
+    const float scale = (raw & 0x8000U ? -power : power) * significand;
+    for (int j = 0; j < 32; ++j) {
+      const int lo = (packed[6 + (j & 15)] >> (j < 16 ? 0 : 4)) & 15;
+      const int hi = (packed[2 + j / 8] >> (j & 7)) & 1;
+      const int q = (lo | (hi << 4)) - 16;
+      const uint16_t value = FloatToHalf(scale * q);
+      if ((value & 0x7c00U) == 0x7c00U) throw std::runtime_error("GGUF Q5_0 value overflows FP16");
+      decoded[j] = value;
+    }
+  }
+}
+
+using RowDecoder = void (*)(const unsigned char*, uint16_t*);
+
+inline RowDecoder ScalarDecoder(const Layout& layout) {
+  if (layout.ggml_type == Layout::kIQ4NL && layout.row_bytes == Layout::kPackedRowBytes)
+    return DecodeRow;
+  if (layout.ggml_type == Layout::kQ5_0 && layout.row_bytes == Layout::kQ5RowBytes)
+    return DecodeRowQ5_0;
+  throw std::runtime_error("inconsistent GGUF PLE row layout");
+}
+
+inline void DecodePackedRow(const Layout& layout, const unsigned char* packed, uint16_t* decoded) {
+  ScalarDecoder(layout)(packed, decoded);
 }
 
 }  // namespace mlc::llm::qwen4_ple
