@@ -102,14 +102,20 @@ python3 deploy/check.py --smoke
 | `hits`、`misses`、`reused_tokens` | 累计命中次数、未命中次数和复用的输入 token 总数。 |
 | `evictions`、`skipped` | 累计淘汰条目数和跳过缓存的次数。 |
 
-POST 发送 UTF-8 JSON 对象，带 `Content-Length`，不支持分块上传；请求体上限 16 MiB。`max_tokens` 默认 128，须为 1–4096 的整数；仅 Chat 可用 `max_completion_tokens` 替代，两者不能并传。分词后必须满足 `prompt_tokens + 输出上限 - 1 <= 524288`（Chat 包括模板和历史）。两个槽共享一个模型实例；**512K 是每槽容量，不是单次输出上限**。
+POST 发送 UTF-8 JSON 对象，带 `Content-Length`，不支持分块上传；请求体上限 16 MiB。`max_tokens` 默认 128，须为 1–64000 的整数；仅 Chat 可用 `max_completion_tokens` 替代，两者不能并传。分词后必须满足 `prompt_tokens + 输出上限 - 1 <= 524288`（Chat 包括模板和历史）。两个槽共享一个模型实例；**512K 是每槽容量，不是单次输出上限**。
 
 两个 `/v1/` 生成接口支持以下 OpenAI 兼容子集：
 
-- `model` 必须是 `Qwen4-35B-A3B`。Chat 每次发送完整多轮历史，角色仅 `system`、`user`、`assistant`；`content` 为字符串或非空片段数组，如 `[{"type":"text","text":"你好"}]`。开启视觉后 `user` 可传单个 `image_url` 片段。不要手拼模板或在内容中嵌入保留控制标记。`reasoning_effort` 仅 Chat 可用，省略或为 `"off"`。
-- 只做贪心解码。以下字段可省略，若传入则必须是 `n=1`、`temperature=0`、`top_p=1`、`frequency_penalty=0`、`presence_penalty=0`。顶层 `user` 可为字符串，但不用于会话或鉴权。不要传 `tools`、`logprobs`、`stop` 等不支持的参数（即使为 `null`）；无视频、音频或 Responses API。
+- `model` 必须是 `Qwen4-35B-A3B`。Chat 每次发送完整多轮历史，支持 `system`、`user`、`assistant`、`tool`。将 `developer` 映射为 `system`。普通消息的 `content` 为字符串或非空片段数组，如 `[{"type":"text","text":"你好"}]`。开启视觉后 `user` 可传单个 `image_url` 片段。不要手拼模板或在内容中嵌入保留控制标记。`reasoning_effort` 仅 Chat 可用，可选 `off`、`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，省略时默认 `high`。
+- 只做贪心解码。以下字段可省略，若传入则必须是 `n=1`、`temperature=0`、`top_p=1`、`frequency_penalty=0`、`presence_penalty=0`。顶层 `user` 可为字符串，但不用于会话或鉴权。Chat 接受 `store:false`。不支持 `logprobs`、`stop`、视频、音频或 Responses API。
 - 默认整包返回，含 `usage`。`stream:true` 开启 SSE，Chat 按序拼接 `choices[0].delta.content`（首块可能只有角色），文本补全拼接 `choices[0].text`。`finish_reason` 为 `stop`（EOS）或 `length`（达到上限）。仅流式可传 `stream_options:{"include_usage":true}`，在 `data: [DONE]` 前追加一个 `choices:[]` 的用量块。用量按 token 而非块计，包含预填充产生的首个 token 及实际生成的 EOS。
 - 400 表示请求无效，401 表示鉴权失败，404 表示路径或模型不匹配，429 表示队列已满，503 表示后端未就绪或不可用。长输入要为预填充留足超时；流开始后 HTTP 状态已发送，若出现 `error` 事件或未收到 `[DONE]` 就断开，不要把结果当成完整回答。不再需要时主动关闭流。
+
+### Pi 与函数调用
+
+在 Pi 的 `models.json` 中选择 `api: "openai-completions"`，将 `baseUrl` 设为可访问的服务地址并以 `/v1` 结尾。模型项使用 `id: "Qwen4-35B-A3B"`、`reasoning: false`、`contextWindow: 524288`、`maxTokens: 64000`。先用 `--thinking off --no-tools` 测试文本，再用 `--tools read` 测试读取临时文件。
+
+Chat 接受 OpenAI 格式的 `tools`（非严格函数定义）和 `tool_choice: "auto"` 或 `"none"`。完整调用以 `finish_reason: "tool_calls"` 结束，参数为 JSON 字符串。SSE 在工具参数完整后发送带 `index` 的 `delta.tool_calls`。客户端执行工具，并在下一轮保留助手的 `tool_calls` 和每个对应的 `role: "tool"`、`tool_call_id`、文本结果。服务端不会执行命令或读写客户端文件。客户端应按工具定义校验参数和权限。仅接受声明过的函数名，截断或无法解析的调用按文本返回。
 
 ### 单图输入
 

@@ -12,6 +12,7 @@ import time
 import uuid
 
 from mneme_chat import ChatPrompt, IncrementalDecoder
+from mneme_tools import ToolOutput, declarations
 from mneme_image import decode_image
 
 
@@ -44,9 +45,21 @@ class Request:
     overflow: bool = False
     rgb: bytes = field(default=None, repr=False)
     first_patch: int = None
+    tools: list = field(default_factory=list, repr=False)
+    parallel: bool = True
+    effort: str = 'off'
+    tool_output: object = field(default=None, repr=False)
+
+    def decode_piece(self, token):
+        text = self.decoder.push(token)
+        return self.tool_output.push(token, text) if self.tool_output else text
+
+    def finish_output(self, reason):
+        tail = self.decoder.finish()
+        return self.tool_output.finish(tail, reason) if self.tool_output else (tail, [])
 
     def prepare_chat(self, allow_image, decoders=None):
-        prompt = ChatPrompt(self.prompt, allow_image=allow_image)
+        prompt = ChatPrompt(self.prompt, allow_image=allow_image, tools=self.tools, effort=self.effort)
         if prompt.image_url is not None:
             # HTTP threads do CPU work before admission, never on a TP worker.
             # Direct scheduler callers are already serialized.
@@ -73,6 +86,7 @@ def parse_request(path, body, model):
     if not isinstance(body, dict):
         raise ValueError('request must be a JSON object')
     chat = path == CHAT
+    effort = 'off'
     if path != NATIVE:
         if not isinstance(body.get('model'), str):
             raise ValueError('model is required')
@@ -80,15 +94,25 @@ def parse_request(path, body, model):
             raise LookupError('model not found')
         allowed = {'model', 'max_tokens', 'stream', 'stream_options', 'user', 'n', 'temperature',
                    'top_p', 'frequency_penalty', 'presence_penalty'}
-        allowed.update({'messages', 'max_completion_tokens', 'reasoning_effort'} if chat else {'prompt'})
+        allowed.update({'messages', 'max_completion_tokens', 'reasoning_effort', 'enable_thinking', 'store',
+                        'tools', 'tool_choice', 'parallel_tool_calls'} if chat else {'prompt'})
         if body.keys() - allowed:
-            raise ValueError('unsupported field; only greedy decoding is supported')
+            unknown = sorted(body.keys() - allowed)
+            raise ValueError('unsupported field: ' + ', '.join(unknown)[:128])
+        if body.get('store', False) is not False:
+            raise ValueError('only store=false is supported')
+        effort = body.get('reasoning_effort')
+        if effort is None:
+            effort = 'high' if body.get('enable_thinking', True) else 'off'
+        if body.get('enable_thinking') is False:
+            effort = 'off'
+        if not isinstance(effort, str) or effort.strip().lower() not in ('off','none','minimal','low','medium','high','xhigh','max'):
+            raise ValueError('reasoning_effort must be one of off, none, minimal, low, medium, high, xhigh or max')
+        effort = effort.strip().lower()
         if 'user' in body and not isinstance(body['user'], str):
             raise ValueError('user must be a string')
         if 'max_tokens' in body and 'max_completion_tokens' in body:
             raise ValueError('choose one token limit')
-        if body.get('reasoning_effort', 'off') != 'off':
-            raise ValueError('only reasoning_effort=off is supported')
         if type(body.get('n', 1)) is not int or body.get('n', 1) != 1:
             raise ValueError('only n=1 is supported')
         for key, expected in (('temperature', 0), ('top_p', 1), ('frequency_penalty', 0),
@@ -97,8 +121,8 @@ def parse_request(path, body, model):
             if type(value) not in (int, float) or value != expected:
                 raise ValueError(f'greedy decoding requires {key}={expected}')
     limit = body.get('max_tokens', body.get('max_completion_tokens', 128) if chat else 128)
-    if type(limit) is not int or not 1 <= limit <= 4096:
-        raise ValueError('token limit must be an integer from 1 to 4096')
+    if type(limit) is not int or not 1 <= limit <= 64000:
+        raise ValueError('token limit must be an integer from 1 to 64000')
     stream = body.get('stream', False) if path != NATIVE else False
     if type(stream) is not bool:
         raise ValueError('stream must be a boolean')
@@ -113,7 +137,9 @@ def parse_request(path, body, model):
             raise ValueError('messages must be a nonempty array')
     elif not isinstance(prompt, str) or not prompt:
         raise ValueError('prompt must be a nonempty string')
-    return Request(prompt, limit, chat, stream, options.get('include_usage', False))
+    return Request(prompt, limit, chat, stream, options.get('include_usage', False),
+                   tools=declarations(body) if chat else [],
+                   parallel=body.get('parallel_tool_calls', True), effort=effort)
 
 
 def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=None):
@@ -162,8 +188,10 @@ def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=
                         req.publish(ValueError('invalid conversation, image or context length'))
                         active[i] = None
                         continue
-                    if req.stream:
+                    if req.stream or req.tools:
                         req.decoder = IncrementalDecoder(tok)
+                    if req.tools:
+                        req.tool_output = ToolOutput(tok, req.tools, req.parallel)
                     # Token-only keys cannot identify an image. Bypass both
                     # prefix restore and every checkpoint, even for text chunks.
                     if req.first_patch is not None and not req.cancelled.is_set():
@@ -251,12 +279,16 @@ def envelope(req, model):
             'object': kind, 'created': int(time.time()), 'model': model}
 
 
-def choice(req, text=None, finish=None, role=False):
+def choice(req, text=None, finish=None, role=False, calls=None):
     value = {'index': 0, 'finish_reason': finish, 'logprobs': None}
     if req.chat:
         message = {'role': 'assistant'} if role or not req.stream else {}
         if text is not None:
             message['content'] = text
+        if calls:
+            message['tool_calls'] = calls
+            if not req.stream and not text:
+                message['content'] = None
         value['delta' if req.stream else 'message'] = message
     else:
         value['text'] = text or ''
@@ -370,14 +402,16 @@ def make_handler(pending, ready, worker, api_key=None, cache_stats=None):
             if req.chat:
                 emit(role=True)
             while isinstance(event, int):
-                text = req.decoder.push(event)
+                text = req.decode_piece(event)
                 if text:
                     emit(text=text)
                 event = self.next_event(req)
-            tail = req.decoder.finish()
+            tail, calls = req.finish_output(event['finish_reason'])
             if tail:
                 emit(text=tail)
-            emit(finish=event['finish_reason'])
+            for i, call in enumerate(calls):
+                emit(calls=[{'index': i, **call}])
+            emit(finish='tool_calls' if calls else event['finish_reason'])
             if req.include_usage:
                 self.event({**meta, 'choices': [], 'usage': usage(event)})
             self.wfile.write(b'data: [DONE]\n\n')
@@ -413,7 +447,12 @@ def make_handler(pending, ready, worker, api_key=None, cache_stats=None):
                 meta = envelope(req, model)
                 if req.stream:
                     return self.stream_result(req, meta, first)
-                item = choice(req, first['text'], first['finish_reason'])
+                text, reason, calls = first['text'], first['finish_reason'], []
+                if req.tools:
+                    text = ''.join(req.decode_piece(t) for t in first['token_ids'])
+                    tail, calls = req.finish_output(reason)
+                    text += tail
+                item = choice(req, text, 'tool_calls' if calls else reason, calls=calls)
                 self.reply(200, {**meta, 'choices': [item], 'usage': usage(first)})
             except Full:
                 self.error(429, 'queue is full')

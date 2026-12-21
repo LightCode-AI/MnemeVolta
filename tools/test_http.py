@@ -51,6 +51,12 @@ class Tokenizer:
         return {}
 
 
+class ToolTokenizer(Tokenizer):
+    def get_added_tokens_decoder(self):
+        return {i: SimpleNamespace(special=True, content=tag)
+                for i, tag in ((1, '<tool_call>'), (2, '</tool_call>'))}
+
+
 class Target:
     context, chunk, active_vocab = 512, 16, 65536
 
@@ -75,7 +81,7 @@ class Target:
             if mode != "decode" or list(ids) != [slot.anchor]:
                 raise AssertionError("wrong decode mode or cross-slot token")
             slot.steps += 1
-        output = {"A": "abc", "B": "XYZ"}.get(slot.prompt, "你好")
+        output = getattr(self, 'reply', {"A": "abc", "B": "XYZ"}.get(slot.prompt, "你好"))
         slot.anchor = ord(output[slot.steps]) if slot.steps < len(output) else EOS
         return slot.anchor
 
@@ -148,7 +154,7 @@ class ImageSchedulerTests(unittest.TestCase):
 
 
 class HttpTests(unittest.TestCase):
-    def start(self, key=None, ready=True, *, vision=None, cache=None):
+    def start(self, key=None, ready=True, *, vision=None, cache=None, tokenizer=Tokenizer):
         self.target, self.pending, self.ready = Target(), Pending(), Future()
         self.details = {"model": MODEL, "slots": 2, "tp": 2, "context_per_slot": self.target.context}
         if vision is not None:
@@ -160,7 +166,7 @@ class HttpTests(unittest.TestCase):
 
         def run():
             try:
-                mneme_api.schedule(self.target, Tokenizer(), {EOS}, self.pending,
+                mneme_api.schedule(self.target, tokenizer(), {EOS}, self.pending,
                                    runtime_greedy=True, cache=cache, vision=vision)
             except BaseException as exc:
                 self.worker_error = exc
@@ -409,14 +415,76 @@ class HttpTests(unittest.TestCase):
         self.assertEqual("".join(c["text"] for c in choices), "ab")
         self.assertEqual(choices[-1]["finish_reason"], "length")
 
+    def test_pi_tool_round_trip(self):
+        self.start(tokenizer=ToolTokenizer)
+        self.target.context = 8192
+        decl = {"type": "function", "function": {"name": "read", "parameters": {
+            "type": "object", "required": ["path"], "properties": {
+                "path": {"type": "string"}, "offset": {"type": "number"}}}}}
+        base = dict(model=MODEL, messages=MESSAGES, store=False, tools=[decl],
+                    max_completion_tokens=256)
+        self.target.reply = ("\x01\n<function=read>\n<parameter=path>\n012\n</parameter>\n"
+                             "<parameter=offset>\n5\n</parameter>\n</function>\n\x02")
+        answer = self.fetch(CHAT, base)["choices"][0]
+        self.assertEqual(answer["finish_reason"], "tool_calls")
+        msg = answer["message"]
+        self.assertIsNone(msg["content"])
+        call, = msg["tool_calls"]
+        self.assertEqual(call["function"]["name"], "read")
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"path": "012", "offset": 5})
+        with self.request(CHAT, dict(base, stream=True, stream_options={"include_usage": True})) as resp:
+            chunks = list(self.events(resp))
+        self.assertEqual(chunks[-2]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertGreater(chunks[-1]["usage"]["completion_tokens"], 1)
+        delta = chunks[1]["choices"][0]["delta"]["tool_calls"][0]
+        self.assertEqual((delta["index"], delta["function"]), (0, call["function"]))
+        self.target.reply = 'OK'
+        result = {"role": "tool", "tool_call_id": call["id"], "content": "abc"}
+        follow = dict(base, messages=[*MESSAGES, msg, result])
+        self.assertEqual(self.fetch(CHAT, follow)["choices"][0]["message"]["content"], "OK")
+        result["tool_call_id"] = 'wrong'
+        self.fetch(CHAT, follow, 400)
+        self.fetch(CHAT, dict(base, store=True), 400)
+        self.fetch(CHAT, dict(base, tools=[decl, decl]), 400)
+
+    def test_reasoning_effort_and_large_limit(self):
+        self.start()
+        for level in ('off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
+            request = {'model': MODEL, 'messages': MESSAGES, 'reasoning_effort': level,
+                       'max_completion_tokens': 64000}
+            parsed = mneme_api.parse_request(CHAT, request, MODEL)
+            self.assertEqual(parsed.effort, level)
+        self.assertEqual(mneme_api.parse_request(CHAT, {'model': MODEL, 'messages': MESSAGES,
+                         'enable_thinking': False}, MODEL).effort, 'off')
+        self.fetch(CHAT, {'model': MODEL, 'messages': MESSAGES, 'max_tokens': 64001}, 400)
+        self.fetch(CHAT, {'model': MODEL, 'messages': MESSAGES, 'reasoning_effort': 'bogus'}, 400)
+
+    def test_pi_invalid_tool_output_is_text(self):
+        self.start(tokenizer=ToolTokenizer)
+        self.target.context = 8192
+        base = dict(model=MODEL, messages=MESSAGES, store=False, max_tokens=160,
+                    tools=[{"type": "function", "function": {"name": "read"}}])
+        valid = "\x01\n<function=read>\n</function>\n\x02"
+        for output in (valid.replace("read", "other"), valid[:-1],
+                       valid.replace("\x01", "<tool_call>").replace("\x02", "</tool_call>"),
+                       valid + valid):
+            self.target.reply = output
+            choice = self.fetch(CHAT, dict(base, parallel_tool_calls=False))["choices"][0]
+            self.assertNotIn("tool_calls", choice["message"])
+            self.assertEqual(choice["finish_reason"], "stop")
+        self.target.reply = valid
+        limited = self.fetch(CHAT, dict(base, max_tokens=len(valid)))["choices"][0]
+        self.assertEqual(limited["finish_reason"], "length")
+        self.assertNotIn("tool_calls", limited["message"])
+
     def test_invalid_requests_never_run_inference(self):
         self.start()
         base = {"model": MODEL, "messages": MESSAGES}
         for bad in ({"unknown": 0}, {"temperature": 0.1}, {"n": 2}, {"tools": [{}]},
-                    {"n": True}, {"temperature": False}, {"top_p": 0.9}, {"reasoning_effort": "high"},
+                    {"n": True}, {"temperature": False}, {"top_p": 0.9},
                     {"logprobs": True}, {"stop": "x"}, {"max_tokens": True}, {"max_tokens": 0},
                     {"max_tokens": 1, "max_completion_tokens": 1}, {"stream_options": {"include_usage": True}},
-                    {"max_tokens": 4097}, {"messages": []}, {"stream": "true"},
+                    {"max_tokens": 64001}, {"messages": []}, {"stream": "true"},
                     {"stream": True, "stream_options": {"include_usage": 1}},
                     {"messages": [{"role": "user", "content": [{}]}]}):
             with self.subTest(bad=bad):

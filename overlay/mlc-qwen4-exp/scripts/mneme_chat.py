@@ -6,14 +6,18 @@ across the role newline or adjacent text parts. No remote code is needed.
 """
 
 import codecs
+import json
 import re
+from mneme_tools import history_call, tool_prompt
 
 
 # The compat tokenizer recognizes added tokens even with add_special_tokens=False.
 # Unlike the reference tiktoken encoder we cannot switch that off per segment;
 # reject control spellings in data, including ones assembled across part boundaries.
 _RESERVED = re.compile(r'<\|[A-Za-z0-9_]+\|>|</?(?:think|tool_call|tool_response)>|<tts_[a-z_]+>')
-_ASSISTANT = '<|im_start|>assistant\n<think></think>'
+_ASSISTANT_OFF = '<|im_start|>assistant\n<think></think>'
+_ASSISTANT_THINK = '<|im_start|>assistant\n<think>'
+EFFORTS = ('off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 _IMAGE = [248053] + [248056] * 256 + [248054]
 
 
@@ -40,27 +44,61 @@ def _content_parts(role, content):
         raise ValueError('message content must be a string or a non-empty list of parts')
 
     text = ''.join(p for p in parts if isinstance(p, str))
-    if _RESERVED.search(text):
+    if role == 'tool':
+        # Tool output may contain source code quoting chat control tokens.
+        parts = [_RESERVED.sub(lambda m: '&lt;' + m[0][1:], text)]
+    elif _RESERVED.search(text):
         raise ValueError('message content contains a reserved Qwen4 token')
     if re.search(r'[\ud800-\udfff]', text):
         raise ValueError('message content must be valid UTF-8')
     return parts
 
 
-def _segments(messages):
+def _segments(messages, tools, effort):
     if not isinstance(messages, list) or not messages:
         raise ValueError('messages must be a non-empty list')
-    yield '<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n'
+    thinking = effort not in ('off', 'none')
+    if tools:
+        yield '<|im_start|>system\nReasoning effort is set to ' + effort + '.'
+        yield '\n\n'
+        yield from tool_prompt(tools)
+        yield '<|im_end|>\n'
+    else:
+        yield '<|im_start|>system\nReasoning effort is set to ' + effort + '.<|im_end|>\n'
+    pending = {}
+    results = {}
     for message in messages:
         if not isinstance(message, dict):
             raise ValueError('each message must be an object')
         role = message.get('role')
-        if role not in ('system', 'user', 'assistant'):
-            raise ValueError('message role must be system, user or assistant')
-        if any(message.get(k) for k in ('tool_calls', 'function_call', 'reasoning',
+        if role == 'developer':
+            role = 'system'
+        if role not in ('system', 'user', 'assistant', 'tool'):
+            raise ValueError('unknown message role')
+        if any(message.get(k) for k in ('function_call', 'reasoning',
                                         'reasoning_content', 'audio', 'refusal')):
-            raise ValueError('tools, audio and reasoning are not supported')
-        parts = _content_parts(role, message.get('content'))
+            raise ValueError('legacy functions, audio and reasoning are not supported')
+        calls = message.get('tool_calls') or []
+        if not isinstance(calls, list) or (calls and role != 'assistant'):
+            raise ValueError('tool_calls must be an array on an assistant message')
+        content = message.get('content')
+        parts = _content_parts(role, '' if calls and content is None else content)
+        if role == 'tool':
+            key = message.get('tool_call_id')
+            if (not isinstance(key, str) or key not in pending or key in results
+                    or message.get('name', pending[key]) != pending[key]):
+                raise ValueError('tool result does not match an outstanding call')
+            results[key] = parts
+            if len(results) == len(pending):
+                for call_id in pending:
+                    yield '<|im_start|>tool\n'
+                    yield from results[call_id]
+                    yield '\n<|im_end|>\n'
+                pending.clear()
+                results.clear()
+            continue
+        if pending:
+            raise ValueError('missing tool result')
         if role == 'assistant':
             # Strip only the outside of the entire reply, preserving BPE boundaries.
             for i in range(len(parts)):
@@ -71,21 +109,35 @@ def _segments(messages):
                 parts[i] = parts[i].rstrip()
                 if parts[i]:
                     break
-            yield _ASSISTANT
+            yield _ASSISTANT_THINK if effort not in ('off', 'none') else _ASSISTANT_OFF
         else:
             yield f'<|im_start|>{role}\n'
         yield from parts
+        for call in calls:
+            key, name, body = history_call(call)
+            if key in pending:
+                raise ValueError('duplicate tool call id')
+            pending[key] = name
+            yield '<tool_call>\n'
+            yield from _content_parts('assistant', body)
+            yield '</tool_call>'
         yield '<|im_end|>\n'
-    yield _ASSISTANT
+    if pending:
+        raise ValueError('missing tool result')
+    yield _ASSISTANT_THINK if thinking else _ASSISTANT_OFF
 
 
 class ChatPrompt:
     """Validated BPE segments. Only the server may opt into a visual placeholder."""
 
-    def __init__(self, messages, *, allow_image=False):
+    def __init__(self, messages, *, allow_image=False, tools=(), effort='off'):
         self.segments = []
         self.image_url = None
-        for segment in _segments(messages):
+        for tool in tools:
+            _content_parts('system', json.dumps(tool, ensure_ascii=False, allow_nan=False))
+        if effort not in EFFORTS:
+            raise ValueError('invalid reasoning_effort')
+        for segment in _segments(messages, tools, effort):
             if isinstance(segment, dict):
                 if not allow_image:
                     raise ValueError('image input is disabled')
