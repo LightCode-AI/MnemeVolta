@@ -19,8 +19,11 @@ class TimingTests(unittest.TestCase):
         replies = [((text, 'length', 5, 1), 5 - i, 4 - i) for i, text in enumerate(outputs)]
         with patch.object(bench, 'cache_stats', side_effect=stats), \
                 patch.object(bench, 'encode_chat', return_value=range(5)), \
-                patch.object(bench, 'run', side_effect=replies):
-            return bench.repeat_sse(1, None, [], 1, len(outputs) - 1)
+                patch.object(bench, 'run', side_effect=replies) as run:
+            result = bench.repeat_sse(1, None, [], 1, len(outputs) - 1)
+            for call in run.call_args_list:
+                self.assertEqual(call.args[2]['reasoning_effort'], 'off')
+            return result
 
     def test_first_write_not_in_hit_median(self):
         result = self.replay([(0, 0, 0), (0, 1, 0), (1, 1, 5), (2, 1, 10)], 'aaa')

@@ -48,13 +48,16 @@ class Tokenizer:
         return chr(token_id) if token_id != EOS else None
 
     def get_added_tokens_decoder(self):
-        return {}
+        return {i: SimpleNamespace(special=True, content=tag)
+                for i, tag in ((3, '<think>'), (4, '</think>'))}
 
 
 class ToolTokenizer(Tokenizer):
     def get_added_tokens_decoder(self):
-        return {i: SimpleNamespace(special=True, content=tag)
-                for i, tag in ((1, '<tool_call>'), (2, '</tool_call>'))}
+        controls = super().get_added_tokens_decoder()
+        controls.update({i: SimpleNamespace(special=True, content=tag)
+                         for i, tag in ((1, '<tool_call>'), (2, '</tool_call>'))})
+        return controls
 
 
 class Target:
@@ -383,7 +386,7 @@ class HttpTests(unittest.TestCase):
     def test_chat_stream_flushes_before_next_token_and_reports_usage(self):
         self.start()
         self.target.pause = "decode"
-        body = {"model": MODEL, "messages": MESSAGES, "max_tokens": 8, "stream": True,
+        body = {"model": MODEL, "messages": MESSAGES, "max_tokens": 8, "stream": True, "reasoning_effort": "off",
                 "stream_options": {"include_usage": True}}
         with self.request(CHAT, body) as response:
             events = self.events(response)
@@ -438,7 +441,7 @@ class HttpTests(unittest.TestCase):
         self.assertGreater(chunks[-1]["usage"]["completion_tokens"], 1)
         delta = chunks[1]["choices"][0]["delta"]["tool_calls"][0]
         self.assertEqual((delta["index"], delta["function"]), (0, call["function"]))
-        self.target.reply = 'OK'
+        self.target.reply = '\x04OK'
         result = {"role": "tool", "tool_call_id": call["id"], "content": "abc"}
         follow = dict(base, messages=[*MESSAGES, msg, result])
         self.assertEqual(self.fetch(CHAT, follow)["choices"][0]["message"]["content"], "OK")
@@ -458,6 +461,82 @@ class HttpTests(unittest.TestCase):
                          'enable_thinking': False}, MODEL).effort, 'off')
         self.fetch(CHAT, {'model': MODEL, 'messages': MESSAGES, 'max_tokens': 64001}, 400)
         self.fetch(CHAT, {'model': MODEL, 'messages': MESSAGES, 'reasoning_effort': 'bogus'}, 400)
+
+    def test_reasoning_channels_match_and_replay(self):
+        self.start()
+        self.target.context = 8192
+        self.target.reply = 'abc\x04OK'
+        body = dict(model=MODEL, messages=MESSAGES, reasoning_effort='medium',
+                    thinking_budget_tokens=8, max_completion_tokens=64)
+        result = self.fetch(CHAT, body)
+        answer = result['choices'][0]['message']
+        self.assertEqual(answer, {'role': 'assistant', 'reasoning_content': 'abc', 'content': 'OK'})
+        totals = result['usage']
+        self.assertEqual(totals['completion_tokens'], 7)
+        self.assertEqual(totals['completion_tokens_details'], {'reasoning_tokens': 3})
+        with self.request(CHAT, dict(body, stream=True, stream_options={'include_usage': True})) as response:
+            chunks = list(self.events(response))
+        self.assertEqual(chunks[-1]['usage'], totals)
+        deltas = [c['choices'][0]['delta'] for c in chunks[:-1]]
+        self.assertEqual([d for d in deltas if d.get('reasoning_content')],
+                         [{'reasoning_content': s} for s in 'abc'])
+        self.assertEqual(''.join(d.get('content', '') for d in deltas), 'OK')
+        self.fetch(CHAT, dict(body, messages=[*MESSAGES, answer, *MESSAGES]))
+        self.target.resets.get_nowait()
+        self.target.resets.get_nowait()
+        _, prompt, _ = self.target.resets.get_nowait()
+        self.assertIn('<think>abc</think>OK<|im_end|>', prompt)
+
+    def test_reasoning_to_tool_control(self):
+        self.start(tokenizer=ToolTokenizer)
+        self.target.context = 8192
+        self.target.reply = 'abc\x01\n<function=read>\n</function>\n\x02'
+        body = dict(model=MODEL, messages=MESSAGES, reasoning_effort='low',
+                    tools=[{'type': 'function', 'function': {'name': 'read'}}])
+        with self.request(CHAT, dict(body, stream=True)) as response:
+            chunks = list(self.events(response))
+        choices = [c['choices'][0] for c in chunks]
+        self.assertEqual(choices[-1]['finish_reason'], 'tool_calls')
+        self.assertEqual(choices[-2]['delta']['tool_calls'][0]['function']['name'], 'read')
+        self.assertEqual(''.join(c['delta'].get('reasoning_content', '') for c in choices), 'abc')
+        self.assertTrue(all('content' not in c['delta'] for c in choices))
+        answer = self.fetch(CHAT, body)['choices'][0]['message']
+        self.assertEqual(answer['reasoning_content'], 'abc')
+        self.assertIsNone(answer['content'])
+        self.assertEqual(answer['tool_calls'][0]['function']['name'], 'read')
+
+    def test_forced_close_changes_model_input_for_both_response_formats(self):
+        self.start()
+        fed = []
+
+        def greedy(slot, ids, mode):
+            if mode == 'prefill':
+                return ord('r')
+            token, = ids
+            fed.append(token)
+            return {ord('r'): ord('r'), 4: ord('a'), ord('a'): EOS}[token]
+
+        self.target.greedy = greedy
+        body = dict(model=MODEL, messages=MESSAGES, reasoning_effort='xhigh',
+                    reasoning_budget_tokens=2, max_tokens=20)
+        reply = self.fetch(CHAT, body)
+        msg = reply['choices'][0]['message']
+        self.assertEqual(msg, {'role': 'assistant', 'reasoning_content': 'rr', 'content': 'a'})
+        self.assertEqual(reply['usage']['completion_tokens'], 5)
+        self.assertEqual(reply['usage']['completion_tokens_details']['reasoning_tokens'], 2)
+        with self.request(CHAT, dict(body, stream=True, stream_options={'include_usage': True})) as response:
+            chunks = list(self.events(response))
+        pieces = [c['choices'][0]['delta'] for c in chunks[:-1]]
+        self.assertEqual(''.join(p.get('reasoning_content', '') for p in pieces), 'rr')
+        self.assertEqual(''.join(p.get('content', '') for p in pieces), 'a')
+        self.assertEqual(chunks[-1]['usage'], reply['usage'])
+        self.assertEqual(fed, [ord('r'), ord('r'), 4, ord('a')] * 2)
+
+    def test_invalid_budget_before_queue(self):
+        self.start()
+        for key in ('reasoning_budget_tokens', 'thinking_budget_tokens'):
+            self.fetch(CHAT, dict(model=MODEL, messages=MESSAGES, **{key: True}), 400)
+        self.assertFalse(self.target.calls)
 
     def test_pi_invalid_tool_output_is_text(self):
         self.start(tokenizer=ToolTokenizer)

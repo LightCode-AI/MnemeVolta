@@ -93,6 +93,11 @@ class TestDeploy(unittest.TestCase):
             self.invoke(None, '--image')
         self.assertEqual(self.server.seen, [('GET', '/health', None, None)])
 
+    def test_short_image_probe_leaves_all_tokens_for_the_answer(self):
+        request = runpy.run_path(str(CHECK))['image_probe'](HEALTH['model'])
+        self.assertEqual(request['reasoning_effort'], 'off')
+        self.assertEqual(request['max_tokens'], 16)
+
     def test_http_errors_do_not_follow_redirects_or_echo_reason(self):
         token = '~' * 16
         for status in (302, 401):

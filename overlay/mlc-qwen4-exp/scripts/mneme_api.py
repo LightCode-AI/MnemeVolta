@@ -11,7 +11,8 @@ from threading import BoundedSemaphore, Event
 import time
 import uuid
 
-from mneme_chat import ChatPrompt, IncrementalDecoder
+from mneme_chat import (ChatPrompt, IncrementalDecoder, MAX_OUTPUT_TOKENS,
+                        ReasoningBudget, reasoning_options)
 from mneme_tools import ToolOutput, declarations
 from mneme_image import decode_image
 
@@ -48,7 +49,31 @@ class Request:
     tools: list = field(default_factory=list, repr=False)
     parallel: bool = True
     effort: str = 'off'
+    reasoning_budget: int = 0
+    preserve_thinking: bool = True
+    reasoning: object = field(default=None, repr=False)
+    reasoning_text: list = field(default_factory=list, repr=False)
+    answer_ids: list = field(default_factory=list, repr=False)
     tool_output: object = field(default=None, repr=False)
+
+    def accept(self, token):
+        """Select the next input before either slot can enter the next decode."""
+        thought = None
+        if self.reasoning is not None:
+            token, thought = self.reasoning.accept(token, self.limit - len(self.generated))
+        self.generated.append(token)
+        if self.stream:
+            # Integer events are answer/tool tokens, strings are decoded reasoning.
+            if thought is None:
+                self.publish(token)
+            elif thought:
+                self.publish(thought)
+        elif self.chat:
+            if thought is None:
+                self.answer_ids.append(token)
+            elif thought:
+                self.reasoning_text.append(thought)
+        return token
 
     def decode_piece(self, token):
         text = self.decoder.push(token)
@@ -59,7 +84,9 @@ class Request:
         return self.tool_output.finish(tail, reason) if self.tool_output else (tail, [])
 
     def prepare_chat(self, allow_image, decoders=None):
-        prompt = ChatPrompt(self.prompt, allow_image=allow_image, tools=self.tools, effort=self.effort)
+        prompt = ChatPrompt(self.prompt, allow_image=allow_image, tools=self.tools,
+                            effort=self.effort if self.reasoning_budget else 'off',
+                            preserve_thinking=self.preserve_thinking)
         if prompt.image_url is not None:
             # HTTP threads do CPU work before admission, never on a TP worker.
             # Direct scheduler callers are already serialized.
@@ -86,7 +113,6 @@ def parse_request(path, body, model):
     if not isinstance(body, dict):
         raise ValueError('request must be a JSON object')
     chat = path == CHAT
-    effort = 'off'
     if path != NATIVE:
         if not isinstance(body.get('model'), str):
             raise ValueError('model is required')
@@ -94,21 +120,14 @@ def parse_request(path, body, model):
             raise LookupError('model not found')
         allowed = {'model', 'max_tokens', 'stream', 'stream_options', 'user', 'n', 'temperature',
                    'top_p', 'frequency_penalty', 'presence_penalty'}
-        allowed.update({'messages', 'max_completion_tokens', 'reasoning_effort', 'enable_thinking', 'store',
+        allowed.update({'messages', 'max_completion_tokens', 'reasoning_effort', 'enable_thinking',
+                        'reasoning_budget_tokens', 'thinking_budget_tokens', 'chat_template_kwargs', 'store',
                         'tools', 'tool_choice', 'parallel_tool_calls'} if chat else {'prompt'})
         if body.keys() - allowed:
             unknown = sorted(body.keys() - allowed)
             raise ValueError('unsupported field: ' + ', '.join(unknown)[:128])
         if body.get('store', False) is not False:
             raise ValueError('only store=false is supported')
-        effort = body.get('reasoning_effort')
-        if effort is None:
-            effort = 'high' if body.get('enable_thinking', True) else 'off'
-        if body.get('enable_thinking') is False:
-            effort = 'off'
-        if not isinstance(effort, str) or effort.strip().lower() not in ('off','none','minimal','low','medium','high','xhigh','max'):
-            raise ValueError('reasoning_effort must be one of off, none, minimal, low, medium, high, xhigh or max')
-        effort = effort.strip().lower()
         if 'user' in body and not isinstance(body['user'], str):
             raise ValueError('user must be a string')
         if 'max_tokens' in body and 'max_completion_tokens' in body:
@@ -121,8 +140,8 @@ def parse_request(path, body, model):
             if type(value) not in (int, float) or value != expected:
                 raise ValueError(f'greedy decoding requires {key}={expected}')
     limit = body.get('max_tokens', body.get('max_completion_tokens', 128) if chat else 128)
-    if type(limit) is not int or not 1 <= limit <= 64000:
-        raise ValueError('token limit must be an integer from 1 to 64000')
+    if type(limit) is not int or not 1 <= limit <= MAX_OUTPUT_TOKENS:
+        raise ValueError(f'token limit must be an integer from 1 to {MAX_OUTPUT_TOKENS}')
     stream = body.get('stream', False) if path != NATIVE else False
     if type(stream) is not bool:
         raise ValueError('stream must be a boolean')
@@ -137,9 +156,11 @@ def parse_request(path, body, model):
             raise ValueError('messages must be a nonempty array')
     elif not isinstance(prompt, str) or not prompt:
         raise ValueError('prompt must be a nonempty string')
+    effort, budget, preserve = reasoning_options(body, limit) if chat else ('off', 0, True)
     return Request(prompt, limit, chat, stream, options.get('include_usage', False),
                    tools=declarations(body) if chat else [],
-                   parallel=body.get('parallel_tool_calls', True), effort=effort)
+                   parallel=body.get('parallel_tool_calls', True), effort=effort,
+                   reasoning_budget=budget, preserve_thinking=preserve)
 
 
 def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=None):
@@ -177,6 +198,7 @@ def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=
                             if not isinstance(req.prompt, ChatPrompt):
                                 req.prepare_chat(enabled)
                             req.ids, req.first_patch = req.prompt.encode(tok)
+                            req.reasoning = ReasoningBudget(tok, req.reasoning_budget, target.active_vocab, eos)
                             if req.first_patch is not None and (not enabled or req.rgb is None):
                                 raise ValueError('image input is disabled')
                         else:
@@ -241,16 +263,21 @@ def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=
                             cache.save(slot, req.ids, req.offset, token)
                         if remaining:
                             continue
-                req.generated.append(token)
-                if req.stream:
-                    req.publish(token)
+                # Save the original prompt anchor above. A later cache hit
+                # may use a different budget with the same native template.
+                token = req.accept(token)
                 if token not in eos and len(req.generated) < req.limit:
                     continue
                 finish = 'stop' if token in eos else 'length'
                 result = {'slot': i, 'finish_reason': finish, 'prompt_tokens': len(req.ids),
                           'completion_tokens': len(req.generated)}
+                if req.chat:
+                    result['reasoning_tokens'] = req.reasoning.used
                 if not req.stream:
-                    result.update(text=tok.decode(req.generated), token_ids=req.generated)
+                    visible = req.answer_ids if req.chat else req.generated
+                    result.update(text=tok.decode(visible), token_ids=visible)
+                    if req.reasoning_text:
+                        result['reasoning_content'] = ''.join(req.reasoning_text)
                 target.reset(slot)
                 active[i] = None
                 req.publish(result)
@@ -270,7 +297,10 @@ def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=
 
 def usage(result):
     p, c = result['prompt_tokens'], result['completion_tokens']
-    return {'prompt_tokens': p, 'completion_tokens': c, 'total_tokens': p + c}
+    totals = {'prompt_tokens': p, 'completion_tokens': c, 'total_tokens': p + c}
+    if 'reasoning_tokens' in result:
+        totals['completion_tokens_details'] = {'reasoning_tokens': result['reasoning_tokens']}
+    return totals
 
 
 def envelope(req, model):
@@ -279,12 +309,14 @@ def envelope(req, model):
             'object': kind, 'created': int(time.time()), 'model': model}
 
 
-def choice(req, text=None, finish=None, role=False, calls=None):
+def choice(req, text=None, finish=None, role=False, calls=None, reasoning=None):
     value = {'index': 0, 'finish_reason': finish, 'logprobs': None}
     if req.chat:
         message = {'role': 'assistant'} if role or not req.stream else {}
         if text is not None:
             message['content'] = text
+        if reasoning:
+            message['reasoning_content'] = reasoning
         if calls:
             message['tool_calls'] = calls
             if not req.stream and not text:
@@ -401,10 +433,13 @@ def make_handler(pending, ready, worker, api_key=None, cache_stats=None):
 
             if req.chat:
                 emit(role=True)
-            while isinstance(event, int):
-                text = req.decode_piece(event)
-                if text:
-                    emit(text=text)
+            while isinstance(event, (int, str)):
+                if isinstance(event, str):
+                    emit(reasoning=event)
+                else:
+                    text = req.decode_piece(event)
+                    if text:
+                        emit(text=text)
                 event = self.next_event(req)
             tail, calls = req.finish_output(event['finish_reason'])
             if tail:
@@ -452,7 +487,8 @@ def make_handler(pending, ready, worker, api_key=None, cache_stats=None):
                     text = ''.join(req.decode_piece(t) for t in first['token_ids'])
                     tail, calls = req.finish_output(reason)
                     text += tail
-                item = choice(req, text, 'tool_calls' if calls else reason, calls=calls)
+                item = choice(req, text, 'tool_calls' if calls else reason, calls=calls,
+                              reasoning=first.get('reasoning_content'))
                 self.reply(200, {**meta, 'choices': [item], 'usage': usage(first)})
             except Full:
                 self.error(429, 'queue is full')

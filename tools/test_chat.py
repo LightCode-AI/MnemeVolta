@@ -67,7 +67,8 @@ class ChatTests(unittest.TestCase):
         bad = [None, {}, [], 'x', ['x'], [{}], [{'role': 'user'}],
                [{'role': [], 'content': 'x'}], [{'role': 'tool', 'content': 'x'}],
                [{'role': 'assistant', 'content': 'x', 'tool_calls': [{}]}],
-               [{'role': 'assistant', 'content': 'x', 'reasoning_content': 'y'}]]
+               [{'role': 'assistant', 'content': 'x', 'reasoning_content': {}}],
+               [{'role': 'user', 'content': 'x', 'reasoning_content': 'y'}]]
         bad.extend([{'role': 'user', 'content': c}] for c in (
             None, 1, '\ud800', {}, [], [None], ['text'], [{'type': 'image_url'}],
             [{'type': 'text'}], [{'type': 'text', 'text': 1}]))

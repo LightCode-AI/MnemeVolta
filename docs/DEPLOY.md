@@ -111,9 +111,55 @@ POST 发送 UTF-8 JSON 对象，带 `Content-Length`，不支持分块上传；�
 - 默认整包返回，含 `usage`。`stream:true` 开启 SSE，Chat 按序拼接 `choices[0].delta.content`（首块可能只有角色），文本补全拼接 `choices[0].text`。`finish_reason` 为 `stop`（EOS）或 `length`（达到上限）。仅流式可传 `stream_options:{"include_usage":true}`，在 `data: [DONE]` 前追加一个 `choices:[]` 的用量块。用量按 token 而非块计，包含预填充产生的首个 token 及实际生成的 EOS。
 - 400 表示请求无效，401 表示鉴权失败，404 表示路径或模型不匹配，429 表示队列已满，503 表示后端未就绪或不可用。长输入要为预填充留足超时；流开始后 HTTP 状态已发送，若出现 `error` 事件或未收到 `[DONE]` 就断开，不要把结果当成完整回答。不再需要时主动关闭流。
 
+### 思考预算
+
+`/v1/chat/completions` 按请求限制思考 token。两个槽各自计数。表中是 MnemeVolta 的默认预算，Qwen4 模板只接收第三列的原生档位。
+
+| 客户端 `reasoning_effort` | 思考上限（token） | Qwen4 模板 |
+|---|---:|---|
+| `off`、`none` | 0 | `off` |
+| `minimal`、`low` | 2,048 | `low` |
+| `medium` | 8,192 | `high` |
+| `high`（默认） | 16,384 | `high` |
+| `xhigh`、`max` | 32,768 | `xhigh` |
+
+可用整数 `reasoning_budget_tokens` 覆盖本次预算，或用兼容字段 `thinking_budget_tokens`。同时提供时前者优先。`-1` 沿用该档默认值，`0` 直接关闭思考，正值最大 64,000。`off`、`none` 和 `enable_thinking: false` 优先关闭思考。也可在 `chat_template_kwargs` 中指定 `reasoning_effort`、`enable_thinking`、`preserve_thinking`。顶层档位优先，开关以模板参数为先。
+
+思考与正文共享 `max_completion_tokens`（或 `max_tokens`）。省略输出上限时默认总共 128 个 token。实际思考上限取配置值和总上限减 2 的较小值，为结束标记和至少一个回答 token 留出位置。总上限小于 3 时直接关闭思考。要给长回答留出更多空间，可以指定更小的思考预算。
+
+例如，总上限 64,000、指定 `medium` 且不另设预算时，思考最多 8,192 个 token。如果模型提前结束思考，剩余额度可继续用于回答。用完预算时，调度器把下一次预测替换为 `</think>` 并将它送回模型。跨块累计计数，预算不会因再次出现 `<think>` 而重置。边界处未组成完整 UTF-8 字符的尾部字节会被丢弃。
+
+整包响应把思考文本放在 `message.reasoning_content`，正文放在 `message.content`。SSE 分别使用 `delta.reasoning_content` 和 `delta.content`。实际思考 token 数见 `usage.completion_tokens_details.reasoning_tokens`，它包含在 `completion_tokens` 内。生成的结束标记计入总输出，思考计数不含该标记。多轮请求可原样回传助手的 `reasoning_content`。若设置 `chat_template_kwargs.preserve_thinking: false`，最后一条用户消息之前的历史思考将被省略。
+
 ### Pi 与函数调用
 
-在 Pi 的 `models.json` 中选择 `api: "openai-completions"`，将 `baseUrl` 设为可访问的服务地址并以 `/v1` 结尾。模型项使用 `id: "Qwen4-35B-A3B"`、`reasoning: false`、`contextWindow: 524288`、`maxTokens: 64000`。先用 `--thinking off --no-tools` 测试文本，再用 `--tools read` 测试读取临时文件。
+将下列提供商合并到 Pi 的 `models.json`。示例使用 Pi 1.10.0 的环境变量写法，运行前设置本机专用的 `QV_API_KEY`。将 `baseUrl` 换成可访问的地址，保留末尾的 `/v1`。显式映射 `off` 可以避免 Pi 省略档位后触发默认的 `high`。显式映射 `xhigh` 和 `max` 才能在 Pi 中选择它们。
+
+```json
+{
+  "providers": {
+    "mnemevolta": {
+      "baseUrl": "http://127.0.0.1:8092/v1",
+      "api": "openai-completions",
+      "apiKey": "$QV_API_KEY",
+      "models": [{
+        "id": "Qwen4-35B-A3B",
+        "reasoning": true,
+        "contextWindow": 524288,
+        "maxTokens": 64000,
+        "input": ["text", "image"],
+        "thinkingLevelMap": {
+          "off": "off", "minimal": "minimal", "low": "low", "medium": "medium",
+          "high": "high", "xhigh": "xhigh", "max": "max"
+        },
+        "compat": {"thinkingFormat": "openai", "supportsReasoningEffort": true}
+      }]
+    }
+  }
+}
+```
+
+纯文本服务可将 `input` 改成 `["text"]`。先用 `--thinking medium --no-tools` 检查文本，再用 `--tools read` 测试读取临时文件。若希望沿用上表预算，无需设置 Pi 的 `thinkingTokenBudgetField`。
 
 Chat 接受 OpenAI 格式的 `tools`（非严格函数定义）和 `tool_choice: "auto"` 或 `"none"`。完整调用以 `finish_reason: "tool_calls"` 结束，参数为 JSON 字符串。SSE 在工具参数完整后发送带 `index` 的 `delta.tool_calls`。客户端执行工具，并在下一轮保留助手的 `tool_calls` 和每个对应的 `role: "tool"`、`tool_call_id`、文本结果。服务端不会执行命令或读写客户端文件。客户端应按工具定义校验参数和权限。仅接受声明过的函数名，截断或无法解析的调用按文本返回。
 
@@ -145,8 +191,8 @@ qv() {
     curl -q --noproxy '*' -fsS -H @- -H 'Content-Type: application/json' "$@"
 }
 qv "$base/v1/models"
-qv "$base/v1/chat/completions" -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"1+1 等于几？"}],"max_tokens":32}'
-qv -N "$base/v1/chat/completions" -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"1+1 等于几？"}],"stream":true,"stream_options":{"include_usage":true}}'
+qv "$base/v1/chat/completions" -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"1+1 等于几？"}],"max_tokens":32,"reasoning_effort":"off"}'
+qv -N "$base/v1/chat/completions" -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"1+1 等于几？"}],"reasoning_effort":"medium","reasoning_budget_tokens":256,"max_completion_tokens":1024,"stream":true,"stream_options":{"include_usage":true}}'
 qv "$base/v1/completions" -d '{"model":"Qwen4-35B-A3B","prompt":"1 + 1 = ","max_tokens":8}'
 qv "$base/completion" -d '{"prompt":"1 + 1 = ","max_tokens":8}'
 ```
@@ -172,12 +218,14 @@ with OpenAI(base_url=f'http://127.0.0.1:{port}/v1',
             http_client=httpx.Client(trust_env=False, follow_redirects=False),
             timeout=300, max_retries=0) as client:
     print(client.models.list().data[0].id)
-    reply = client.chat.completions.create(model=model, messages=messages, max_tokens=32)
+    reply = client.chat.completions.create(model=model, messages=messages, max_tokens=32,
+                                           extra_body={"reasoning_effort": "off"})
     answer = reply.choices[0].message.content
     print(answer)
     messages.extend([{'role': 'assistant', 'content': answer},
                      {'role': 'user', 'content': [{'type': 'text', 'text': '再加一呢？'}]}])
     with client.chat.completions.create(model=model, messages=messages, stream=True,
+                                        reasoning_effort="medium", max_completion_tokens=64000,
                                         stream_options={'include_usage': True}) as stream:
         for chunk in stream:
             if chunk.choices:

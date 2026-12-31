@@ -28,7 +28,8 @@ def image_probe(model):
     url = 'data:image/png;base64,' + base64.b64encode(png).decode('ascii')
     content = [{'type': 'image_url', 'image_url': {'url': url}},
                {'type': 'text', 'text': 'What color is the image?'}]
-    return {'model': model, 'messages': [{'role': 'user', 'content': content}], 'max_tokens': 16}
+    return {'model': model, 'messages': [{'role': 'user', 'content': content}],
+            'reasoning_effort': 'off', 'max_tokens': 16}
 
 
 def main():

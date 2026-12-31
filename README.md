@@ -91,13 +91,16 @@ curl -q --noproxy '*' -NfsS http://127.0.0.1:8092/v1/chat/completions \
   -d '{
     "model": "Qwen4-35B-A3B",
     "messages": [{"role": "user", "content": "用一句话解释张量并行。"}],
+    "reasoning_effort": "off",
     "stream": true
   }'
 ```
 
 在 OpenAI 兼容客户端中，将 **Base URL** 设为 `http://127.0.0.1:8092/v1`，模型选 `Qwen4-35B-A3B`，温度设为 `0`。服务仅监听本机，默认关闭鉴权。可用 [`QV_API_KEY`](docs/DEPLOY.md#可选鉴权) 启用 Bearer 鉴权。
 
-[Python SDK 示例](docs/DEPLOY.md#openai-官方-python-sdk) · [HTTP 接口](docs/DEPLOY.md#http-接口与限制) · [systemd 部署](docs/DEPLOY.md#systemd)
+Chat 的 `low`、`medium`、`high`、`xhigh` 分别允许最多 **2,048、8,192、16,384、32,768** 个思考 token。默认档位为 `high`。思考和正文共享输出上限，省略时总共只有 128 个 token。需要长回答时显式设置 `max_completion_tokens`，最大为 **64,000**。
+
+[思考预算](docs/DEPLOY.md#思考预算) · [Pi 与工具调用](docs/DEPLOY.md#pi-与函数调用) · [Python SDK 示例](docs/DEPLOY.md#openai-官方-python-sdk) · [HTTP 接口](docs/DEPLOY.md#http-接口与限制) · [systemd 部署](docs/DEPLOY.md#systemd)
 
 ## 单图对话
 
@@ -126,6 +129,7 @@ reply = client.chat.completions.create(
         {"type": "text", "text": "这张图里有什么？"},
     ]}],
     temperature=0,
+    extra_body={"reasoning_effort": "off"},
 )
 print(reply.choices[0].message.content)
 ```

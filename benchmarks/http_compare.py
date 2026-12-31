@@ -92,7 +92,7 @@ def cache_stats(port):
 def repeat_sse(port, tok, messages, limit, rounds):
     """Separate one new snapshot from verified full hits. Requires exclusive use."""
     n = len(encode_chat(tok, messages))
-    payload = dict(model='Qwen4-35B-A3B', messages=messages, temperature=0, max_tokens=limit,
+    payload = dict(model='Qwen4-35B-A3B', messages=messages, temperature=0, max_tokens=limit, reasoning_effort='off',
                    stream=True, stream_options={'include_usage': True})
     before = cache_stats(port)
     check(before['budget_bytes'] > 0, 'start the server with a nonzero cache budget')
@@ -125,7 +125,7 @@ def compare(port, tok, messages, limit, rounds, expected_depth=None):
           'BPE boundaries differ: use a different input, e.g. without leading newlines')
     if expected_depth is not None:
         check(len(ids) == expected_depth, 'unexpected prompt depth')
-    chat = dict(model='Qwen4-35B-A3B', messages=messages, temperature=0, max_tokens=limit)
+    chat = dict(model='Qwen4-35B-A3B', messages=messages, temperature=0, max_tokens=limit, reasoning_effort='off')
     cases = {'native': dict(prompt=prompt, max_tokens=limit), 'chat': chat,
              'sse': dict(**chat, stream=True, stream_options={'include_usage': True})}
     times = {key: [] for key in cases}
