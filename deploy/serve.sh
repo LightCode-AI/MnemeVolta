@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ ${MV_MODEL-} == gemma4 ]]; then
+    exec /bin/bash "${BASH_SOURCE[0]%/*}/gemma4.sh" serve "$@"
+fi
 # Keep any credential out of helper subprocesses. Preserve even an empty
 # value: only an unset QV_API_KEY disables authentication.
 if [[ -v QV_API_KEY ]]; then export -n QV_API_KEY; fi

@@ -274,6 +274,17 @@ class HttpTests(unittest.TestCase):
         self.assertEqual((choice["index"], choice["text"], choice["finish_reason"]), (0, "XYZ", "stop"))
         self.check_usage(text["usage"], "B", 4)  # EOS counts, but is not text.
 
+    def test_model_alias_requires_opt_in_and_reports_canonical_id(self):
+        self.start()
+        req = {"model": "legacy-id", "prompt": "B", "max_tokens": 8}
+        self.fetch(TEXT, req, status=404)
+        self.details["model_aliases"] = ["legacy-id"]
+        self.assertEqual(self.fetch(TEXT, req)["model"], MODEL)
+        chat = {"model": "legacy-id", "messages": MESSAGES, "max_tokens": 8}
+        self.assertEqual(self.fetch(CHAT, chat)["model"], MODEL)
+        self.assertEqual(self.fetch("/v1/models")["data"][0]["id"], MODEL)
+        self.fetch(CHAT, {**chat, "model": "another-id"}, status=404)
+
     def test_chat(self):
         self.start()
         result = self.fetch(CHAT, {"model": MODEL, "messages": MESSAGES, "n": 1,

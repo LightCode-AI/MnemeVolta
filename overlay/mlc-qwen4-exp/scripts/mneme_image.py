@@ -1,4 +1,4 @@
-"""Bounded, in-memory preprocessing for Qwen4's fixed 16 × 16 visual grid."""
+"""Bounded, in-memory preprocessing for the two fixed-size vision towers."""
 
 import base64
 from io import BytesIO
@@ -39,7 +39,7 @@ def _file(url):
     return data, fmt
 
 
-def _rgb(data, fmt):
+def _rgb(data, fmt, side=SIDE):
     from PIL import Image, ImageOps
 
     # Pillow can display some incomplete files; also require the complete end
@@ -57,20 +57,22 @@ def _rgb(data, fmt):
     with Image.open(BytesIO(data), formats=[fmt]) as image:
         image.load()
         oriented = ImageOps.exif_transpose(image)
-        scale = SIDE / max(oriented.size)
+        scale = side / max(oriented.size)
         size = tuple(max(1, round(d * scale)) for d in oriented.size)
         # RGBA also handles palette PNG transparency. Resize premultiplied
         # alpha via Pillow before compositing onto the white letterbox.
         resized = oriented.convert('RGBA').resize(size, Image.Resampling.LANCZOS)
-        canvas = Image.new('RGB', (SIDE, SIDE), 'white')
-        canvas.paste(resized, tuple((SIDE - d) // 2 for d in size), resized)
+        canvas = Image.new('RGB', (side, side), 'white')
+        canvas.paste(resized, tuple((side - d) // 2 for d in size), resized)
         return canvas.tobytes()
 
 
-def decode_image(url) -> bytes:
-    """Return exactly 512 × 512 interleaved RGB8 bytes. Never open a path or URL."""
+def decode_image(url, *, side=SIDE) -> bytes:
+    """Return one square RGB8 raster at the model resolution. Never open a path or URL."""
+    if side not in (SIDE, 768):
+        raise ValueError('unsupported raster resolution')
     try:
-        return _rgb(*_file(url))
+        return _rgb(*_file(url)) if side == SIDE else _rgb(*_file(url), side)
     except Exception:
         # Malformed metadata can raise many plugin-specific exceptions. Keep
         # details (and the untrusted data URL) out of requests and logs.

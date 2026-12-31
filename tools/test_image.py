@@ -63,6 +63,15 @@ class InputTests(unittest.TestCase):
 
 @unittest.skipUnless(Image, 'optional Pillow not installed')
 class ImageTests(unittest.TestCase):
+    def test_gemma_raster_preserves_native_pixels(self):
+        # Resizing via a 512x512 intermediate would destroy one-pixel stripes.
+        row = bytes([0, 0, 0, 255, 255, 255]) * 384
+        source = Image.frombytes('RGB', (768, 768), row * 768)
+        data = url(file_bytes(source))
+        self.assertEqual(mneme_image.decode_image(data, side=768), row * 768)
+        with self.assertRaises(ValueError):
+            mneme_image.decode_image(data, side=4096)
+
     def decode(self, data, prefix=PNG):
         rgb = mneme_image.decode_image(url(data, prefix))
         self.assertIs(type(rgb), bytes)

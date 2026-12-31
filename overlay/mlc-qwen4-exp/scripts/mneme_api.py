@@ -83,8 +83,8 @@ class Request:
         tail = self.decoder.finish()
         return self.tool_output.finish(tail, reason) if self.tool_output else (tail, [])
 
-    def prepare_chat(self, allow_image, decoders=None):
-        prompt = ChatPrompt(self.prompt, allow_image=allow_image, tools=self.tools,
+    def prepare_chat(self, allow_image, decoders=None, prompt_type=ChatPrompt):
+        prompt = prompt_type(self.prompt, allow_image=allow_image, tools=self.tools,
                             effort=self.effort if self.reasoning_budget else 'off',
                             preserve_thinking=self.preserve_thinking)
         if prompt.image_url is not None:
@@ -93,7 +93,9 @@ class Request:
             if decoders is not None and not decoders.acquire(blocking=False):
                 raise Full
             try:
-                self.rgb = decode_image(prompt.image_url)
+                side = getattr(prompt, 'image_side', None)
+                self.rgb = (decode_image(prompt.image_url, side=side) if side is not None
+                            else decode_image(prompt.image_url))
             finally:
                 if decoders is not None:
                     decoders.release()
@@ -163,20 +165,37 @@ def parse_request(path, body, model):
                    reasoning_budget=budget, preserve_thinking=preserve)
 
 
-def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=None):
-    """Only this thread touches the two slots. Advance one chunk or token per turn."""
+def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=None,
+             prompt_type=ChatPrompt):
+    """This thread owns all slots. Advance one chunk or token per turn."""
     active = [None] * len(target.slots)
     stopping = False
     try:
         while not stopping or any(active):
-            # Never wait for another request. Only pair two committed rows;
-            # prefix restore and final prefill must publish their anchors first.
-            pair_tokens = None
-            if (runtime_greedy and len(active)==2 and getattr(target, 'optimized', False) and hasattr(target, 'greedy_pair') and
-                    all(req is not None and not req.cancelled.is_set() and req.generated and
-                        req.anchor is None and req.offset == len(req.ids) and len(req.generated)<req.limit
-                        for req in active)):
-                pair_tokens = target.greedy_pair([req.generated[-1] for req in active])
+            # Never wait to fill a batch. Restore and final prefill publish
+            # their anchors before the next decode. A forced token must be
+            # applied before the engine can commit any further draft rows.
+            batch_tokens = {}
+            if runtime_greedy and getattr(target, 'optimized', False):
+                ready = [i for i, req in enumerate(active)
+                         if req is not None and not req.cancelled.is_set() and req.generated
+                         and req.anchor is None and req.offset == len(req.ids) and len(req.generated)<req.limit]
+                draft = getattr(target, 'proposal_count', 0)
+                if (draft and ready and all(active[i].limit-len(active[i].generated)>draft
+                                            and not active[i].reasoning_budget
+                                            and not getattr(active[i].reasoning, 'active', False)
+                                            and target.slots[i].length + draft + 1 <=
+                                            getattr(target, 'draft_limit', target.context)
+                                            for i in ready)):
+                    verified = target.speculate([target.slots[i] for i in ready],
+                                                [active[i].generated[-1] for i in ready], draft)
+                    batch_tokens = dict(zip(ready, verified, strict=True))
+                elif len(ready) == len(active) == 2 and hasattr(target, 'greedy_pair'):
+                    batch_tokens = dict(enumerate(target.greedy_pair([req.generated[-1] for req in active])))
+                elif len(ready) >= 2 and hasattr(target, 'greedy_batch'):
+                    tokens = target.greedy_batch([target.slots[i] for i in ready],
+                                                 [active[i].generated[-1] for i in ready])
+                    batch_tokens = dict(zip(ready, tokens, strict=True))
             for i, slot in enumerate(target.slots):
                 req = active[i]
                 if req is None:
@@ -195,10 +214,11 @@ def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=
                     try:
                         if req.chat:
                             enabled = runtime_greedy and vision is not None
-                            if not isinstance(req.prompt, ChatPrompt):
-                                req.prepare_chat(enabled)
+                            if not isinstance(req.prompt, prompt_type):
+                                req.prepare_chat(enabled, prompt_type=prompt_type)
                             req.ids, req.first_patch = req.prompt.encode(tok)
-                            req.reasoning = ReasoningBudget(tok, req.reasoning_budget, target.active_vocab, eos)
+                            budget_type = getattr(prompt_type, 'budget_class', ReasoningBudget)
+                            req.reasoning = budget_type(tok, req.reasoning_budget, target.active_vocab, eos)
                             if req.first_patch is not None and (not enabled or req.rgb is None):
                                 raise ValueError('image input is disabled')
                         else:
@@ -211,9 +231,9 @@ def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=
                         active[i] = None
                         continue
                     if req.stream or req.tools:
-                        req.decoder = IncrementalDecoder(tok)
+                        req.decoder = tok.stream_decoder() if hasattr(tok, 'stream_decoder') else IncrementalDecoder(tok)
                     if req.tools:
-                        req.tool_output = ToolOutput(tok, req.tools, req.parallel)
+                        req.tool_output = getattr(prompt_type, 'tool_class', ToolOutput)(tok, req.tools, req.parallel)
                     # Token-only keys cannot identify an image. Bypass both
                     # prefix restore and every checkpoint, even for text chunks.
                     if req.first_patch is not None and not req.cancelled.is_set():
@@ -238,15 +258,19 @@ def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=
                     target.reset(slot)
                     active[i] = None
                     continue
-                if pair_tokens is not None:
-                    token = pair_tokens[i]
+                if i in batch_tokens:
+                    token = batch_tokens[i]
                 elif req.anchor is not None:
                     # A complete prompt hit already includes the first prediction.
                     # Feed it back only on the next decode step, exactly as on a miss.
                     token, req.anchor = req.anchor, None
                 else:
                     prefill = req.offset < len(req.ids)
-                    ids = (req.ids[req.offset:req.offset + target.chunk] if prefill else
+                    end = req.offset + target.chunk
+                    if (prefill and req.first_patch is not None and req.offset < req.first_patch < end
+                            and req.first_patch + getattr(target, 'image_block', 0) > end):
+                        end = req.first_patch
+                    ids = (req.ids[req.offset:end] if prefill else
                            [req.generated[-1]])
                     mode = 'prefill' if prefill else 'decode'
                     if runtime_greedy:
@@ -265,7 +289,11 @@ def schedule(target, tok, eos, pending, runtime_greedy=True, cache=None, vision=
                             continue
                 # Save the original prompt anchor above. A later cache hit
                 # may use a different budget with the same native template.
-                token = req.accept(token)
+                predictions = token if isinstance(token, list) else (token,)
+                for prediction in predictions:
+                    token = req.accept(prediction)
+                    if token in eos or len(req.generated) >= req.limit:
+                        break
                 if token not in eos and len(req.generated) < req.limit:
                     continue
                 finish = 'stop' if token in eos else 'length'
@@ -331,7 +359,7 @@ def encode(data):
     return json.dumps(data, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
 
 
-def make_handler(pending, ready, worker, api_key=None, cache_stats=None):
+def make_handler(pending, ready, worker, api_key=None, cache_stats=None, prompt_type=ChatPrompt):
     key = validate_key(api_key)
     created = int(time.time())
     decoders = BoundedSemaphore(2)
@@ -471,10 +499,19 @@ def make_handler(pending, ready, worker, api_key=None, cache_stats=None):
                     return self.error(400, 'incomplete request')
                 info = ready.result()
                 model = info['model']
-                req = parse_request(self.path, json.loads(raw.decode('utf-8')), model)
+                body = json.loads(raw.decode('utf-8'))
+                if (self.path in (CHAT, TEXT) and isinstance(body, dict)
+                        and isinstance(body.get('model'), str)
+                        and body['model'] in info.get('model_aliases', ())):
+                    body['model'] = model
+                if self.path == CHAT and isinstance(body, dict) and hasattr(prompt_type, 'configure'):
+                    prompt_type.configure(body)
+                req = parse_request(self.path, body, model)
+                del body
                 del raw
                 if req.chat:
-                    req.prepare_chat(info.get('vision', False) and info.get('runtime_greedy', False), decoders)
+                    req.prepare_chat(info.get('vision', False) and info.get('runtime_greedy', False),
+                                     decoders, prompt_type)
                 pending.put_nowait(req)
                 first = self.next_event(req)
                 if self.path == NATIVE:

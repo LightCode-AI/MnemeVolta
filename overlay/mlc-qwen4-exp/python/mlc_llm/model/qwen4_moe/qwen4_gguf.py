@@ -54,7 +54,7 @@ class Header:
     data_start: int = 0
 
 
-def read_header(path: Path) -> Header:
+def read_header(path: Path, *, include_tokenizer=False) -> Header:
     """Read only GGUF metadata/descriptors from a full file or a header prefix.
 
     Tensor payloads are intentionally not validated here; conversion uses the
@@ -91,7 +91,7 @@ def read_header(path: Path) -> Header:
                 return text(keep)
             if type_id == 9:
                 item_type, n = unpack("IQ")
-                if n > (1 << 20) or (keep and n > 65536):
+                if n > (1 << 20) or (keep and not include_tokenizer and n > 65536):
                     raise ValueError(f"{path}: oversized GGUF metadata array")
                 if item_type in scalar_formats:
                     fmt = scalar_formats[item_type]
@@ -123,7 +123,7 @@ def read_header(path: Path) -> Header:
                 raise ValueError(f"{path}: duplicate or reserved GGUF metadata field {key}")
             seen.add(key)
             (type_id,) = unpack("I")
-            keep = not key.startswith("tokenizer.") or key in (
+            keep = include_tokenizer or not key.startswith("tokenizer.") or key in (
                 'tokenizer.ggml.eos_token_id', 'tokenizer.ggml.padding_token_id')
             pos = stream.tell()
             field = value(type_id, keep)

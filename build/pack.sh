@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ ${MV_MODEL-} == gemma4 ]]; then
+    exec /bin/bash "${BASH_SOURCE[0]%/*}/gemma4.sh" check "$@"
+fi
 source "$(dirname -- "${BASH_SOURCE[0]}")/env.sh"
 cd "$QV_ROOT"
 # prepare.py validates --weights and the legacy no-argument interface.

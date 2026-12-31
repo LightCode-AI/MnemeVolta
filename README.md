@@ -7,18 +7,31 @@
 <p align="center"><strong>让老显卡跑好新模型。</strong></p>
 
 <p align="center">
-  <a href="#性能对比">性能对比</a> · <a href="docs/PERFORMANCE.md#双路完整-512k">双路 512K</a> · <a href="docs/DECODE8.md">八路解码</a> · <a href="#快速开始">快速开始</a> · <a href="#单图对话">单图对话</a> · <a href="docs/BUILD.md">构建指南</a> · <a href="docs/DEPLOY.md">部署与 API</a>
+  <a href="docs/GEMMA4.md">Gemma 4</a> · <a href="#性能对比">性能对比</a> · <a href="docs/PERFORMANCE.md#双路完整-512k">双路 512K</a> · <a href="docs/DECODE8.md">八路解码</a> · <a href="#快速开始">快速开始</a> · <a href="#单图对话">单图对话</a> · <a href="docs/BUILD.md">构建指南</a> · <a href="docs/DEPLOY.md">部署与 API</a>
 </p>
 
 MnemeVolta 是面向老一代 GPU 的本地推理引擎。我们希望你用手里的显卡和今天的小模型，就能完成几个月前还需要旗舰大模型的任务。
 
 我们从 NVIDIA Volta（SM70）起步。两张 16 GB 的 Tesla V100 就能运行 **Qwen4-35B-A3B**，同时处理两路请求，每路保留 512K 上下文。通过 OpenAI 兼容接口，你可以在本地阅读长文档、分析代码、看图问答。
 
+**[Gemma 4 26B-A4B](docs/GEMMA4.md)** 也可以在这两张卡上运行。MnemeVolta 直接加载 HauhauCS Balanced QAT 的 Q4_K_M GGUF。图文服务已验证 **四路并发，每路预留原生 256K**，单、双路另可选 MTP 草稿头。实验性 4× YaRN 已按单路 1M 和双路各 512K 两种容量验证长文检索。
+
 接下来，我们计划适配 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) 等稠密模型，并持续跟进新一代小模型。
 
 ## 性能对比
 
-### 双路长文本与八路生成
+### Gemma 4 的 8K 文本吞吐
+
+双 V100 每路从空缓存读入 8,192 个 token，再贪心解码 128 步。每个槽预留 32K，预热后测 5 轮，表中是合计吞吐中位数，单位为 tok/s。每个输出位置都与本模型独立单路、关闭草稿的结果核对。数据来自开发期间的固定输入基准。
+
+| 解码设置 | 单流预填充 | 单流解码 | 双流预填充 | 双流解码 |
+|---|---:|---:|---:|---:|
+| 主模型 | 4,002.84 | 156.11 | 3,948.35 | 257.92 |
+| MTP 每次提议 3 个 token | 3,987.65 | **252.29** | 3,917.90 | **346.60** |
+
+八路各 8K、关闭 MTP 的解码中位数为 **498.46 tok/s**。MTP 收益随文本和草稿接受率变化。另取同一批中文原文，两个模型各自分词后截到 8K、关闭 MTP，双流解码分别为 Gemma **242.93** 和 Qwen4 **243.90 tok/s**。预留容量、长文吞吐和服务验收见 [Gemma 4 实测与复现](docs/GEMMA4_PERFORMANCE.md)。
+
+### Qwen4 双路长文本与八路生成
 
 两张 V100-SXM2 16 GB 使用 Unsloth UD-Q4_K_M，读完两份各 **524,288 个 token** 的不同文本，双路预填充合计 **2,791.27 tok/s**。三轮中位耗时 **375.66 秒**，比同机未分片单轮（2,435.97 tok/s）节省 **54.79 秒**，吞吐提升 **14.59%**。
 
@@ -37,7 +50,7 @@ MnemeVolta 是面向老一代 GPU 的本地推理引擎。我们希望你用手�
 
 [性能报告与逐轮数据](docs/PERFORMANCE.md#双路完整-512k) · [准备 v2 权重](docs/BUILD.md#可选的-v2-双分片文本构建) · [双槽预填充复测](docs/BUILD.md#双槽分片预填充) · [八路解码复测](docs/DECODE8.md)
 
-### 双槽图文配置的历史 8K 对照
+### Qwen4 双槽图文配置的历史 8K 对照
 
 以下沿用 2026-12-16 的 8K 基准。两套引擎的预留容量不同，表中没有用新版长输入速度与 llama.cpp 的短输入速度混算。
 
@@ -59,6 +72,8 @@ MnemeVolta 是面向老一代 GPU 的本地推理引擎。我们希望你用手�
 [测试方法与 32K 结果](docs/PERFORMANCE.md#双槽-512k-引擎性能) · [带图测试](docs/PERFORMANCE.md#带图如何计时) · [同容量对照](docs/LLAMA.md)
 
 ## 快速开始
+
+以下步骤用于 Qwen4。使用 Gemma 4 时请直接按[原生 Gemma 4 构建和启动步骤](docs/GEMMA4.md)操作。
 
 需要 Linux x86-64、支持 SM70 的 CUDA 12.x、NCCL 和两张空闲的 V100。建议准备 64 GiB 主存和 100 GiB 可用 SSD 空间。
 

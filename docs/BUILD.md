@@ -1,5 +1,7 @@
 # MnemeVolta：在双 V100 上从源码构建
 
+运行 HauhauCS Gemma 4 26B-A4B 请使用 [Gemma 4 构建步骤](GEMMA4.md)。以下章节针对 Qwen4。
+
 MnemeVolta 是非官方实验项目。本文构建 **Qwen4-35B-A3B、原生 UD-Q4_K_M、TP2、每槽 524,288 token**，可选配 F16 视觉编码器。预填充每次最多处理一个槽的 512 个 token。打包配置的 `max_batch_size` 仍为 1；双行解码通过另一个固定形状的 `batch_decode_pair` 入口实现，无需手改配置。编图成功不等于双槽已分配，更不是满深度或生成质量验收。
 
 **先选目录，再建环境。** 只试跑可用普通用户的全新目录。如果打算用 [systemd 模板](DEPLOY.md#systemd)，先按该节准备 `/opt/qwen4-volta`，直接在那里构建；不要搬移已有 venv。以下命令在同一个干净的 Bash 会话中以非 root 用户执行，某一步失败就先停下。脚本不会安装服务或清理其他进程；请勿用符号链接把 `work/` 指向已有部署。
